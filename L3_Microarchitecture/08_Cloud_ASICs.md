@@ -8,13 +8,7 @@
 
 ## 0. Why hyperscalers build their own silicon
 
-Three reasons:
-
-1. **Workload specialization** — AWS knows it serves N% Llama-class inference; Meta knows ~70% of MTIA workload is DLRM. Co-designing silicon to that specific shape eliminates 30–50% of GPU silicon dedicated to general-purpose flexibility.
-2. **Cost economics at scale** — at $50M+/yr GPU spend, custom silicon's $1B NRE amortizes within 2 years.
-3. **Supply security** — not waiting in line behind every other hyperscaler for Blackwell allocation.
-
-This page covers AWS Trainium / Inferentia and Meta MTIA — the two production-deployed cloud ASICs at scale in 2026.
+A hyperscaler can specialize its hardware for repeated operations, choose how much memory or networking to integrate, and control deployment of the fleet. The economic condition is that lifetime operating savings cover chip design, software enablement and capacity risks. Section 4 gives a break-even calculation. AWS Trainium and Meta MTIA illustrate two different workload choices.
 
 ---
 
@@ -25,32 +19,33 @@ This page covers AWS Trainium / Inferentia and Meta MTIA — the two production-
 | Family | Year | Process | Memory | Compute | Scale-up | Focus |
 |---|---|---|---|---|---|---|
 | Inferentia 2 | 2023 | TSMC 7nm | 32 GB HBM2 | ~190 TFLOPS BF16 | 1 chip | First HBM inference target |
-| Trainium 2 | 2024 | TSMC 5nm | 96 GB HBM3 (2.9 TB/s) | 1.3 PFLOPS FP8 | NeuronLink (16 chips) | Project Rainier |
-| Trainium 3 | 2026 | TSMC 3nm | 144 GB HBM3e (4.9 TB/s) | 2.52 PFLOPS FP8 / MXFP4 | NeuronLink (16 chips) | Inference-training parity |
+| Trainium 2 | 2024 | 5 nm class | 96 GiB HBM (2.9 TB/s) | 1.3 PFLOPS FP8 | 16 chips/instance, 64/UltraServer | Project Rainier |
+| Trainium 3 | 2025 | 3 nm | 144 GiB HBM3e (4.9 TB/s device spec) | 2.52 PFLOPS MXFP8 | 64 or 144 chips/UltraServer | training and inference |
 
-Trainium 2 powers AWS's "Project Rainier" — a 100 K+-chip cluster training Anthropic's models. Trainium 3 is the production part for 2026.
+AWS launched Trn3 UltraServers in December 2025. For placement, specify both the chip generation and the UltraServer configuration. [AWS launch](https://aws.amazon.com/about-aws/whats-new/2025/12/amazon-ec2-trn3-ultraservers/) · [Trn2 topology](https://awsdocs-neuron.readthedocs-hosted.com/en/v2.25.0/general/arch/neuron-hardware/trn2-arch.html) · [Trn3 topology](https://awsdocs-neuron.readthedocs-hosted.com/en/v2.31.1/about-neuron/arch/neuron-hardware/trn3-arch.html)
 
 ### 1.2 NeuronCore microarchitecture
 
-Trainium 3 has **8 NeuronCore-v4** cores. Each core is a heterogeneous VLIW pipeline:
+Trainium 3 has **8 NeuronCore-v4** cores. Each core has dedicated compute engines and software-managed memory.
 
 ```mermaid
 %%{init: {"flowchart": {"defaultRenderer": "elk", "nodeSpacing": 60, "rankSpacing": 60, "htmlLabels": false}}}%%
 flowchart TB
     subgraph CORE["NeuronCore-v4 (1 of 8 per Trainium 3 chip)"]
         direction TB
-        VLIW[VLIW issue unit<br/>4-wide bundle per cycle]:::vliw
-        TE["Tensor Engine<br/>512×128 systolic for MXFP8 / MXFP4<br/>weight-stationary"]:::te
+        VLIW[Instruction scheduling]:::vliw
+        TE["Tensor Engine<br/>128×128 physical array<br/>four packed MX products per PE<br/>weight-stationary"]:::te
         VE[Vector Engine<br/>SIMD ALU + transcendentals]:::ve
-        SE[Scalar Engine<br/>loops, AGU, control]:::se
+        SE[Scalar Engine]:::se
+        G[GPSIMD Engine]:::vliw
         DMA[DMA Engine<br/>HBM ↔ scratchpad]:::dma
         SP[Scratchpad SRAM<br/>~32 MiB]:::sp
-        VLIW --> TE & VE & SE & DMA
+        VLIW --> TE & VE & SE & G & DMA
         DMA <--> SP
         TE --- SP
         VE --- SP
     end
-    HBM[HBM3e 144 GB · 4.9 TB/s]:::hbm
+    HBM[HBM3e 144 GiB · 4.9 TB/s]:::hbm
     SP <--> HBM
     classDef vliw fill:#fde68a,stroke:#b45309,color:#000
     classDef te fill:#bbf7d0,stroke:#15803d,color:#000
@@ -61,12 +56,7 @@ flowchart TB
     classDef hbm fill:#fca5a5,stroke:#991b1b,color:#000
 ```
 
-Properties:
-
-- **VLIW bundle**: 4 ops/cycle (Tensor + Vector + Scalar + DMA), all issued simultaneously, statically scheduled.
-- **Tensor Engine**: 512×128 systolic array — taller than TPU's 128×128 but narrower. Same weight-stationary dataflow.
-- **Scratchpad**: 32 MiB SRAM per core × 8 cores = 256 MiB on-chip SRAM per package — comparable to AMD's Infinity Cache.
-- **No warp scheduler**: Neuron Compiler does all scheduling at compile time.
+The four compute engines are Tensor, Vector, Scalar and GPSIMD. The physical Tensor Engine has 128 × 128 processing elements. For microscaling (MX) operations, each element consumes four packed pairs per cycle. A kernel can therefore use a 512-element contraction dimension in MX mode. Packing values and their block scales costs instructions or DMA traffic if the producer writes an incompatible layout. The 32 MiB scratchpad per physical core is software-managed. Verify operand layout, scratchpad use and the time spent packing before estimating speedup from the arithmetic width. [NeuronCore-v4](https://awsdocs-neuron.readthedocs-hosted.com/en/v2.31.1/about-neuron/arch/neuron-hardware/neuron-core-v4.html) · [AWS NKI architecture guide](https://awsdocs-neuron.readthedocs-hosted.com/en/latest/nki/guides/architecture/trainium3_arch.html)
 
 ### 1.3 The pipeline overlap
 
@@ -79,27 +69,27 @@ sequenceDiagram
     participant DMA
     participant TE as Tensor Engine
     participant VE as Vector Engine
-    Note over DMA,VE: Pipelined steady state — every cycle, 3 things in flight
+    Note over DMA,VE: Independent work on three successive tiles
     DMA->>DMA: load tile i+1 (bytes from HBM)
     TE->>TE: matmul tile i
     VE->>VE: GeLU(tile i-1)
     DMA->>DMA: load tile i+2
     TE->>TE: matmul tile i+1
     VE->>VE: GeLU(tile i)
-    Note over DMA,VE: Three engines pipelined, ~3× effective throughput vs single-engine
+    Note over DMA,VE: Measure the slowest stage and exposed waits
 ```
 
-The cost: a single missed dependency (e.g., DMA late by 1 cycle) bubbles all 3 engines for 1 cycle. **Compiler precision is mandatory**.
+For an illustrative steady stream with 6 µs DMA, 4 µs matmul and 2 µs postprocessing per tile, serial execution takes 12 µs/tile. With independent engines, enough scratchpad for live tiles, and perfect overlap, the initiation interval is at least 6 µs. Halving matmul time still leaves the same DMA bound. Timestamp successive tile completions after filling the pipeline and look for queue-starvation gaps.
 
 ### 1.4 NeuronLink fabric
 
-Intra-server: 16-chip UltraServer with all-to-all NeuronLink (~200 GB/s bidirectional per pair). Comparable to NVLink but at smaller domain (16 vs 72 NVL).
+Trn3 comes in 64-chip Gen1 and 144-chip Gen2 UltraServers. AWS documents four-chip sleds, a switched intra-rack fabric and dedicated inter-rack links in multi-rack configurations. An address can be reachable throughout the scale-up group while the payload rate depends on which links it traverses. Place the same communicating rank pair on one sled, across sleds and across racks, then compare latency at small messages and payload bandwidth at large messages. [AWS hardware topology](https://awsdocs-neuron.readthedocs-hosted.com/en/v2.31.1/about-neuron/arch/neuron-hardware/trn3-arch.html)
 
 ### 1.5 EFAv3 inter-server fabric (preview to L4)
 
 AWS's Elastic Fabric Adapter v3 uses **SRD (Scalable Reliable Datagram)** instead of standard RDMA RoCE. SRD sprays packets across all ECMP paths (multipath) and retransmits in microseconds rather than waiting for TCP RTOs. Designed to handle the messy reality of AWS's commodity-Ethernet datacenter without requiring lossless networking.
 
-For frontier-model training at 100K+-chip scale, SRD's ability to maintain throughput under transient packet loss is a structural win over IB.
+To compare scale-out fabrics, hold collective algorithm, message size and rank placement fixed. Inject the same offered traffic and compare exposed step time and tail completion under congestion.
 
 ### 1.6 NKI — kernel programming
 
@@ -111,51 +101,11 @@ For frontier-model training at 100K+-chip scale, SRD's ability to maintain throu
 
 ### 2.1 The DLRM problem
 
-Meta's recommendation models (DLRM-class) have a workload profile *very* different from LLMs:
+An embedding lookup gathers selected rows of a table, while the dense layers apply matrix multiplications to the resulting features. Those phases put different demands on the machine. A 128-element BF16 row occupies 256 bytes. For a memory path sustaining 200 GB/s at 250 ns round-trip latency, keeping the path busy would require about $200\times10^9\times250\times10^{-9}/256\approx196$ independent row requests in flight. This illustrative lower bound assumes full payload utilization. Repeated hot rows may hit on chip, while dependent random lookups reduce the available parallelism. Measure unique rows, miss traffic and queue occupancy before choosing more memory channels.
 
-- 99% of compute: massive embedding lookups (read N rows from a billion-row table).
-- 1%: small dense matmuls on the lookups.
-- Arithmetic intensity: ~0.1 FLOP/B (much worse than LLM decode).
+### 2.2 Second-generation MTIA for inference
 
-A GPU's 8 TB/s HBM is wasted because each lookup is one row × 128 dim × 2 B = 256 B per access. The MAC array is empty 99% of the time.
-
-MTIA right-sizes: **less compute, less HBM, more memory ports per FLOP, and a NoC topology designed for small-message-many-destination access**.
-
-### 2.2 MTIA v2 (Artemis) architecture
-
-```mermaid
-%%{init: {"flowchart": {"defaultRenderer": "elk", "nodeSpacing": 60, "rankSpacing": 60, "htmlLabels": false}}}%%
-flowchart TB
-    subgraph MTIA["MTIA v2 (Artemis) — 8×8 PE mesh + 4 DDR5 controllers"]
-        direction TB
-        subgraph MESH[8×8 PE grid]
-            P00[PE]:::pe
-            P01[PE]:::pe
-            P02[PE]:::pe
-            P0D[…]:::pe
-            P10[PE]:::pe
-            P11[PE]:::pe
-            P1D[…]:::pe
-            PMD[…]:::pe
-            P77[PE]:::pe
-        end
-        NOC[NoC crossbar]:::noc
-        DDR0[DDR5-6400<br/>~50 GB/s]:::ddr
-        DDR1[DDR5-6400]:::ddr
-        DDR2[DDR5-6400]:::ddr
-        DDR3[DDR5-6400]:::ddr
-        MESH <--> NOC
-        NOC <--> DDR0 & DDR1 & DDR2 & DDR3
-    end
-    classDef pe fill:#fde68a,stroke:#b45309,color:#000
-    classDef noc fill:#bae6fd,stroke:#0369a1,color:#000
-    classDef ddr fill:#bbf7d0,stroke:#15803d,color:#000
-```
-
-- **64 PEs** total. Each PE: small MAC array (~8 TOPS INT8) + small SRAM (~128 KB) + scheduler.
-- **DDR5 instead of HBM**: 4 channels × ~51 GB/s = ~200 GB/s aggregate. *Way* less than HBM but right-sized for DLRM's low arithmetic intensity.
-- **NoC crossbar**: every PE can reach every DDR controller in 1 hop. Optimized for the small-message access pattern.
-- **TDP ~90 W per chip**: ~10× lower than a GPU, perfect for dense rack deployment.
+Meta describes an 8 × 8 array of processing elements with 384 KB of local storage per element, 256 MB of on-chip memory and 128 GB of off-chip LPDDR5. Meta gives 2.7 TB/s at the shared on-chip memory and 204.8 GB/s at LPDDR5. In a ranking trace, pinning frequently reused embedding rows on chip can cut external traffic. If the hot set changes between batches, relocation and cold misses can consume the gain. Hold the request order fixed, sweep the reserved SRAM capacity, and plot off-chip bytes per lookup against p99 latency. [Meta's second-generation architecture and specifications](https://ai.meta.com/blog/next-generation-meta-training-inference-accelerator-AI-MTIA/)
 
 ### 2.3 MTIA 300 for ranking and recommendation training
 
@@ -169,29 +119,17 @@ Meta forked Triton to target MTIA. Same Python DSL, different backend. Lets data
 
 ## 3. Microsoft Maia and Google's other chips (briefer)
 
-### 3.1 Microsoft Maia 100 (Athena)
+### 3.1 Microsoft Maia 200
 
-Announced 2023, deployed 2024. ~5 nm process, ~105 GB HBM3, ~800 W TDP. Uses Microsoft's own ISA. Targeted at OpenAI inference workloads (Microsoft Azure runs ChatGPT). Reportedly under-performs Hopper at iso-watt as of 2025; second-gen Maia 200 due 2026.
+Microsoft's January 2026 inference accelerator disclosure specifies 216 GB HBM3e, 7 TB/s HBM bandwidth and 272 MB on-chip SRAM. Local SRAM can hold tiles and intermediates. Large weights and KV shards still need a layout that fits HBM and supplies the tile at the required rate. [Microsoft Maia 200 architecture](https://blogs.microsoft.com/blog/2026/01/26/maia-200-the-ai-accelerator-built-for-inference/)
 
-### 3.2 Google Axion (CPU + on-chip AI accelerator)
+### 3.2 Google Axion hosts
 
-ARM-based CPU with a small TPU-style accelerator on the same die. Targeted at general-purpose serving + light inference. Not in the same league as TPU v7 for training.
+Axion is an Arm CPU. A C4A host uses Neoverse V2 cores. For an accelerator-backed service, profile CPU tokenization, dispatch and response processing separately. If these queues dominate, changing accelerator precision may barely move end-to-end latency. [Google Compute Engine Arm instances](https://docs.cloud.google.com/compute/docs/instances/arm-on-compute)
 
----
+## 4. When does specialization pay back?
 
-## 4. Cloud-ASIC tradeoffs
-
-| Property | Cloud ASIC (Trainium / MTIA) | Merchant GPU |
-|---|---|---|
-| Per-chip TFLOPS | Lower (1.3–2.5 PF FP8) | Higher (4.5+ PF FP8 on B200) |
-| Dollar / TFLOPS | Lower (custom amortized) | Higher (vendor margin) |
-| Watt / TFLOPS | Lower (no overhead) | Higher (general-purpose silicon) |
-| Software ecosystem | Limited (CUDA-equivalent only at fork) | Mature (CUDA + everything) |
-| R&D iteration | Slow (annual chip cycles) | Fast (PyTorch nightly) |
-| Workload flexibility | Compiled targets only | Anything |
-| Deployment lead time | Months (ASIC fab cycle) | Weeks (GPU allocation) |
-
-The economics: cloud ASICs win on $/inference for steady-state workloads (chat, recommendations) deployed at >100K-chip scale; lose for R&D, exotic workloads, and short-lived models.
+Let the incremental non-recurring engineering and software cost be $F$ and the variable cost saved per successfully served request be $s$. A deployment needs $F/s$ qualifying requests over its life to break even, assuming comparable quality and latency. For example, a hypothetical 120-million-dollar program that saves 0.2 cents per request needs 60 billion requests. A sustained 10 billion per year implies a six-year payback before discounting, obsolescence or underutilization. An operator renting already-developed silicon instead compares actual deployment cost per useful token at the required latency. [Serving cost example](10_Accelerator_Landscape_2026.md#6-cost-per-million-output-tokens-at-a-latency-target)
 
 ---
 
@@ -200,24 +138,13 @@ The economics: cloud ASICs win on $/inference for steady-state workloads (chat, 
 ```mermaid
 %%{init: {"flowchart": {"defaultRenderer": "elk", "nodeSpacing": 60, "rankSpacing": 60, "htmlLabels": false}}}%%
 flowchart TD
-    A[Workload-specific design] --> B[Eliminate general-purpose overhead]
-    B --> C[~30–50% silicon area saved vs GPU]
-
-    D[VLIW + statically scheduled<br/>pipelines] --> E[No hardware scheduler]
-    E --> F[Lower W/FLOP than equivalent GPU]
-    E --> G[Compiler complexity is the price]
-
-    H[Trainium 3 systolic 512×128] --> I[Higher MXU utilization on dense<br/>GEMM]
-    I --> J[Project Rainier scales to 100 K+<br/>chips]
-
-    K[MTIA right-sized DDR5 for DLRM] --> L["10× lower TDP for the same DLRM throughput"]
-
-    M[NeuronLink 16-chip + EFAv3 SRD] --> N[Hyperscaler-friendly network at AWS<br/>scale]
-
-    O[Triton/NKI/Pallas porting] --> P[Data scientists can target ASICs<br/>without rewrites]
-
-    C & F & I & N --> Q["At >100K chip scale, custom silicon makes economic sense"]
-    G & O --> R["At <10K chip scale, GPU wins on time-to-deploy"]
+    A["Choose a workload and quality target"] --> B["Map its dominant operators"]
+    B --> C["Measure useful compute per byte"]
+    B --> D["Measure packing, fallback and collective time"]
+    C --> E["Replay traffic at the latency target"]
+    D --> E
+    E --> F["Cost per qualifying request"]
+    F --> G["Lifetime volume needed to recover design cost"]
 ```
 
 ---
@@ -228,14 +155,14 @@ flowchart TD
 |---|---|---|
 | Trainium 3 process | TSMC 3nm | spec |
 | Trainium 3 NeuronCores | 8 | per chip |
-| Trainium 3 HBM | 144 GB HBM3e | spec |
+| Trainium 3 HBM | 144 GiB HBM3e | spec |
 | Trainium 3 BW | 4.9 TB/s | spec |
 | Trainium 3 FP8 | 2.52 PFLOPS dense | spec |
-| Trainium 3 systolic | 512×128 | per Tensor Engine |
+| NeuronCore-v4 array | 128 × 128 physical PEs | MX mode packs four products per PE per cycle |
 | Trainium 3 scratchpad | 32 MiB/core × 8 = 256 MiB | per chip |
-| NeuronLink domain | 16 chips | UltraServer |
+| Trn3 UltraServer | 64 or 144 chips | deployment-specific scale-up group |
 | MTIA v2 PEs | 64 (8×8 mesh) | spec |
-| MTIA v2 memory | 4× DDR5 → ~200 GB/s | DLRM-sized |
+| MTIA v2 memory | 128 GB LPDDR5, 204.8 GB/s | DLRM-sized |
 | MTIA v2 TDP | ~90 W | low-power dense rack |
 | MTIA 300 memory | 216 GB HBM3E | ranking and recommendation training |
 | Project Rainier scale | 100 K+ Trainium chips | AWS deployment |

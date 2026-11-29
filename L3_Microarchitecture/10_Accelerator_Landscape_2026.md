@@ -31,56 +31,42 @@ This survey compares accelerator families by workload, memory, scale-up topology
 | Google | TPU v7 | Ironwood | – | 192 | 7.37 | 4.6 | – | ICI (9 216) + OCS | XLA / JAX / Pallas | ~900 |
 | Google | TPU 8t | v8 training (Broadcom) | – | 216 (HBM3e) | 6.53 | – | 12.6 | ICI superpod (9 600, 2 PB HBM) | XLA / JAX / Pallas | TBD |
 | Google | TPU 8i | v8 inference (MediaTek) | – | 288 (HBM3e) + 384 MB SRAM | 8.6 | – | 10.1 | Boardfly + CAE (→1M cluster) | XLA / JAX / Pallas | TBD |
-| AWS | Trainium 2 | NeuronCore-v3 | TSMC 5nm | 96 | 2.9 | 1.3 | – | NeuronLink (16) | Neuron + NKI | ~700 |
-| AWS | Trainium 3 | NeuronCore-v4 | TSMC 3nm | 144 | 4.9 | 2.52 | (MXFP4) | NeuronLink (16) | Neuron + NKI | ~900 |
+| AWS | Trainium 2 | NeuronCore-v3 | TSMC 5nm | 96 GiB | 2.9 | 1.3 | – | 16 per instance, 64 per UltraServer | Neuron + NKI | ~700 |
+| AWS | Trainium 3 | NeuronCore-v4 | TSMC 3nm | 144 GiB | 4.9 | 2.52 | (MXFP4) | Trn3 UltraServer (64 or 144) | Neuron + NKI | ~900 |
 | Meta | MTIA v2 | Artemis mesh | TSMC 5nm | 128 LPDDR5 | 0.2 | inference-tier | – | PCIe / Meta-internal | Triton-MTIA | 90 |
 | Meta | MTIA 300 | ranking and recommendation training | chiplets | 216 (HBM3E) | — | — | — | integrated Ethernet NICs | PyTorch / HCCL | — |
 | Cerebras | WSE-3 (IPO May 15, 2026) | wafer mesh | TSMC 5nm wafer | 44 (SRAM) | 21 000 (SRAM) | – (FP16: 125) | – | SwarmX (192 nodes) | Cerebras SDK | 23 000 (system) |
 | Groq | LPU | TSP | TSMC 14nm | 0.23 (SRAM) | (huge SRAM BW) | (~0.75 INT8) | – | GroqLink (600+) | Groq compiler | ~300 |
-| Tenstorrent | Blackhole | NoC mesh + RISC-V | TSMC 5nm | ~30 GB HBM3 | ~1.6 | ~1.0 | – | Ethernet NoC | TT-NN + Triton | ~300 |
+| Tenstorrent | Blackhole P150 card | Tensix tiles + NoC | — | 32 (GDDR6) | — | — | — | Ethernet | TT software stack | board dependent |
 | Huawei | Ascend 910C | DaVinci 3.0 | SMIC 7nm dual-die | 128 HBM3 | 3.2 | (INT8 emul.) | – | HCCS / CM-384 (384) | CANN + MindIE | ~600 |
 
 These are peak rates. Precision, sparsity and vendor-specific inference modes change the operation count. Use a workload benchmark at matched quality and latency to estimate sustained performance.
 
 ---
 
-## 2. Roofline ridge points (the universal scoring metric)
+## 2. Roofline for a decode projection
 
-Recall (from [Memory_Hierarchy_and_Roofline](03_Memory_Hierarchy_and_Roofline.md)): **ridge point = π/β**. Below ridge → memory-bound, above → compute-bound.
+For matrix multiplication $Y=XW$, let $X$ have shape $M\times K$ and $W$ have shape $K\times N$. Count one multiply-add as two FLOPs. If each BF16 weight crosses the HBM interface once per batch, work is $2MKN$ FLOPs and weight traffic is $2KN$ bytes. Arithmetic intensity at HBM is at most $M$ FLOP/byte in this cold-weight model. Inputs, outputs and spills lower it. Weight reuse across batches in a closer memory tier changes the byte count. [Roofline derivation](03_Memory_Hierarchy_and_Roofline.md)
 
-```mermaid
-%%{init: {"flowchart": {"defaultRenderer": "elk", "nodeSpacing": 60, "rankSpacing": 60, "htmlLabels": false}}}%%
-xychart-beta
-    title "Ridge points (FP8 / FP4 / BF16) — log-conceptual"
-    x-axis "Chip" ["WSE-3", "TPU v7", "H100 (FP8)", "B200 (FP8)", "B300 (FP8)", "B200 (FP4)", "MI355X (FP4)", "Rubin (FP4)"]
-    y-axis "Ridge (FLOP/B)" 0 --> 3000
-    bar [6, 626, 591, 562, 675, 1125, 2513, 2273]
-```
-
-The lower the bar, the more workloads are compute-bound on that chip. Cerebras inverts the regime entirely; FP4 generations push the ridge so high that essentially everything becomes memory-bound.
+For a MI455X, the published dense BF16 peak of 5 PFLOP/s divided by 23.3 TB/s local HBM bandwidth places the ideal ridge at about **215 FLOP/byte**. For $M=32$ and $K=N=8192$, weights occupy 134.2 MB. Reading them takes at least 5.76 µs at peak HBM bandwidth. The 4.29 GFLOPs take at least 0.86 µs at peak compute. The larger bound explains why a faster matrix engine alone buys little in this example. At $M=256$, a compute limit becomes possible. Confirm it by measuring achieved FLOPs, HBM bytes and kernel time over the same launch range. For a wafer with on-chip SRAM, calculate a separate bound at the interface that actually supplies the weights. [AMD MI455X specifications](https://www.amd.com/en/products/accelerators/instinct/mi400/mi455x.html)
 
 ---
 
 ## 3. Scale-up fabric comparison
 
-| Vendor | Fabric | Per-chip BW | Coherent domain | Topology | Switch tech |
+| Vendor | Fabric | Per-chip BW | Scale-up group | Topology | Switch tech |
 |---|---|---|---|---|---|
 | NVIDIA | NVLink 5 | 1.8 TB/s bidirectional | NVL72 (72) | switched all-to-all | electrical NVSwitch |
 | NVIDIA | NVLink 6 | 3.6 TB/s bidirectional | Vera Rubin NVL72 (72) | switched all-to-all | electrical NVLink switches |
 | AMD | xGMI | 0.45 TB/s (MI300X) | 8 | Direct mesh | none (direct) |
 | AMD | UALoE (Helios) | 3.6 TB/s bidirectional | 72 | switched all-to-all | Ethernet scale-up |
 | Google | ICI | ~50–100 GB/s/link | 9 216 (Ironwood pod) | 3D torus + OCS | Electrical (intra-rack) + MEMS optical (inter-rack) |
-| AWS | NeuronLink | ~200 GB/s/pair | 16 | Direct mesh | none |
+| AWS | NeuronLink v4 (Trn3) | path dependent | 64 or 144 chips | tiered PCIe Gen6 connectivity | switches and direct links |
 | Cerebras | SwarmX | 1.2 TB/s aggregate | 192 wafers | Broadcast tree | Optical switches |
 | Huawei | HCCS / CM-384 | ~0.4 TB/s | 384 (CM-384) | Mesh + optical | Custom |
 | Tenstorrent | Ethernet NoC | depends | Ethernet-scale | Standard Ethernet | Ethernet switches |
 
-Two design philosophies:
-
-- **Coherent domain wins** (NVIDIA, AMD, Google, AWS) — make every accelerator addressable as a single logical machine via cache-coherent interconnect.
-- **Scale-out everywhere** (Cerebras, Tenstorrent, sometimes AMD) — accept non-coherent inter-chip traffic, optimize the message-passing layer.
-
-For MoE training and large-TP workloads, coherent domain wins. For weight-streaming inference and dataflow architectures, scale-out is fine.
+A scale-up group specifies which devices can communicate over a fabric. Coherence additionally specifies which writes agents may observe and what synchronization establishes visibility. For tensor-parallel inference, count the collectives on the token's critical path and measure their latency at the actual shard size. For expert parallelism, trace bytes per source–destination pair and time the slowest rank. A fabric with ample aggregate bandwidth can still leave one heavily selected expert queuing.
 
 ---
 
@@ -97,15 +83,7 @@ For MoE training and large-TP workloads, coherent domain wins. For weight-stream
 | Groq | proprietary | Groq compiler | builtin | builtin | vendor compiler |
 | Tenstorrent | Python | TT compiler | TT-NN | TT-NN | TT-NN, Triton (forked) |
 
-Maturity ranking (approximate, 2026):
-
-1. CUDA — gold standard.
-2. XLA / JAX — strong in JAX users; weaker for PyTorch.
-3. ROCm 7 — caught up dramatically; ~85–95% perf parity for major frameworks.
-4. CANN — strong in China; bumpy outside the Huawei ecosystem.
-5. Neuron / NKI — production-ready for AWS Bedrock customers.
-6. Triton-MTIA — early adopter only.
-7. Cerebras, Groq and Tenstorrent target their hardware with vendor compilers.
+To evaluate a software stack, compile the same checkpoint and export the operator placement report for prefill and decode separately. A single host fallback inside a token loop adds a transfer and synchronization per token. Record fallback count, bytes moved, numerical agreement, warm-up cost and steady-state latency. Repeat on both short and long prompts. A successful compile is only the first observation in this comparison.
 
 ---
 
@@ -118,12 +96,12 @@ flowchart TD
 
     Q1 -->|Frontier dense pretraining ≥100B| TRAIN
     TRAIN --> T1[Compute-bound on dense GEMM]
-    T1 --> T2[Need large coherent domain for<br/>TP+EP]
+    T1 --> T2[Measure tensor-parallel collectives<br/>and scale-out gradients]
     T2 --> T3["NVL72 GB200/GB300 OR<br/>TPU v7 Ironwood pod OR<br/>Helios UALoE"]
 
     Q1 -->|MoE training| MOE
     MOE --> M1[All-to-all needs huge bisection]
-    M1 --> M2[NVL72 / TPU pod / Helios — anything<br/>with ≥72 coherent]
+    M1 --> M2[Map hot expert pairs locally<br/>Measure per-rank exchange tails]
 
     Q1 -->|Long-context inference >1M| LC
     LC --> L1[KV cache size dominates]
@@ -135,8 +113,8 @@ flowchart TD
     I1 --> I2["B200/MI355X for general workloads<br/>Trainium 3 / TPU v7 for fixed-shape steady-state"]
 
     Q1 -->|Latency-critical chat <1ms TTFT| LAT
-    LAT --> LA1[Need deterministic SRAM-only<br/>execution]
-    LA1 --> LA2["Groq LPU (now NVIDIA) — only viable production option"]
+    LAT --> LA1[Budget queue, prefill and first decode]
+    LA1 --> LA2["Measure user-visible TTFT at target load"]
 
     Q1 -->|DLRM / recommendation| DLRM
     DLRM --> D1[Low arithmetic intensity,<br/>embedding-heavy]
@@ -149,21 +127,16 @@ flowchart TD
 
 ---
 
-## 6. The economic axis
+## 6. Cost per million output tokens at a latency target
 
-Per-token cost ≈ (capex amortization + power + facility) / throughput. Rough estimates for Llama-3 70B inference:
+Fix the checkpoint, accepted output quality, input/output length distribution and arrival trace. Define *qualified output tokens* here as tokens from completed requests that meet both the time-to-first-token and inter-token latency targets. Charge the whole provisioned deployment over the observation window, including idle time, failed attempts and any extra hosts. For a full-window rate $G$ in qualified output tokens/s and deployment cost $C$ in dollars/hour, the cost per million qualified tokens is $10^6 C/(3600G)$.
 
-| Chip | $/1M tokens (approx) | Caveat |
-|---|---|---|
-| B200 (NVL72, batched) | $0.20 | best $/token for general-purpose |
-| MI355X (xGMI, batched) | $0.25 | catching up via ROCm 7 |
-| Trainium 3 | $0.18 | only with AWS Bedrock |
-| TPU v7 (batched) | $0.22 | only via Vertex AI |
-| Cerebras WSE-3 | $1.50 | premium — long-context advantage |
-| Groq LPU | $20.00 | illustrative low-latency scenario |
-| Ascend 910C (CM-384) | $0.30 | China-restricted ecosystem |
+| Illustrative configuration at the same offered load | Deployment cost/hour | Qualified output tokens/s | Cost per million qualified tokens |
+|---|---:|---:|---:|
+| A | $4 | 1,800 | $0.617 |
+| B | $6 | 3,000 | $0.556 |
 
-Numbers are illustrative; real numbers depend on contract pricing and workload mix.
+B pays for its higher hourly cost when its qualified throughput exceeds $1{,}800\times6/4=2{,}700$ tokens/s. If B delivers only 2,100 qualified tokens/s on a burstier replay while A still delivers 1,800, B costs $0.794 per million and A wins. These are assumed inputs for a sizing exercise. Report completion rate and p99 latency alongside cost so that dropping hard requests is visible. The [agentic endpoint chapter](../L8_Inference_and_Serving/11_Agentic_Inference.md#61-measuring-an-agentic-endpoint-mlperf-endpoints-v10) explains how to compare systems at matched interactivity.
 
 ---
 
@@ -187,15 +160,7 @@ What's gating each platform's growth:
 
 ## 8. Intel Gaudi / Ponte Vecchio
 
-Intel's datacenter AI accelerator line, derived from the Habana Gaudi architecture (acquired 2019), occupies a distinct niche:
-
-- **Intel Gaudi 3**: 8 nm TSMC, 96 GB HBM3, ~1.8 PFLOPS FP8, 900 W TDP.
-- **Architecture**: programmable VLIW tensor processors with local SRAM (not a GPU-style warp scheduler; closer to a TPU-style systolic array with explicit data-movement instructions).
-- **Software**: Habana SynapseAI with PyTorch integration; oneAPI/SYCL for custom kernels. The SynapseAI stack handles graph-level optimization, operator fusion, and distributed training across Gaudi nodes.
-- **Strategic context**: Intel has pivoted away from Ponte Vecchio (Xe-HPC GPU) for AI workloads; the Gaudi line is now the primary datacenter AI offering. Ponte Vecchio remains relevant for HPC/simulation but not for LLM training/inference at scale.
-- **Status**: Gaudi 3 shipping 2025, limited adoption vs NVIDIA/AMD. Key barriers: CUDA ecosystem lock-in, ROCm momentum, and Intel's own organizational instability in the accelerator division.
-
-Gaudi 3's FP8 throughput (~1.8 PF) places it between H100 and H200 in raw compute, but software maturity and scale-up fabric (Ethernet-based, no NVLink/UALink equivalent) limit its competitiveness for frontier-model training.
+Intel's Gaudi 3 combines matrix multiplication engines, programmable tensor cores and integrated Ethernet. Its 5 nm accelerator has 128 GB of HBM2e, 3.7 TB/s peak HBM bandwidth and about 1.8 PFLOPS peak matrix throughput at BF16 or FP8. At these published peaks the HBM ridge for either format is about 490 FLOP/byte. Converting a workload to FP8 can still cut weight traffic even when the advertised matrix rate is similar. Measure the resulting bytes, conversion overhead and output quality at the same batch size. [Intel Gaudi 3 architecture white paper](https://cdrdv2-public.intel.com/817486/gaudi-3-ai-accelerator-white-paper.pdf)
 
 ---
 
@@ -287,13 +252,9 @@ flowchart TD
 | MI455X matrix BF16 | 5 PFLOPS dense, 10.1 PFLOPS with structured sparsity | specify the operation count |
 | Frontier HBM capacity per chip | 192 GB (B200) → 432 GB (MI455X) | HBM4 era jump |
 | Vera Rubin NVL72 | 72 GPUs in one NVLink domain | map tensor-parallel groups to physical topology |
-| Largest aggregate-BW domain | TPU v7 pod — exabyte-scale aggregate | by chip count |
-| LPX memory hierarchy | 128 GB SRAM per 256-LPU rack | resident weights and activation traffic constrain placement |
-| Lowest ridge point | Cerebras 6 FLOP/B | inverts roofline |
-| Highest ridge point | MI355X FP4 ~2 513 FLOP/B | hardest to feed |
-| Best cost / token (general) | Trainium 3 ~$0.18/M | AWS Bedrock |
-| Most software-mature | NVIDIA CUDA | gold standard |
-| Most efficient W/FLOP | TPU v7, Trainium 3 (no scheduler overhead) | VLIW advantage |
+| LPX memory hierarchy | 128 GB SRAM per 256-LPU rack | budget resident weights and activation transfers |
+| MI455X dense BF16 HBM ridge | about 215 FLOP/byte | §2 derives when larger batches can change the bottleneck |
+| Throughput needed to break even | scales with deployment cost at fixed quality and latency | §6 gives a worked example |
 
 ---
 
@@ -301,7 +262,7 @@ flowchart TD
 
 **Q1.** *You're building a startup serving Llama-4 inference at 100K req/day, latency target 200 ms TTFT. Which chip family?*
 
-100K req/day = ~1 req/sec average — small. Latency target is GPU-comfortable (200 ms allows BS=8+ batching). Cost-optimize: B200 or MI355X via vLLM/SGLang. Skip Groq (latency overkill, cost prohibitive) and Cerebras (scale overkill). Skip TPU/Trainium unless you're already on GCP/AWS — vendor lock-in plus model-availability cost. Recommendation: rent B200 instances from any cloud, run vLLM with continuous batching.
+100,000 requests/day averages 1.16 requests/s. Suppose p95 prefill takes 120 ms and the first decode and transport together take 30 ms for a particular request. Its queue budget is just 50 ms. A 60 ms batching delay already breaks the 200 ms target for that request. Replay the busiest arrival window with real prompt lengths, collect per-request timestamps and sweep the maximum batching delay. Select a replica count and device using the measured latency distribution and the qualified cost in §6. Percentiles of separate stages cannot simply be added to obtain end-to-end p95.
 
 **Q2.** *Frontier lab pretraining 1T-parameter dense model. Chip family?*
 
@@ -309,18 +270,15 @@ A trillion parameters at two bytes per weight need 2 TB for weights alone. Size 
 
 **Q3.** *Long-context (4M tokens) inference for legal research. Chip?*
 
-KV cache for 4M tokens at 70B FP16 GQA = ~1 TB. Doesn't fit on any single GPU. Two paths:
-(a) **Mooncake/Dynamo on B300 NVL72** — KV cache global pool across 72 GPUs (288 GB × 72 = 20 TB) → fits with margin. Good for batched workloads.
-(b) **Cerebras** — model fits if 70B in FP8 = 70 GB > 44 GB on-wafer; needs MemoryX streaming. Good for single long-context queries with deterministic latency.
-Decision: B300 if cost-sensitive, Cerebras if "longest possible context per query" is the spec.
+For a hypothetical model validated at 4 million tokens with 80 layers, eight grouped-query KV heads, head dimension 128 and two-byte KV elements, each cached token uses $2\times80\times8\times128\times2=327{,}680$ bytes. One unshared sequence needs 1.311 TB of raw KV. Perfect eight-way head sharding gives 163.84 GB per GPU before weights, workspace or allocator slack. Replicating KV heads, sharing prefixes, or using sliding-window attention changes the result. Trace per-rank allocation at peak live context and measure per-token read traffic. Capacity establishes whether the request can be admitted. Effective bandwidth and exposed collectives determine whether it can be served interactively.
 
-**Q4.** *Why is Groq economically only viable for latency-critical inference?*
+**Q4.** *How much of a 70B model fits on one Groq 3 LPX rack?*
 
 A 70B model at two bytes per weight needs 140 GB before workspace. One LPX rack has 128 GB of SRAM. Lower precision, distributing weights, or placing only feed-forward weights on the LPUs changes the rack count. Compare amortized system cost per completed request at the required inter-token latency.
 
-**Q5.** *What workload makes Cerebras WSE-3 economically dominant?*
+**Q5.** *Does a 44 GB wafer SRAM make every layer a local-memory workload?*
 
-(a) **Per-query long-context** (no batching) where each query is a 1M-token document → Cerebras's deterministic per-query throughput beats GPU's batched amortization. (b) **Few-shot training of small models** — small model fits in 44 GB SRAM; CS-3's compute density is excellent for dense training of <22B parameter models. (c) **Streaming-inference where latency variance is unacceptable** — biological / pharmaceutical seq-modeling. Outside these niches, Cerebras's ~10× higher $/parameter loses to GPU economics.
+At one byte per weight, 70B weights occupy 70 GB. Even filling every byte of one original WSE-3 with weights leaves 26 GB elsewhere. For a chosen design, identify which layers reside on which wafer, what streams externally, and which activations cross wafer boundaries per token. Reuse across a batch can amortize a transfer, while a tight single-user latency target limits batch formation. Compare delivered tokens/s at that target and measure off-wafer bytes. Cerebras documents 44 GB SRAM and 21 PB/s of on-chip bandwidth for this generation. [Cerebras system description](https://www.sec.gov/Archives/edgar/data/2021728/000162828024041596/cerebras-sx1.htm)
 
 ---
 
@@ -335,6 +293,8 @@ A 70B model at two bytes per weight needs 140 GB before workspace. One LPX rack 
 - [AMD MI430X specifications](https://www.amd.com/en/products/accelerators/instinct/mi400/mi430x.html) and [Helios scale-up fabric](https://www.amd.com/en/technologies/cdna.html).
 - [Google eighth-generation TPU systems](https://cloud.google.com/blog/topics/ai-infrastructure/tpu-8tx-and-tpu-8i-max).
 - Cerebras IPO filing and S-1 (May 2026).
+- [Tenstorrent Blackhole board specifications](https://docs.tenstorrent.com/tt-system-firmware/boards/tenstorrent/tt_blackhole/doc/index.html).
+
 - NVIDIA–Marvell NVLink Fusion partnership announcement (March 31, 2026).
 - NVIDIA Spectrum-X MRC announcement (May 6, 2026).
 

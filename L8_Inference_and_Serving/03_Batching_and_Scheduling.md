@@ -487,6 +487,12 @@ Two workers can cache the same conversation at different tiers. A routing policy
 
 DirectKV addresses a different operation in the same hierarchy. During long-context decode, its attention kernels read CPU-resident KV directly over NVLink-C2C on systems such as GH200 and GB200. This frees GPU staging space but each remote read still consumes link and host-memory bandwidth. For a repeatedly reused block, compare total remote bytes over its lifetime with the one-time copy cost and available GPU cache space. A PCIe worker needs a separate bandwidth measurement. [Luo and Shen, OSDI 2026](https://www.usenix.org/conference/osdi26/presentation/luo)
 
+#### Decide when to promote a remote KV block
+
+Suppose a decode worker will scan a 64 MB block $n$ times. Use *measured effective payload rates for that access pattern*. As an illustrative example, direct attention reads host memory at 40 GB/s, a copy into HBM runs at 20 GB/s, and the HBM-resident kernel reads at 400 GB/s. With no overlap, staying remote costs $1.6n$ ms. Promotion costs $3.2+0.16n$ ms and occupies 64 MB of HBM. Promotion first wins at **three scans**. If the request finishes after two, or promotion evicts a more valuable prefix, the choice can reverse. A fully overlapped copy moves the crossover in the other direction.
+
+To test this on a server, replay the same token trace with (1) remote-only reads, (2) promotion at admission and (3) promotion after observed reuse. Hold the model, KV precision, batch shape and capacity limit fixed. Count host-link bytes, HBM occupancy, evicted blocks, and queue-to-first-token and inter-token latency for **all** requests. A faster promoted request alongside worse fleet p99 is evidence that the policy transferred the cost to another request. This example derives a placement rule under stated assumptions. [DirectKV platform and evaluation](https://www.usenix.org/conference/osdi26/presentation/luo)
+
 ## 8. Admission Control
 
 ### 8.1 When to accept new requests

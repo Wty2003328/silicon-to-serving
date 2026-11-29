@@ -13,6 +13,7 @@
 | Question | Read the evidence |
 |---|---|
 | Which limits change on Rubin, Helios and the new TPU packages? | [Product specifications and measured training time](L3_Microarchitecture/10_Accelerator_Landscape_2026.md#11-vera-rubin-nvl72-and-measured-training-time) |
+| When does a higher-hourly-cost system deliver cheaper useful tokens? | [Cost crossover at matched latency and quality](L3_Microarchitecture/10_Accelerator_Landscape_2026.md#6-cost-per-million-output-tokens-at-a-latency-target) |
 | What state must a serving engine retain for current open models? | [DeepSeek-V4-Pro and V4.1-Flash](L6_Algorithms_and_Models/07_Frontier_Models_2025_2026.md#17-compressed-context-in-v4-pro-and-asymmetric-work-in-v41-flash) · [Kimi K3.1 Pro](L6_Algorithms_and_Models/07_Frontier_Models_2025_2026.md#103-hybrid-attention-in-kimi-k3-and-k31-pro) |
 | Can collectives overlap training compute? | [Meta HCCL on MTIA 300 at SC26](L7_Training_Stack/02_Collectives_and_NCCL.md#64-offloading-a-collective-on-metas-mtia-300-sc26) |
 | Is a host-resident KV block worth fetching? | [CacheSched and DirectKV](L8_Inference_and_Serving/03_Batching_and_Scheduling.md#76-routing-a-prefix-across-gpu-and-host-memory-cachesched-sigops-atc-2026) |
