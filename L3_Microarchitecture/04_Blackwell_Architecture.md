@@ -13,7 +13,7 @@ Blackwell is **the** generation that made FP4 a hardware-supported tensor-core f
 1. **Dual-die packaging** (NV-HBI bridge) — first NVIDIA datacenter GPU exceeding the EUV reticle limit.
 2. **5th-gen tensor cores** with native FP4, FP6, MXFP4, NVFP4 support.
 3. **TMEM** — a dedicated tensor-operand SRAM tier separating wgmma traffic from SMEM.
-4. **NVLink 5** at 1.8 TB/s/GPU, supporting NVL72 (and eventually NVL576) coherent domains.
+4. **NVLink 5** at 1.8 TB/s/GPU, supporting 72-GPU NVL72 domains.
 5. **HBM3e at 8 TB/s/package**, growing to 12 TB/s on Blackwell Ultra (B300).
 
 This page covers all five; per-page focus on the architectural mechanisms, derivations, and L4 implications.
@@ -35,9 +35,7 @@ gantt
     B200 mainstream              :2024-09, 2026-12
     B300 (Ultra; 288 GB HBM3e)   :2025-01, 2026-12
     section Rubin
-    R100 sampling                :2026-09, 2027-03
-    R100 production              :2027-03, 2028-12
-    R-Ultra                      :2027-12, 2029-12
+    Rubin MLPerf Inference debut :milestone, 2026-09-16, 0d
 ```
 
 | Family | First ship | Process | Die config | HBM | TDP | Highlights |
@@ -47,8 +45,8 @@ gantt
 | Blackwell B100 | 2024 | TSMC 4NP | dual-die | 192 GB HBM3e | 700 W | early sample / DGX |
 | Blackwell B200 | 2024 | TSMC 4NP | dual-die | 192 GB HBM3e | 1000 W | mainstream FP4 part |
 | Blackwell Ultra B300 | 2025 | TSMC 4NP | dual-die | 288 GB HBM3e | 1200 W | larger HBM, higher TDP |
-| Rubin R100 (announced) | 2026 | TSMC 3NP | dual-die | 288 GB HBM4 | ~1500 W | NVLink-6, FP3 likely; Vera Rubin platform |
-| Rubin Ultra (announced) | 2027 | TSMC 3NP / A16 | quad-die | ~512 GB HBM4 | ~1800 W | NVL576 domain; announced at GTC March 2026 |
+| Rubin GPU | 2026 | 3 nm class | dual-die | 288 GB HBM4 | — | NVLink 6, NVL72 |
+| Rubin Ultra | roadmap | — | — | — | — | future platform |
 
 ---
 
@@ -122,7 +120,7 @@ For most workloads the penalty is negligible (decode is HBM-bound; the few extra
 | **NVFP4** | B200 | 4× | NVIDIA variant (K=16, FP8 scale) |
 | **FP6 E3M2** | B200 | 3× | research |
 | **MX-FP8** | B200 | 2× | block-scaled FP8 |
-| FP3 (announced) | R100 | 8× | Rubin frontier |
+| 3-bit LUT weight representation | Rubin | format-dependent | indexed matrix-B weights |
 
 ### 3.2 Sub-word SIMD inside the tensor core
 
@@ -369,12 +367,9 @@ The NVSwitch-4 ASIC (Blackwell generation) features:
 - ~300 W TDP per ASIC, liquid-cooled
 - 9 trays × 2 ASICs × 300 W = 5.4 kW just for NVSwitch — significant fraction of rack power
 
-#### 6.3 NVL576 (announced for Vera Rubin at GTC 2026)
+#### 6.3.1 Rubin scale-up
 
-- 576-GPU coherent domain via 2-tier NVSwitch + optical interconnects.
-- Required for trillion-parameter dense models in TP+EP mode.
-- Scale-out (multi-NVL576) still goes via InfiniBand at L4.
-- Officially announced as part of the Vera Rubin platform at GTC March 2026.
+NVLink 6 increases per-GPU bidirectional bandwidth to 3.6 TB/s. Vera Rubin NVL72 connects 72 GPUs in one switched domain. Use a scale-out network model for traffic between standard NVL72 racks. [NVIDIA rack topology](https://developer.nvidia.com/blog/inside-the-nvidia-rubin-platform-six-new-chips-one-ai-supercomputer/)
 
 ---
 
@@ -443,22 +438,9 @@ at a strict 10 °C inlet-to-outlet rise (HBM thermal-zone-2 requires inlet ≤ 3
 
 ---
 
-## 9. Rubin outlook
+## 9. Blackwell to Rubin
 
-Announced at GTC March 2026 as the **Vera Rubin** platform (Vera CPU + Rubin GPU). Public projections confirmed:
-
-- **Platform name:** Vera Rubin (Vera ARM CPU + Rubin GPU)
-- **Process:** TSMC 3NP (Rubin) → A16 (Rubin Ultra)
-- **Die config:** dual-die (Rubin) → quad-die (Rubin Ultra)
-- **HBM:** HBM4 → HBM4e
-- **Compute:** ~25 PFLOPS FP8 / ~50 PFLOPS FP4 (Rubin), 2× more for Ultra
-- **NVLink:** NVLink-6 at 3.6 TB/s/GPU
-- **Coherent domain:** NVL576 → NVL576-Ultra
-- **TDP:** ~1 500 W → ~1 800 W
-
-The headline architectural change: with **High-NA EUV** halving the reticle field, dies must shrink in area and packages must grow in die-count. Rubin will normalize 4-die compute clusters; Rubin Ultra will push to 6-die. NV-HBI evolves to NV-HBI-2 with hybrid bonding.
-
-> Full Vera Rubin platform detail — confirmed specs, the Vera CPU, the VR200 NVL144 rack, and the Rubin CPX prefill GPU — lives in [Accelerator_Landscape_2026](10_Accelerator_Landscape_2026.md) §11.
+Rubin retains a 72-GPU rack configuration and moves to HBM4 and NVLink 6. At 288 GB and up to 22 TB/s per GPU, its local HBM can service a larger byte stream per decode step. The relative gain depends on how much time a workload spends on memory, computation and communication. See the [accelerator landscape](10_Accelerator_Landscape_2026.md#11-vera-rubin-nvl72-and-measured-training-time) for a fixed-scale training comparison. [Rubin architecture](https://developer.nvidia.com/blog/inside-nvidia-rubin-gpu-architecture-powering-the-era-of-agentic-ai/)
 
 ---
 

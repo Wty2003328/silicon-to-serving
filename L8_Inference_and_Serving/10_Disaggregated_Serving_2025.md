@@ -257,7 +257,7 @@ vLLM V1 integrates with NIXL for KV transfer. Supports disaggregated prefill/dec
 
 ### 4.6 Attention-FFN Disaggregation (AFD)
 
-Originating from the NVIDIA-Groq acquisition (2025), Attention-FFN Disaggregation (AFD) takes disaggregation a step further than prefill/decode splitting. Instead of separating by inference phase, AFD separates **within the decode stage itself**, splitting each transformer layer into two operations serviced by different hardware:
+Attention-FFN Disaggregation (AFD) partitions individual layers across resources. NVIDIA describes one implementation on Rubin GPUs and Groq 3 LPX. Instead of separating by inference phase, AFD separates **within the decode stage itself**, splitting each transformer layer into two operations serviced by different hardware:
 
 - **Attention half:** Multi-head attention + KV lookup. Memory-bandwidth-bound (reads KV cache, writes attention output). Served on GPUs with high HBM bandwidth (H200, B200).
 - **FFN half:** Feed-forward network (two large GEMMs). Compute-bound. Served on LPUs (Language Processing Units, from Groq) or high-FLOPS GPUs.
@@ -689,7 +689,7 @@ Failure rate: $4020 / 2.1 \times 10^9 = 1.9 \times 10^{-6}$, or 0.00019%. Well w
 10. NVIDIA Dynamo 1.0 multimodal E/P/D disaggregation -- GTC 2025 technical sessions.
 11. vLLM v1 bidirectional KV transfer and MooncakeStoreConnector -- vLLM project documentation, 2025.
 12. SGLang decode radix cache -- SGLang project documentation, 2025.
-13. Attention-FFN Disaggregation (AFD) -- NVIDIA-Groq acquisition integration, 2025.
+13. [NVIDIA Groq 3 LPX architecture and attention/FFN mapping](https://developer.nvidia.com/blog/inside-nvidia-groq-3-lpx-the-low-latency-inference-accelerator-for-the-nvidia-vera-rubin-platform/).
 14. TurboQuant: 2-bit KV quantization for inference serving -- arXiv, 2025.
 
 ---

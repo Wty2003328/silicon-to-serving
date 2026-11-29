@@ -78,7 +78,7 @@ Tradeoff: data scientists never need to write low-level code; ML systems enginee
 
 ### 1.6 Where Cerebras loses
 
-- **Frontier-model dense pretraining** — TPU/NVL576 + standard transformers wins on $/parameter at the largest scale.
+- **Frontier-model dense pretraining** — TPU pods or NVL72 clusters + standard transformers wins on $/parameter at the largest scale.
 - **Ecosystem** — no PyTorch native, custom toolchain.
 - **Per-system cost** — a CS-3 is ~$3 M; comparable to ~10 GB200 superchips. Throughput for typical workload is ~5× a B200, so ~50% per-FLOPS premium for the architectural advantages.
 

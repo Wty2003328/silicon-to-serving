@@ -169,7 +169,7 @@ flowchart TD
 
 ### 2.3 Two-Phase (Evaporative) Cooling
 
-For future racks exceeding 200 kW (e.g., NVL144, Rubin Ultra), single-phase liquid cooling requires impractical flow rates. Two-phase cooling uses the latent heat of vaporization $h_{fg}$:
+Above 200 kW per rack, the required single-phase coolant flow depends on the allowed temperature rise and facility plumbing. Two-phase cooling uses the latent heat of vaporization $h_{fg}$:
 
 $$Q = \dot{m}_{evap} \cdot h_{fg} + \dot{m}_{total} \cdot C_p \cdot \Delta T$$
 
@@ -280,42 +280,29 @@ NVL36x2 is an alternative deployment configuration that splits the 72-GPU NVLink
 - The facility can support 120+ kW per rack and reinforced floor loading.
 - Lowest-latency all-reduce is a hard requirement.
 
-### 3.3 Groq 3 LPX (NVIDIA Acquisition)
+### 3.3 NVIDIA Groq 3 LPX
 
-Groq (acquired by NVIDIA) produces the Groq 3 LPX rack-scale inference system:
+LPX connects 256 LPUs with 128 GB aggregate SRAM. NVIDIA specifies 40 PB/s **inside the SRAM arrays**, 640 TB/s **between LPUs**, and 315 PFLOPS peak FP8 compute. In heterogeneous decode, attention can stay with the GPU's KV state while expert weights reside on LPUs. Size the activation traffic at that boundary before counting either peak toward the decode budget. [LPX architecture](https://developer.nvidia.com/blog/inside-nvidia-groq-3-lpx-the-low-latency-inference-accelerator-for-the-nvidia-vera-rubin-platform/)
 
-- **256 LPU (Language Processing Unit) chips** per rack
-- **315 PFLOPS** aggregate compute
-- **128 GB SRAM** (on-chip, no external HBM)
-- **40 PB/s internal bandwidth** — all-to-all chip-to-chip fabric
-- **Architecture**: deterministic, SRAM-only inference — no HBM, no DRAM. All weights loaded into on-chip SRAM.
-- **Target workload**: ultra-low-latency inference (batch-1, single-digit ms TTFT)
+### 3.4 NVIDIA Vera Rubin NVL72
 
-The Groq approach eliminates the memory wall by putting all model weights in on-chip SRAM. This limits per-rack model capacity to ~128 GB (enough for ~70B FP8 or ~140B FP4), but achieves near-theoretical utilization because there is no memory bandwidth bottleneck.
+Eighteen compute trays each hold four GPUs and two Vera CPUs. NVLink switches connect the 72 GPUs. Scale-out NICs connect racks. A design using eight such racks has 576 GPUs across eight local domains. Cross-rack expert exchanges include a scale-out hop. [NVIDIA topology](https://developer.nvidia.com/blog/inside-the-nvidia-rubin-platform-six-new-chips-one-ai-supercomputer/)
 
-### 3.4 NVIDIA NVL576
+```mermaid
+flowchart LR
+    subgraph A["Vera Rubin NVL72 rack A"]
+        A0["Local GPU"] <--> AS["NVLink 6 switches"]
+        AS <--> A1["Local expert GPU"]
+    end
+    A0 <--> AN["Scale-out NIC"]
+    AN <--> F["Scale-out fabric"]
+    F <--> BN["NIC in rack B"]
+    BN <--> B0["Remote expert GPU"]
+```
 
-NVL576 extends NVL72 to 576 GPUs by connecting 8 NVL72 racks via NVLink Network (extended NVLink over active optical cables):
+### 3.5 AMD Helios
 
-- 576 GPUs, 416 Grace CPUs
-- Intra-rack: NVSwitch spine (129.6 TB/s per rack)
-- Inter-rack: NVLink Network at 400 GB/s per GPU, 8 links per GPU dedicated to inter-rack
-- Total inter-rack BW: $576 \times 400 / 2 = 115.2$ TB/s bidirectional
-- Note: this is NOT non-blocking — each GPU only has 8 inter-rack links out of 18 total
-
-### 3.5 AMD Helios (UALink Rack)
-
-AMD's Helios rack architecture uses UALink 1.0 to connect MI400-class "Altair" GPUs (MI450, MI430X, MI455X):
-
-- **Confirmed rack configurations**: 64, 72, or 128 GPUs per rack
-- **UALoE72 configuration**: confirmed 72-GPU UALink domain matching NVL72 scale
-- **Scale-up domain**: up to 1,024 GPUs via UALink
-- **Per-GPU UALink BW**: 800 GB/s (4 links × 200 GB/s)
-- **Topology**: fat-tree of UALink switches within the rack/pod
-- **CPU**: AMD EPYC Turin
-- **TDP**: estimated 100–120 kW per rack (72-GPU config), up to ~200 kW (128-GPU config)
-- **Supply chain**: ZT Systems ($4.9B AMD acquisition) for rack engineering; Sanmina as NPI partner
-- **Key differentiator**: the 1,024-accelerator scale-up domain means tensor parallelism can extend across racks within the UALink fabric, without going through the Ethernet/IB scale-out network
+Helios uses 18 four-GPU trays with 72 MI455X or MI450X GPUs. AMD quotes 3.6 TB/s of bidirectional UALoE scale-up bandwidth per GPU. A MI455X rack has 31.104 TB aggregate HBM4, while a MI450X rack has 20.736 TB. Both expose the same peak local memory bandwidth per GPU. [AMD Helios and MI450X](https://www.amd.com/content/dam/amd/en/documents/products/accelerators/instinct/amd-instinct-mi450x-brochure.pdf)
 
 ### 3.6 Google TPU v7 Pod
 
@@ -343,142 +330,19 @@ Cerebras takes a fundamentally different approach: one wafer-scale engine (WSE-3
 
 The Cerebras approach eliminates the traditional memory wall by placing all parameters in on-chip SRAM during compute, streaming weights from MemoryX as needed.
 
-### 3.8 Comparison Table
+### 3.8 Rack resources and measurement boundaries
 
-| Property | NVL72 | NVL576 (Blackwell) | NVL576 (Rubin R100) | Helios | TPU v7 Pod | CS-3 | Groq 3 LPX |
-|---|---|---|---|---|---|---|---|
-| Accelerators | 72 B300 | 576 B300 | 576 R100 | 64/72/128 MI455X | ~8,960 TPU v7 | 1 WSE-3 | 256 LPU chips |
-| FP4/FP8 Compute | 324 PFLOP/s | 2,592 PFLOP/s | 4,320 PFLOP/s | ~2,048 PFLOP/s (FP8) | ~1,800 PFLOP/s (BF16) | 125 PFLOP/s (FP16) | 315 PFLOP/s |
-| Total HBM/SRAM | 13.5 TB | 108 TB | 162 TB (HBM4) | ~31 TB (72-GPU) | ~179 TB | 44 GB SRAM | 128 GB SRAM |
-| Scale-up BW | 129.6 TB/s | 115.2+ TB/s | ~1,036+ TB/s (NVLink-6) | ~819 TB/s | ~14.3 TB/s (ICI) | 21 PB/s (on-die) | 40 PB/s |
-| Scale-up topology | Clos (NVSwitch) | Extended Clos | Extended Clos (NVLink-6) | Fat-tree (UALink) | 3D torus + OCS | Wafer-scale mesh | All-to-all chip fabric |
-| TDP | ~120 kW | ~960 kW | ~864 kW (108 kW/rack) | ~100 kW/rack (72-GPU) | ~3,600 kW/pod | ~15 kW/unit | ~30 kW |
-| Cooling | D2C liquid | D2C liquid | D2C liquid | D2C liquid | D2C + air hybrid | Air (per unit) | Air |
-| Mass | ~3,000 kg | ~24,000 kg | ~24,000 kg | ~2,500 kg/rack | Custom | ~50 kg/unit | ~500 kg |
-| Inter-rack link | NDR400 per NVSwitch | NVLink Network | NVLink-6 (active optical) | UALink + Ethernet | ICI + OCS | SwarmX Ethernet | Ethernet |
-
-### 3.9 Rubin / Rubin Ultra Rack Architectures
-
-NVIDIA's Rubin generation (announced at GTC March 2026 as part of the **Vera Rubin** platform — Vera CPU + Rubin GPU) extends the NVL rack architecture with new GPU silicon, HBM4 memory, and NVLink-6 interconnect, enabling much larger single-NVLink domains.
-
-#### NVIDIA Rubin R100 GPU
-
-The Rubin R100 is the next-generation GPU succeeding the Blackwell B200/B300:
-
-| Property | Value | Notes |
-|---|---|---|
-| Process node | TSMC 3NP (N3P) | 2nd-gen 3 nm with improved density |
-| Die configuration | Dual-die (similar to Blackwell) | Two reticle-limit dies on package |
-| HBM | 288 GB HBM4 | 8 stacks, ~2 TB/s per stack |
-| NVLink | NVLink-6 (projected) | ~400 GB/s per link, 18 links per GPU |
-| FP4 compute | ~7.5 PFLOP/s (projected) | ~1.7× Blackwell B300 |
-| TDP | ~1,500 W (projected) | 25% increase over B300's 1,200 W |
-
-The jump from HBM3e to HBM4 brings higher per-stack bandwidth (~2 TB/s vs ~1.6 TB/s on HBM3e) and higher density (36 GB per stack vs 24 GB), enabling 288 GB total HBM — enough to hold a 175B-parameter model in FP16 on a single GPU.
-
-#### NVL576: 576-GPU NVLink Domain (announced for Vera Rubin at GTC 2026)
-
-The Rubin-generation NVL576 creates the largest single NVLink domain to date by connecting 576 R100 GPUs:
-
-```mermaid
-%%{init: {"flowchart": {"defaultRenderer": "elk", "nodeSpacing": 60, "rankSpacing": 60, "htmlLabels": false}}}%%
-flowchart TB
-    subgraph NVL576["NVL576 (576 Rubin R100 GPUs)"]
-        direction LR
-        R0["Rack 0: 72 × R100"]:::rack
-        R1["Rack 1: 72 × R100"]:::rack
-        R2["Rack 2: 72 × R100"]:::rack
-        R3["Rack 3: 72 × R100"]:::rack
-        R4["Rack 4: 72 × R100"]:::rack
-        R5["Rack 5: 72 × R100"]:::rack
-        R6["Rack 6: 72 × R100"]:::rack
-        R7["Rack 7: 72 × R100"]:::rack
-    end
-    R0 <-->|"NVLink-6 (active optical)"| R1
-    R1 <-->|"NVLink-6 (active optical)"| R2
-    R2 <-->|"NVLink-6 (active optical)"| R3
-    R3 <-->|"NVLink-6 (active optical)"| R4
-    R4 <-->|"NVLink-6 (active optical)"| R5
-    R5 <-->|"NVLink-6 (active optical)"| R6
-    R6 <-->|"NVLink-6 (active optical)"| R7
-    classDef rack fill:#fde68a,stroke:#b45309,color:#000
-```
-
-**Key specs**:
-- 576 GPUs in a single NVLink domain via NVLink-6
-- Aggregate HBM4: $576 \times 288 = 165{,}888$ GB $\approx 162$ TB
-- Aggregate FP4 compute: $576 \times 7.5 = 4{,}320$ PFLOP/s
-- NVLink-6 intra-rack: NVSwitch spine with copper backplane (same as NVL72)
-- NVLink-6 inter-rack: active optical cables connecting NVSwitch trays across 8 racks
-- Total TDP: $576 \times 1{,}500 = 864$ kW across 8 racks (~108 kW per rack)
-- Cooling: D2C liquid, ~40 GPM per rack
-
-The NVL576's 576-GPU domain enables **tensor parallelism up to TP=576** without leaving the NVLink fabric. More critically for MoE models, it enables **expert parallelism across 576 GPUs** with NVLink-bandwidth all-to-all communication — avoiding the network bottleneck that plagues MoE training on smaller domains (see below).
-
-#### NVL36x2: Dual-Rack Configuration
-
-An alternative to the full NVL576 is the NVL36x2, which splits each 72-GPU domain into two 36-GPU halves connected via NVSwitch:
-
-```ascii-graph
-Rack A: 36 GPUs + 4-5 NVSwitches  ←→ NVLink inter-rack ←→  Rack B: 36 GPUs + 4-5 NVSwitches
-```
-
-**Why NVL36x2 exists**:
-- Reduced NVSwitch count per half-domain (4–5 vs 9 in NVL72) lowers cost
-- Shorter copper backplane runs within each 36-GPU half (relaxes signal integrity constraints)
-- Suitable for workloads that don't need the full 72-GPU NVLink domain — e.g., TP=36 inference serving, or EP=36 MoE models
-- Two NVL36x2 halves can serve different models or different inference workloads independently
-
-**Tradeoff vs NVL72**: the NVL36x2 has lower intra-domain bandwidth (each 36-GPU half has half the NVLink bandwidth of a full 72-GPU domain) and a bottleneck at the inter-rack NVLink links. For communication-heavy workloads (large TP, all-to-all), the NVL72 or NVL576 is preferred.
-
-#### Rubin Ultra (Projected 2027)
-
-The Rubin Ultra is the follow-on to Rubin, expected in 2027:
-
-| Property | Value | Notes |
-|---|---|---|
-| Process node | TSMC 3NP / A16 | Potential backside power delivery |
-| Die configuration | Quad-die (4 reticle-limit dies) | 2× Rubin's dual-die |
-| HBM | ~512 GB HBM4 | 12 or 16 stacks (projected) |
-| FP4 compute | ~15 PFLOP/s (projected) | ~2× Rubin R100 |
-| TDP | ~1,800 W (projected) | Approaching practical D2C liquid cooling limit |
-| Expected rack config | NVL576 class or larger | Potential 1,152-GPU domain |
-
-At 1,800 W TDP, Rubin Ultra pushes direct-to-chip liquid cooling to its practical limit. Two-phase evaporative cooling (Section 2.3) becomes increasingly attractive at this power level. The quad-die design essentially puts two Rubin-class GPUs in one package, with die-to-die interconnect (NVLink-C2C or successor) providing transparent memory access across all four dies.
-
-#### NVL72 (Blackwell) vs NVL576 (Rubin) Comparison
-
-| Property | NVL72 (Blackwell B300) | NVL576 (Rubin R100) | Factor |
+| Resource | Vera Rubin NVL72 | Helios with MI455X | NVIDIA Groq 3 LPX |
 |---|---|---|---|
-| Domain size | 72 GPUs | 576 GPUs | 8× |
-| GPU HBM | 192 GB HBM3e | 288 GB HBM4 | 1.5× |
-| Aggregate HBM | 13.5 TB | 162 TB | 12× (8× GPUs × 1.5× per GPU) |
-| FP4 compute per GPU | 4.5 PFLOP/s | 7.5 PFLOP/s | 1.7× |
-| Aggregate FP4 compute | 324 PFLOP/s | 4,320 PFLOP/s | 13.3× |
-| GPU TDP | 1,200 W | 1,500 W | 1.25× |
-| Rack TDP (GPU only) | ~86 kW | ~108 kW | 1.26× |
-| Total system TDP | ~120–140 kW | ~108 kW per rack × 8 = ~864 kW | ~6–7× |
-| NVLink BW (intra-rack) | 129.6 TB/s | 129.6 TB/s per rack | 1× per rack |
-| Scale-up topology | Single-rack Clos | 8-rack extended Clos | 8-rack domain |
-| Cooling per rack | D2C liquid, ~45 GPM | D2C liquid, ~40 GPM | Similar |
-| Max TP degree | 72 | 576 | 8× |
+| Accelerators | 72 GPUs | 72 GPUs | 256 LPUs |
+| Aggregate local capacity | 20.736 TB HBM4 | 31.104 TB HBM4 | 128 GB SRAM |
+| Placement decision | Keep frequent tensor-parallel collectives on NVLink | Place experts to balance UALoE traffic and HBM reads | Place feed-forward weights in SRAM and budget activation transfers |
 
-#### Why NVL576 Matters for Expert Parallelism
+All capacities use decimal units. The memory is distributed across devices. [Rubin](https://developer.nvidia.com/blog/inside-the-nvidia-rubin-platform-six-new-chips-one-ai-supercomputer/) · [Helios](https://www.amd.com/en/products/accelerators/instinct/mi400/mi455x.html) · [LPX](https://developer.nvidia.com/blog/inside-nvidia-groq-3-lpx-the-low-latency-inference-accelerator-for-the-nvidia-vera-rubin-platform/)
 
-Mixture-of-Experts (MoE) models like DeepSeek-V3 (671B, 256 experts) and Mixtral require an **all-to-all communication** step every forward pass: each token must send its activations to the correct expert GPUs and receive the results back. This all-to-all is the primary communication bottleneck in MoE training and inference.
+### 3.9 Worked example for expert placement
 
-On an NVL72 (72 GPUs), an MoE model with 256 experts and EP=72 has:
-- 72 GPUs hosting ~3–4 experts each
-- All-to-all across 72 GPUs over NVLink (129.6 TB/s)
-- All-to-all latency: ~1–5 ms per layer (NVLink-speed)
-
-On an NVL576 (576 GPUs), the same model with EP=576 can:
-- Host each expert on ~2 GPUs (256 experts / 576 GPUs ≈ 0.44 experts per GPU, meaning most GPUs host 0 or 1 expert)
-- All-to-all across 576 GPUs over NVLink-6
-- Avoid falling off the NVLink bandwidth cliff: inter-rack NVLink-6 maintains high bandwidth (unlike scale-out InfiniBand/Ethernet which is 10–50× slower)
-- Enable much larger MoE models: a 1,024-expert model with EP=576 places ~1–2 experts per GPU, fitting comfortably
-
-The key insight: **NVL576 expands the high-bandwidth domain to cover the typical EP degree of large MoE models**, keeping all-to-all on NVLink rather than falling back to scale-out networking. This can improve MoE training throughput by 2–5× compared to multi-rack EP over InfiniBand, where all-to-all latency dominates.
+A model with 256 equal-size experts can place four experts on 40 GPUs and three on 32 GPUs in a 72-GPU domain (160 + 96 = 256). That balances weight capacity to within one expert. Routing can still overload a single rank. Capture the send/receive byte matrix for one decode batch and report the slowest rank's exchange time. Across two racks, also count the bytes crossing the boundary. Replicating a hot expert costs memory but can remove a repeated cross-rack transfer.
 
 ---
 
@@ -533,10 +397,9 @@ flowchart TD
     Q["36 NDR uplinks per rack"] --> R["3,600 cables per 100-rack cluster"]
     R --> S["Cable management = major planning exercise"]
 
-    T["Rubin R100: 288 GB HBM4, ~1,500 W"] --> U["NVL576: 576-GPU NVLink domain"]
-    U --> V["162 TB aggregate HBM, 4,320 PFLOP/s FP4"]
-    V --> W["EP up to 576 GPUs for MoE all-to-all on NVLink"]
-    W --> X["2-5× MoE throughput vs multi-rack EP over InfiniBand"]
+    T["72 Rubin GPUs per rack"] --> U["NVLink 6 scale-up"]
+    U --> V["Place frequent peer transfers locally"]
+    V --> W["Measure scale-out traffic for remote experts"]
 ```
 
 ---
@@ -558,11 +421,11 @@ flowchart TD
 | Two-phase h_fg (water) | 2,260 kJ/kg | 540× more than sensible heat (C_p·ΔT = 41.8 kJ/kg) |
 | NVL72 mass | ~3,000 kg | Floor loading ~4,167 kg/m² — needs reinforcement |
 | NVL72 scale-out links | 36 NDR400 cables | 9 NVSwitches × 4 uplinks each |
-| Helios UALink domain | 64/72/128 GPUs per rack | UALoE72 confirmed; 1,024 max domain |
-| Groq 3 LPX rack | 256 LPU chips, 315 PFLOPS | 128 GB SRAM, 40 PB/s internal BW |
-| Rubin R100 HBM4 | 288 GB | 1.5× B300; holds 175B FP16 on one GPU |
-| NVL576 (Rubin) aggregate HBM | 162 TB | 12× NVL72; enables EP up to 576 GPUs |
-| NVL576 (Rubin) aggregate compute | 4,320 PFLOP/s (FP4) | 13.3× NVL72 |
+| Helios UALoE domain | 72 GPUs | single-rack scale-up |
+| Groq 3 LPX rack | 256 LPUs, 315 PFLOPS FP8 | 128 GB SRAM, 40 PB/s aggregate on-chip SRAM bandwidth |
+| Rubin GPU HBM4 | 288 GB | a 175B model needs 350 GB for two-byte weights alone |
+| Vera Rubin NVL72 aggregate HBM | 20.736 TB | 72 × 288 GB distributed |
+| Vera Rubin NVL72 NVFP4 inference peak | 3,600 PFLOPS | 72 × 50 PFLOPS |
 | Rubin Ultra TDP (projected) | ~1,800 W | Approaches D2C liquid cooling practical limit |
 | TPU v7 pod size | ~8,960 chips | 3D torus + OCS |
 | Cerebras WSE-3 on-die BW | 21 PB/s | Inverts the roofline; compute-bound on almost everything |

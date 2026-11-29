@@ -25,9 +25,9 @@ This page covers CDNA 3 (MI300X), CDNA 4 (MI355X), and the rack-scale Helios arc
 | CDNA 3 | MI325X | 2024 | N5 + N6 | 256 GB HBM3e | 1 000 W | Memory-capacity refresh |
 | CDNA 4 | MI350X | 2025 | TSMC N3 (XCD) + N6 base | 288 GB HBM3e | 750 W (air) | Matrix-core overhaul; FP4/FP6 support |
 | CDNA 4 | MI355X | 2025 | N3 + N6 | 288 GB HBM3e | 1 000 W (liquid) | Liquid-cooled, full FP4/FP6 throughput |
-| CDNA 5 | MI455X (Altair, flagship) | H2 2026 | TSMC N2 ×12 XCD + N3 ×3 base | 432 GB HBM4, 19.6 TB/s | ~1 200 W | 320 B transistors; 40 PF FP4 / 20 PF FP8 dense; Helios, native UALink |
-| CDNA 5 | MI450 (Altair, volume) | H2 2026 | TSMC N2 | 432 GB HBM4, 19.6 TB/s | lower envelope | Volume hyperscale SKU; same memory subsystem as MI455X |
-| CDNA 5 | MI430X (Altair, HPC) | H2 2026 | TSMC N2 | 432 GB HBM4, 19.6 TB/s | ~1 100 W | FP64-optimized for HPC / sovereign AI |
+| CDNA 5 | MI455X | 2026 | chiplets | 432 GB HBM4, 23.3 TB/s | — | 40.3 PF MXFP4 and 20.1 PF MXFP8 peak |
+| CDNA 5 | MI450X | announced Nov 2026 | chiplets | 288 GB HBM4, 23.3 TB/s | — | same peak compute and connectivity as MI455X |
+| CDNA 5 | MI430X | announced | chiplets | 432 GB HBM4, 23.3 TB/s | — | FP64-oriented HPC variant |
 | CDNA 4 | MI350P | 2025 | PCIe card | 144 GB HBM3E | 350 W (air) | PCIe accelerator; ~40% faster FP16/FP8 than H200 NVL |
 
 ---
@@ -188,20 +188,9 @@ Note: AMD MI300X has *more* on-die SRAM (Infinity Cache) than B200's L2 (256 MB 
 
 This is AMD's structural disadvantage for MoE training: 8-GPU all-to-all bandwidth caps EP capacity. NVIDIA's NVL72 supports 9× more GPUs in the coherent domain.
 
-### 5.2 UALink (Helios / MI400)
+### 5.2 Helios scale-up fabric
 
-To close the gap, AMD + Broadcom + Cisco + others formed the UALink consortium. UALink-1.0 (Helios):
-
-- ~200 GB/s/link bidirectional.
-- 72-GPU coherent domain (matching NVL72).
-- Open standard (no NVIDIA royalty).
-- Transparent switch fabric — competitor to NVLink + NVSwitch.
-
-Helios racks (MI400-class "Altair" series) target 2026 deployment. The bet: open-standard rack fabrics undercut NVLink lock-in.
-
-**Confirmed Helios rack configurations:** 64, 72, or 128 GPUs per rack. The UALoE72 configuration (72-GPU UALink domain) is confirmed, matching NVL72's scale-up domain.
-
-**Supply chain:** ZT Systems ($4.9B acquisition by AMD) provides rack-level engineering and integration. Sanmina serves as NPI (New Product Introduction) partner for manufacturing. Engineering samples are on track for H2 2026.
+AMD specifies a single-hop, switched Ultra Accelerator Link over Ethernet (UALoE) domain spanning 72 GPUs. The per-GPU 3.6 TB/s figure sums both directions. Traffic across racks uses a separate scale-out path. Measure all-to-all time with the intended rank placement and expert skew before estimating MoE throughput. [AMD CDNA architecture](https://www.amd.com/en/technologies/cdna.html)
 
 ---
 
@@ -278,17 +267,17 @@ MFMA throughput is highest when LDS is used for input staging. The same tiling p
 ```mermaid
 %%{init: {"flowchart": {"defaultRenderer": "elk", "nodeSpacing": 60, "rankSpacing": 60, "htmlLabels": false}}}%%
 flowchart TB
-    subgraph HELIOS["Helios rack — MI430X / MI455X class (Altair)"]
+    subgraph HELIOS["Helios with MI455X"]
         direction TB
-        subgraph GPUS[64/72/128 × MI455X (configurable)]
+        subgraph GPUS[72 MI455X GPUs]
             G0[GPU 0]:::g
             G1[GPU 1]:::g
             GD[…]:::g
             G71[GPU N-1]:::g
         end
-        subgraph SW[UALink switches]
-            S0[UALink switch 0]:::sw
-            S1[UALink switch 1]:::sw
+        subgraph SW[UALoE switches]
+            S0[UALoE switch 0]:::sw
+            S1[UALoE switch 1]:::sw
             SD[…]:::sw
         end
         EPYC[EPYC CPUs<br/>via xGMI-CPU coherent]:::cpu
@@ -303,9 +292,9 @@ flowchart TB
     classDef hbm fill:#fbcfe8,stroke:#9d174d,color:#000
 ```
 
-Confirmed Helios rack configurations: **64, 72, or 128 GPUs** per rack. The UALoE72 configuration (72 GPUs) directly matches NVIDIA's NVL72 domain size. Official CES 2026 numbers for the 72× MI455X config: **31 TB aggregate HBM4, 1.4 PB/s aggregate memory bandwidth, 2.9 EFLOPS FP4 dense (inference) / 1.4 EFLOPS FP8 (training)** — directly comparable to GB300 NVL72 and positioned against Vera Rubin VR200 NVL144 (which claims 3.3× GB300 FP4). Host CPUs: EPYC **"Venice"** (Zen 6), >4 600 cores per rack.
+A 72-GPU MI455X Helios rack contains 72 × 432 GB = 31.104 TB of distributed GPU memory. Summing the 72 local HBM interfaces gives 72 × 23.3 TB/s = 1.678 PB/s theoretical peak. Remote reads must also use the scale-up fabric. [MI455X specifications](https://www.amd.com/en/products/accelerators/instinct/mi400/mi455x.html) · [Helios fabric](https://www.amd.com/en/technologies/cdna.html)
 
-**Supply chain and manufacturing:** ZT Systems ($4.9B AMD acquisition) handles rack-level engineering and system integration. Sanmina serves as NPI manufacturing partner. AMD reconfirmed (Feb 2026) Helios racks and the full MI400 lineup are **on track for H2 2026**; MI500 series committed for 2027.
+On November 23 AMD described Microsoft running workload validation on the MI455X Helios system. This is a deployment milestone tied to a named customer. [AMD announcement](https://newsroom.amd.com/news/microsoft-running-workload-validation-amd-helios-rackscale-solution/)
 
 ---
 
@@ -351,16 +340,16 @@ flowchart TD
 | MI355X FP8 | 10 100 TFLOPS | spec |
 | MI355X FP4 | 20 100 TFLOPS | spec |
 | MI355X TDP | 1 000 W (liquid) | spec |
-| MI455X HBM | 432 GB HBM4 | confirmed CES 2026 |
-| MI455X BW | 19.6 TB/s | confirmed CES 2026 |
-| MI455X FP4 / FP8 | 40 / 20 PFLOPS dense | confirmed CES 2026 |
-| MI455X transistors | 320 B (12× N2 XCD + 3× N3 base) | confirmed CES 2026 |
-| Helios 72-GPU rack | 31 TB HBM4, 1.4 PB/s, 2.9 EF FP4 / 1.4 EF FP8 | official |
+| MI455X HBM | 432 GB HBM4 | product specification |
+| MI455X BW | 23.3 TB/s | peak local HBM bandwidth |
+| MI455X MXFP4 / MXFP8 | 40.3 / 20.1 PFLOPS | product peak |
+| MI450X HBM | 288 GB HBM4 | [November announcement](https://newsroom.amd.com/news/amd-advances-instinct-mi400-series-ai-scientific-computing/) |
+| Helios with 72 MI455X GPUs | 31.104 TB HBM4, 1.678 PB/s summed local HBM peak | derived from 72 independent memory systems |
 | Wavefront size | 64 (CDNA), 32 (RDNA + CDNA-3+) | SIMD lanes |
 | Infinity Cache | 256 MB chip-wide | L3-equivalent |
 | xGMI BW per GPU | ~448 GB/s | scale-up |
 | xGMI domain | 8 GPUs | one server |
-| UALink BW per GPU | ~200 GB/s/link | Helios |
+| Helios UALoE per GPU | 3.6 TB/s bidirectional peak | switched scale-up fabric |
 | UALink domain | 72 GPUs | matches NVL72 |
 | Cross-XCD NUMA penalty | ~10–15% on memory-bound ops | Topology-aware scheduling |
 
