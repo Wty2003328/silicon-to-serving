@@ -152,6 +152,12 @@ With $n = 50$, shaving 200 ms off mean $t_s$ saves 10 s per task — per-step la
 
 ---
 
+### 6.1 Measuring an agentic endpoint (MLPerf Endpoints v1.0)
+
+A tool-using agent alternates between server turns and tool execution. MLPerf Endpoints plots aggregate output tokens/s against end-to-end average interactivity across a sweep of concurrency levels. On an agentic run, interactivity is total output tokens divided by the sum of server turn durations from request issue to response completion. Tool execution time is excluded. Retain tool time separately to explain the user's wall-clock experience. Match model, quality gates, division and interactivity target before reading the system-throughput axis. [MLCommons metric definitions](https://docs.mlcommons.org/endpoints-submission-docs/reference/glossary/) · [Benchmark models and quality gates](https://docs.mlcommons.org/endpoints-submission-docs/reference/benchmarks/) · [Published results](https://results.mlcommons.org/)
+
+For example, suppose two sequential turns generate 120 and 80 tokens in 2 s and 3 s. Interactivity is 200 / 5 = 40 tokens/s. With a 7 s tool call between turns, the user waits 12 s for the task. At higher concurrency a server might deliver more tokens/s across users while exceeding that task's deadline. Compare operating points at the required user experience, then replay the production distribution of tool delays.
+
 ## 7. Numbers to memorize
 
 | Quantity | Value | Why |

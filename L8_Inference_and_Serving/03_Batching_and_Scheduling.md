@@ -479,6 +479,14 @@ Production systems typically combine: priority tiers for multi-tenancy, EDF with
 
 ---
 
+### 7.6 Routing a prefix across GPU and host memory (CacheSched, SIGOPS ATC 2026)
+
+Two workers can cache the same conversation at different tiers. A routing policy that counts matching tokens values a block in host DRAM as highly as a block already in GPU memory. CacheSched estimates prefill cost using residency, recomputation and transfer congestion. Among workers near the lowest estimated cost, it chooses a lightly loaded one. Inside the worker, the current batch sets a transfer window. The next batch can fetch part of its prefix during that window and recompute the remainder. The SGLang implementation was evaluated on up to 64 GPUs. The authors report up to 2.58× service throughput while meeting their time-to-first-token (TTFT) objective. [Huang et al., SIGOPS ATC 2026, §§3–5](https://kyleshu.github.io/assets/pdf/atc26_CacheSched_paper.pdf)
+
+**Worked routing decision.** Worker A has the full prefix in host memory and must fetch 600 MB over an effective 20 GB/s link. Its running batch hides 8 ms, leaving at least 22 ms exposed if it fetches the whole prefix. Worker B has a shorter GPU-resident match and needs 12 ms to prefill the remaining tokens. With equal queues, choose B. If A's effective bandwidth rises to 40 GB/s, its exposed transfer falls to 7 ms and the choice reverses. These are illustrative incremental costs. Record queue time, cache tier, exposed copy time and actual TTFT on replay to test the prediction.
+
+DirectKV addresses a different operation in the same hierarchy. During long-context decode, its attention kernels read CPU-resident KV directly over NVLink-C2C on systems such as GH200 and GB200. This frees GPU staging space but each remote read still consumes link and host-memory bandwidth. For a repeatedly reused block, compare total remote bytes over its lifetime with the one-time copy cost and available GPU cache space. A PCIe worker needs a separate bandwidth measurement. [Luo and Shen, OSDI 2026](https://www.usenix.org/conference/osdi26/presentation/luo)
+
 ## 8. Admission Control
 
 ### 8.1 When to accept new requests

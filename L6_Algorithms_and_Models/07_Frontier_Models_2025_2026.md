@@ -10,11 +10,11 @@
 
 By mid-2026, every large-scale inference cluster runs one of roughly twelve model families. The architectural convergence is real -- MLA, MoE, FP8, and long-context attention appear in nearly every frontier release -- but the specific parameter counts, routing strategies, positional encodings, and KV-cache geometries differ enough that serving infrastructure must adapt per model. This page is a single-pass architectural survey of the models that matter for systems work. It is not a benchmark comparison; it is a specification sheet with consequences.
 
-The models covered:
+The leaderboard and pricing passages below are historical mid-2026 snapshots. The November additions in §§1.7 and 10.3 cover released model architectures and their serving costs.
 
 | Model | Open? | Intelligence Index | Primary innovation |
 |---|---|---|---|
-| DeepSeek-V4 Pro | Yes | 52 | MLA + fine-grained MoE + FP8 + MTP |
+| DeepSeek-V4-Pro | Yes | 52 (historical) | compressed sparse and heavily compressed attention |
 | DeepSeek-R1 | Yes | -- | Reasoning via long-CoT RL (GRPO) |
 | Llama-4 (Scout / Maverick / Muse Spark) | Yes | 52 (Muse Spark) | Native MoE + iRoPE + early-fusion multimodal |
 | Qwen-3/3.5/3.6 | Yes | 52 (3.6 Max Preview) | MoE + dense variants, thinking-mode toggle |
@@ -31,11 +31,9 @@ For each: parameter count, architecture highlights, training approach, key innov
 
 ---
 
-## 1. DeepSeek-V4 Pro (671B total / 37B active)
+## 1. DeepSeek architecture from V3 to V4.1-Flash
 
-The latest flagship in the DeepSeek lineage and the single most influential open architectural family of 2024-2026. V4 Pro carries forward the V3 architecture (MLA, fine-grained MoE, FP8, MTP) with iterative improvements to training data quality, expert routing, and reasoning capability. Intelligence Index score: **52**. MIT-licensed. In May 2026 DeepSeek made its 75% promotional discount the **permanent standard rate: $0.435/M input, $0.87/M output** — by far the cheapest frontier-class API. DeepSeek officially endorsed **SGLang** as its reference serving stack (native MTP integration: 1.8× decode speedup at batch 1 on H200).
-
-The V3 generation was trained on 14.8T tokens for approximately $5.5M in compute, demonstrating that frontier quality is achievable at a fraction of the conventional cost through aggressive co-design of architecture, MoE routing, quantization, and training infrastructure. V4 Pro builds on this foundation with refined training recipes and scaled infrastructure.
+Sections 1.1–1.6 derive the cache and routing costs of **DeepSeek-V3** (671B total, 37B active). Section 1.7 gives the V4-Pro and V4.1-Flash changes that affect these calculations. [DeepSeek-V3 report](https://arxiv.org/abs/2412.19437) · [V4-Pro model card](https://huggingface.co/deepseek-ai/DeepSeek-V4-Pro)
 
 ### 1.1 Architecture specification
 
@@ -69,7 +67,7 @@ $$K_h = [W_{UK}^h \cdot c_{KV} \;\| \; k_R], \quad V_h = W_{UV}^h \cdot c_{KV}$$
 
 **KV cache per token per layer:** $(d_c + d_R) \times 2 \text{ bytes} = (512 + 64) \times 2 = 1152$ bytes in FP16.
 
-**Across 61 layers:** $1152 \times 61 = 70.3$ KB per token. Compare to dense MHA at the same head count: $\sim$600 KB per token. MLA achieves a **$\sim$8.5x compression** vs MHA and **$\sim$3x** vs GQA at equivalent $H_{KV}$. Note: the ~8.5x figure compares *total* KV per token (including the decoupled RoPE projection) against MHA total KV. The per-layer compression of the latent vector alone (512-d latent vs $2 \times 128 \times d_h$ full KV) is much higher (~64x), but the RoPE overhead reduces the effective end-to-end ratio.
+**Across 61 layers**, 1,152 × 61 = 70,272 bytes per token before padding, page tables or allocator overhead. For comparison, a hypothetical 128-head dense cache storing separate 128-element keys and values at two bytes each uses 65,536 bytes per layer, or about 57× the MLA payload. The ratio depends on the chosen dense head dimensions.
 
 The cost is extra projection bandwidth at attention time ($W_{UK}$, $W_{UV}$ are small matmuls), but these are negligible compared to the HBM bandwidth saved during decode when the KV cache is read every step.
 
@@ -95,7 +93,7 @@ where $f_e$ is the fraction of tokens routed to expert $e$. Overloaded experts g
 
 One auxiliary prediction head predicts token $t+2$ during training. At inference, the MTP head provides speculative draft tokens verified by the main model's next forward pass -- built-in speculative decoding with no separate draft model.
 
-Reported acceptance rate: $\sim$85%. Effective decode speedup: $\sim$1.8x.
+Measure acceptance on the target prompt and sampling distribution. Batching and verification overhead determine how many accepted draft tokens turn into a latency gain.
 
 ### 1.5 FP8 native training
 
@@ -110,14 +108,20 @@ All forward and backward matmuls use E4M3 FP8. Key details:
 
 | Factor | Consequence |
 |---|---|
-| MLA (70 KB/token KV) | 1M-token contexts fit in a single 8xH100 node KV pool |
-| 256 experts x 61 layers = 15K+ experts | Expert parallelism (EP) is mandatory; all-to-all per MoE layer |
-| Top-8 routing | All-to-all sends 8 destination tokens per source token |
+| MLA (70,272 bytes/token at two bytes per element) | budget cache capacity independently from weights and runtime |
+| 256 routed experts in each of 58 MoE layers | first three V3 feed-forward layers are dense |
+| Top-8 routing | traffic depends on distinct remote destination ranks and dispatch packing |
 | MTP head | Continuous batching must handle speculative verify/rollback |
 | FP8 native | Default serving precision is FP8; no post-training quantization needed |
 | 37B active / 671B total | Compute cost of a 37B model; memory cost of a 671B model |
 
 ---
+
+### 1.7 Compressed context in V4-Pro and asymmetric work in V4.1-Flash
+
+DeepSeek-V4-Pro has 1.6T parameters, activates 49B per token and supports 1M tokens of context. It combines compressed sparse attention (CSA) and heavily compressed attention (HCA). Its configuration lists 384 routed experts and selects six per token. At 1M context, DeepSeek reports 10% of V3.2's KV cache and 27% of its single-token inference FLOPs. That comparison is specific to the baseline and context length. Size each attention layer's compressed history, local window and index state from the released configuration before summing the cache footprint. [V4-Pro model card](https://huggingface.co/deepseek-ai/DeepSeek-V4-Pro) · [V4-Pro configuration](https://huggingface.co/deepseek-ai/DeepSeek-V4-Pro/blob/main/config.json)
+
+DeepSeek-V4.1-Flash uses a causal encoder–decoder and discloses 8B active parameters on the input path and 16B on the output path. For traffic dominated by repeated long prompts, benchmark input processing, cache reuse and output generation separately. A single active-parameter count hides the difference between the two phases. [V4.1-Flash technical report](https://arxiv.org/abs/2609.19969) · [DeepSeek release](https://deepseek.com/en/news/deepseek-v4-1-flash/)
 
 ## 2. DeepSeek-R1 (Reasoning via Long-CoT RL)
 
@@ -436,6 +440,10 @@ Kimi K2.6, from Moonshot AI (China), is the **highest-ranked open-weights model*
 
 ---
 
+### 10.3 Hybrid attention in Kimi K3 and K3.1 Pro
+
+Moonshot's K3 report describes 2.8T total parameters, 104B active per token and a 1M-token context. The K3.1 Pro card specifies 69 Kimi Delta Attention (KDA) layers and 24 gated DeepSeek Sparse Attention (DSA) layers. During decode, KDA maintains recurrent state, while the sparse layers consult indexed history. For memory planning, account separately for per-sequence recurrent state, token-indexed history, index metadata and allocator overhead. Multiplying a dense KV footprint by all 93 layers gives the wrong context-length dependence. Validate the estimate by sweeping context length at fixed batch size and measuring the slope of allocated bytes. [Moonshot K3 technical report](https://arxiv.org/abs/2607.24653) · [K3.1 Pro model card](https://huggingface.co/moonshotai/Kimi-K3.1-Pro)
+
 ## 11. Cross-Model Comparison
 
 ### 11.1 Intelligence Index and Pricing
@@ -446,7 +454,7 @@ Kimi K2.6, from Moonshot AI (China), is the **highest-ranked open-weights model*
 | Claude Opus 4.7 | No | **57** | ~$10.94 | 1M | Second-highest closed-source |
 | Gemini 3.1 Pro Preview | No | **57** | ~$4.50 | 1M | Best price-performance among frontier |
 | Kimi K2.6 | Yes | **54** | ~$1.71 | -- | Highest open-weights; 6-7x cheaper than GPT-5.5 |
-| DeepSeek-V4 Pro | Yes | **52** | ~$2.17 | 128K | Cost-effective frontier quality |
+| DeepSeek-V4 Pro | Yes | **52** | historical snapshot | 1M | compressed-context architecture in §1.7 |
 | Qwen3.6 Max Preview | Yes | **52** | -- | -- | Tied top open-weights |
 | Llama-4 Muse Spark | Yes | **52** | -- | -- | Tied top open-weights |
 | Qwen3.6 Plus | Yes | 50 | -- | -- | Strong mid-tier open |
@@ -459,7 +467,8 @@ Kimi K2.6, from Moonshot AI (China), is the **highest-ranked open-weights model*
 
 | Model | Total params | Active params | MoE? | Context | Attention type | Positional encoding | KV cache per token (approx.) |
 |---|---|---|---|---|---|---|---|
-| DeepSeek-V4 Pro | 671B | 37B | 256+1, top-8 | 128K | MLA | RoPE (decoupled) | ~70 KB (61 layers) |
+| DeepSeek-V3 | 671B | 37B | 256+1, top-8 | 128K | MLA | decoupled RoPE | 70,272 B at two bytes/element |
+| DeepSeek-V4-Pro | 1.6T | 49B | 384 routed, top-6 | 1M | CSA + HCA | see config | layer-dependent |
 | DeepSeek-R1 | 671B | 37B | 256+1, top-8 | 128K | MLA | RoPE (decoupled) | ~70 KB (61 layers) |
 | Llama-4 Scout | 109B | 17B | 16, top-1 | **10M** | GQA + chunked | iRoPE | ~200 KB (est.) |
 | Llama-4 Maverick | 400B | 17B | 128, top-1 | 1M | GQA + chunked | iRoPE | ~200 KB (est.) |
@@ -486,7 +495,7 @@ Notes: KV cache estimates assume FP16 and include all layers. Closed-model entri
 %%{init: {"flowchart": {"defaultRenderer": "elk", "nodeSpacing": 60, "rankSpacing": 60, "htmlLabels": false}}}%%
 flowchart TD
     subgraph Arch["Architectural Decisions"]
-        MLA["MLA compression<br/>(DeepSeek-V4 Pro)"]
+        MLA["MLA compression<br/>(DeepSeek-V3)"]
         MOE256["Fine-grained MoE<br/>256 experts, top-8"]
         TOP1["Top-1 routing<br/>(Llama-4)"]
         SLIDE["Sliding window attention<br/>(Gemma-4)"]
@@ -550,18 +559,18 @@ flowchart TD
 
 | Quantity | Value | Context |
 |---|---|---|
-| DeepSeek-V4 Pro total params | 671B | 256 routed + 1 shared expert per MoE layer |
-| DeepSeek-V4 Pro active params | 37B | Top-8 of 256 experts + shared expert |
-| DeepSeek-V4 Pro Intelligence Index | 52 | Tied with Qwen3.6 Max Preview and Llama-4 Muse Spark |
-| DeepSeek-V4 Pro price | ~$2.17/1M tokens | Blended; competitive with top open-weights |
-| MLA KV cache (DeepSeek-V4 Pro) | 70 KB/token | 61 layers $\times$ (512+64) latent $\times$ 2 bytes |
+| DeepSeek-V4-Pro total params | 1.6T | weight storage budget |
+| DeepSeek-V4-Pro active params | 49B | per-token compute |
+| V4-Pro routed experts | 384, top-6 | budget using active and resident experts separately |
+| V4-Pro context length | 1M tokens | size the local window and compressed history per layer |
+| MLA KV cache (DeepSeek-V3) | 70 KB/token | 61 layers $\times$ (512+64) latent $\times$ 2 bytes |
 | Dense MHA KV (equivalent) | ~600 KB/token | Same head count, no compression |
 | MLA compression ratio vs MHA | ~8.5x | 70 KB vs 600 KB per token (total KV including RoPE; per-layer latent-only ratio is ~64x) |
 | DeepSeek-V3 training cost | ~$5.5M | 14.8T tokens on H800 cluster |
 | DeepSeek-V3 training tokens | 14.8T | FP8 native |
-| MTP acceptance rate (DeepSeek) | ~85% | Speculative decode with MTP head |
-| MTP decode speedup | ~1.8x | Built-in speculative decoding |
-| DeepSeek MoE all-to-all per layer | 15K+ experts | 256 $\times$ 61 routed + 61 shared |
+| MTP acceptance rate | workload dependent | record accepted drafts per verify call |
+| MTP decode speedup | workload dependent | include draft, verification and rollback time |
+| DeepSeek-V3 routed expert instances | 256 × 58 = 14,848 | one router per MoE layer |
 | Llama-4 Scout total params | 109B | 16 experts, top-1 |
 | Llama-4 Scout context | **10M** | Largest publicly available; iRoPE + chunked attention |
 | Llama-4 Maverick total params | 400B | 128 experts, top-1 |
@@ -594,9 +603,9 @@ flowchart TD
 
 ## 14. Worked problems
 
-**Problem 1.** *Estimate the KV cache memory required to serve DeepSeek-V4 Pro at batch size 64 and context length 32K.*
+**Problem 1.** *Estimate the KV cache memory required to serve DeepSeek-V3 at batch size 64 and context length 32K.*
 
-Per-token KV: 70.3 KB (Section 1.2). Per-sequence KV at 32K context: $70.3 \text{ KB} \times 32768 = 2.21$ GB. At batch 64: $2.21 \times 64 = 141.5$ GB. This fits comfortably in a single 8xH100 node (640 GB HBM total) with room for weights and activations. By comparison, an equivalent dense MHA model would require $600 \text{ KB} \times 32768 \times 64 = 1.21$ TB -- requiring multiple nodes for KV alone. MLA is the difference between single-node and multi-node serving at this batch/context product.
+At 70,272 bytes/token, the raw KV payload for 32,768 tokens is 2.145 GiB per sequence and 137.25 GiB for 64 sequences. Weights need their own budget. Even a one-byte-per-parameter estimate for 671B weights is 671 GB, already larger than eight 80 GB GPUs before KV or temporary buffers.
 
 **Problem 2.** *Llama-4 Scout claims 10M context. How much KV cache does a single 10M-token sequence require if per-token KV is approximately 200 KB?*
 
@@ -606,13 +615,9 @@ $200 \text{ KB} \times 10^7 = 2 \times 10^{12}$ bytes = **2 TB** for a single se
 
 Average sequence length = thinking + output $\approx$ 30K + 500 = 30.5K tokens. Per-sequence KV: $100 \text{ KB} \times 30500 = 2.95$ GB. At batch 16: $2.95 \times 16 = 47.2$ GB. This is manageable. But the distribution matters: some requests use 200K thinking tokens, consuming $100 \text{ KB} \times 200000 = 19.1$ GB each. A single long-reasoning request at batch 16 can consume 19.1 GB, leaving only 47.2 - 19.1 = 28.1 GB for the other 15 sequences. The inference scheduler must either (a) isolate long-reasoning requests in a separate pool, or (b) evict completed sequences aggressively to make room for long ones. This is why disaggregated serving with separate prefill and decode pools is valuable for reasoning workloads.
 
-**Problem 4.** *Compare the all-to-all communication cost for DeepSeek-V4 Pro (256 experts, top-8) vs Llama-4 Scout (16 experts, top-1) at EP=8.*
+**Problem 4.** *How much inter-rank expert dispatch traffic does one V3 token generate at EP=8?*
 
-**DeepSeek-V4 Pro.** Each token is sent to 8 of 256 experts. With EP=8, each GPU holds $256/8 = 32$ experts. Per-token, 8 all-to-all sends (one per selected expert) with each send carrying the token's hidden state (~7168 $\times$ 2 bytes = 14 KB). Per layer: 8 messages $\times$ 14 KB = 112 KB sent, 112 KB received (assuming balanced routing). Across 61 layers: $\sim$6.7 MB per token per forward pass.
-
-**Llama-4 Scout.** Each token is sent to 1 of 16 experts. With EP=8, each GPU holds 2 experts. Per token, 1 all-to-all send of 14 KB. Per MoE layer: 14 KB sent, 14 KB received. Total all-to-all volume is 8x lower than DeepSeek-V4 Pro per MoE layer.
-
-The tradeoff: DeepSeek-V4 Pro's richer routing (top-8 of 256) produces better model quality but costs 8x more all-to-all bandwidth per MoE layer. For EP=8 on NVLink (1.8 TB/s on Blackwell), the all-to-all for a batch of 4096 tokens at 61 MoE layers takes $\sim$4096 $\times$ 112 KB $\times$ 61 / 1.8 TB/s $\approx$ 16 ms -- a non-trivial fraction of the step time.
+A BF16 hidden vector of width 7,168 occupies 14,336 bytes. Eight expert choices may include local experts and several experts on the same destination rank. An implementation that packs one vector per remote rank sends between zero and seven remote copies, or up to 100,352 bytes for dispatch. One that sends one copy per expert can send eight copies, or 114,688 bytes. Return traffic is additional. Measure distinct destinations and dispatch payload per rank on the real routing trace before dividing by usable network bandwidth.
 
 **Problem 5.** *Gemma-3-27B (precursor to Gemma-4) uses 5:1 sliding window with W=4096. Calculate the KV cache reduction ratio at N=128K context vs full attention.*
 
@@ -635,7 +640,7 @@ At $N = 128K = 131072$:
 ## 15. References
 
 - DeepSeek-AI, "DeepSeek-V3 Technical Report," December 2024.
-- DeepSeek-AI, "DeepSeek-V4 Pro Technical Report," 2026.
+- [DeepSeek-V4-Pro release and technical report](https://huggingface.co/deepseek-ai/DeepSeek-V4-Pro).
 - DeepSeek-AI, "DeepSeek-R1: Incentivizing Reasoning Capability in LLMs via Reinforcement Learning," January 2025.
 - DeepSeek-AI, "DeepSeekMoE: Towards Ultimate Expert Specialization in Mixture-of-Experts Language Models," 2024.
 - Meta AI, "Llama-4 Model Card and Release Notes," April 2025.

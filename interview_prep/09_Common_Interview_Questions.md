@@ -363,7 +363,7 @@ A: Pick something concrete and grounded. Good examples: "vLLM's V0 scheduler had
 A: Be specific to the team's actual work. Examples: "The work on disaggregated serving is the hardest unsolved problem in inference cost — I want to work on KV transfer optimization across NVLink fabrics" or "I want to ship kernels that real production stacks rely on, and this team's contributions to FlashAttention/vLLM are exactly that." Generic answers ("you're doing cool stuff") don't land. Research the team's recent papers, PRs, and blog posts.
 
 **Q: Where do you see GPU computing going in the next 5 years?**
-A: Reasonable themes: (a) FP4/MXFP becoming the standard inference precision, (b) bigger NVLink domains (NVL72 -> NVL576+ with Rubin), (c) closer integration of inference engines with hardware features (TMA, async wgmma, in-fabric reduction), (d) MoE + latent attention as the default architecture (dense models only for small/edge), (e) post-Transformer architectures (SSM hybrids, diffusion-LM) gaining production traction, (f) heterogeneous fleets (H100 + B200 + dedicated inference accelerators like Trainium/TPU) requiring portable engine abstractions.
+A: Reasonable themes: (a) FP4/MXFP becoming the standard inference precision, (b) higher scale-up bandwidth (3.6 TB/s bidirectional per Rubin GPU on NVL72), (c) closer integration of inference engines with hardware features (TMA, async wgmma, in-fabric reduction), (d) MoE + latent attention as the default architecture (dense models only for small/edge), (e) post-Transformer architectures (SSM hybrids, diffusion-LM) gaining production traction, (f) heterogeneous fleets (H100 + B200 + dedicated inference accelerators like Trainium/TPU) requiring portable engine abstractions.
 
 ---
 

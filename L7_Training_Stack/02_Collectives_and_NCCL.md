@@ -526,6 +526,12 @@ Large messages benefit most because the in-switch reduction is amortized over mo
 
 ---
 
+### 6.4 Offloading a collective on Meta's MTIA 300 (SC26)
+
+On a ranking-model training step, an embedding exchange and the next matrix multiplication may be ready at the same time. A communication kernel that occupies compute cores can slow the multiplication even when the network has spare bandwidth. Meta's HCCL compiles the communication schedule and its dependencies on the host. Message engines on MTIA 300 execute the transfers and near-memory reductions. The compute grid can issue independent work while the engines run. Small latency-sensitive inference operations can use one-sided primitives to bypass the scheduling path. [Bland et al., SC26](https://sc26.supercomputing.org/proceedings/papers/paper_pages/pap493.html)
+
+Meta reports up to 940 GB/s for intra-rack collectives with less than 0.5% degradation to concurrent compute throughput in its tests. To test overlap on another system, measure the same compute and collective separately and together. For a 6 ms kernel and 4 ms collective, an 8 ms joint time hides 2 ms of the possible 4 ms overlap. Repeat at the production message size and across a rack boundary. A shared HBM path, a smaller scale-out link or a dependency on the reduced result can each expose transfer time. [MTIA 300 hardware and network topology](https://engineering.fb.com/2026/08/24/networking-traffic/mtia-300-meta-training-chip-built-in-nics/)
+
 ## 7. NCCL Environment Variables and Tuning
 
 NCCL exposes hundreds of tuning knobs. The most important for production training:

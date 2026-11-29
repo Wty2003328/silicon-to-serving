@@ -100,7 +100,7 @@ The tone is declarative: "here is the mechanism, the math, the numbers, and the 
 
 ## Currency
 
-Updated June 2026: TPU 8t/8i, NVIDIA Vera Rubin / Rubin CPX, AMD MI455X "Altair" + Helios, vLLM V1, SGLang, GPT-5.5 / Claude Opus 4.7 / Gemini 3.5 / DeepSeek V4 Pro / Qwen 3.7 era coverage.
+Reviewed November 29, 2026. The [November research updates](Index.md#november-2026-research-updates) cover Rubin and Helios rack measurements and specifications, Google TPU system variants, DeepSeek and Kimi cache design, Meta collective offload, tier-aware KV scheduling, and agentic serving benchmarks.
 
 ## History
 

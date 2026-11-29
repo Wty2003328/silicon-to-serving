@@ -467,7 +467,7 @@ NVL72 (72 GB200 GPUs fully connected via NVLink-5) is architecturally optimized 
 - **Single-rack domain:** All 72 GPUs are within one rack — the all-to-all has no inter-rack hops. This is critical because MoE all-to-all is latency-sensitive (it is on the critical path of every MoE layer).
 - **72 maps to common expert counts:** 256 experts / 72 GPUs $\approx$ 3–4 experts per GPU. Each GPU has enough HBM (192 GB) to hold 3–4 fine-grained experts plus shared expert plus attention weights.
 
-Helios (the next-generation NVL576) extends this to 576 GPUs in a coherent domain, supporting models with up to 2,304 experts at 4 experts/GPU — far beyond current needs, but future-proofing for 10 T-parameter MoE models.
+AMD's Helios connects 72 GPUs over UALoE. At four equal-size experts per GPU, one rack can hold 288 experts if memory allows. Crossing the rack boundary introduces scale-out traffic. [AMD architecture](https://www.amd.com/en/technologies/cdna.html)
 
 ---
 

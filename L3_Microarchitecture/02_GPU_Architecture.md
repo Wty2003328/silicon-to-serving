@@ -1107,7 +1107,7 @@ To scale beyond a single reticle limit, NVIDIA uses extremely dense point-to-poi
 | TMEM | n/a | 256 KB/SM |
 | 5th-gen TC formats | FP8, BF16 | + FP4, FP6, MXFP4, NVFP4 |
 | NVLink | 4 (900 GB/s/GPU) | 5 (1.8 TB/s/GPU) |
-| Domain | NVL8/NVL256 | NVL72 / NVL576 |
+| Domain | depends on system | NVL72 on GB200/GB300 |
 
 ### 6.2 NV-HBI mesochronous bridge
 

@@ -157,15 +157,9 @@ flowchart TB
 - **NoC crossbar**: every PE can reach every DDR controller in 1 hop. Optimized for the small-message access pattern.
 - **TDP ~90 W per chip**: ~10× lower than a GPU, perfect for dense rack deployment.
 
-### 2.3 MTIA v3 (Iris)
+### 2.3 MTIA 300 for ranking and recommendation training
 
-Moving to TSMC 3nm + HBM. Bridges the gap between DLRM-only and LLM inference:
-
-- HBM brings BW closer to GPU.
-- Increased PE count for higher dense throughput.
-- Static mesh routing retained (no warp scheduler, predictable latency).
-
-MTIA v3 is Meta's bet on serving Llama-3-class inference at lower cost than GPU. As of mid-2026, Meta serves a meaningful fraction of internal Llama inference on MTIA v3.
+MTIA 300 couples 216 GB of HBM3E to a compute grid and integrated network interfaces. Embedding-table lookup and exchange can put more pressure on memory and network bandwidth than on multiply throughput. Its dedicated message engines let collectives progress while the grid computes. Compare the schedule in [Collectives and NCCL](../L7_Training_Stack/02_Collectives_and_NCCL.md#64-offloading-a-collective-on-metas-mtia-300-sc26). [Meta's August 2026 architecture disclosure](https://engineering.fb.com/2026/08/24/networking-traffic/mtia-300-meta-training-chip-built-in-nics/)
 
 ### 2.4 Triton-MTIA
 
@@ -243,7 +237,7 @@ flowchart TD
 | MTIA v2 PEs | 64 (8×8 mesh) | spec |
 | MTIA v2 memory | 4× DDR5 → ~200 GB/s | DLRM-sized |
 | MTIA v2 TDP | ~90 W | low-power dense rack |
-| MTIA v3 process | TSMC 3nm + HBM | spec |
+| MTIA 300 memory | 216 GB HBM3E | ranking and recommendation training |
 | Project Rainier scale | 100 K+ Trainium chips | AWS deployment |
 | EFAv3 protocol | SRD (multipath, μs retransmit) | vs RoCE |
 
@@ -253,7 +247,7 @@ flowchart TD
 
 - *AWS re:Invent 2024* — Trainium 3 disclosure, Project Rainier.
 - *Hot Chips 2023* — Meta MTIA v1 paper.
-- *Hot Chips 2025* — MTIA v3, Trainium 3.
+- [MTIA 300 architecture and communication offload, Meta, August 2026](https://engineering.fb.com/2026/08/24/networking-traffic/mtia-300-meta-training-chip-built-in-nics/).
 - *Microsoft Maia 100*, OpenAI x Microsoft 2023 disclosure.
 - AWS Neuron SDK documentation.
 

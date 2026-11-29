@@ -8,6 +8,16 @@
 
 ---
 
+## November 2026 research updates
+
+| Question | Read the evidence |
+|---|---|
+| Which limits change on Rubin, Helios and the new TPU packages? | [Product specifications and measured training time](L3_Microarchitecture/10_Accelerator_Landscape_2026.md#11-vera-rubin-nvl72-and-measured-training-time) |
+| What state must a serving engine retain for current open models? | [DeepSeek-V4-Pro and V4.1-Flash](L6_Algorithms_and_Models/07_Frontier_Models_2025_2026.md#17-compressed-context-in-v4-pro-and-asymmetric-work-in-v41-flash) · [Kimi K3.1 Pro](L6_Algorithms_and_Models/07_Frontier_Models_2025_2026.md#103-hybrid-attention-in-kimi-k3-and-k31-pro) |
+| Can collectives overlap training compute? | [Meta HCCL on MTIA 300 at SC26](L7_Training_Stack/02_Collectives_and_NCCL.md#64-offloading-a-collective-on-metas-mtia-300-sc26) |
+| Is a host-resident KV block worth fetching? | [CacheSched and DirectKV](L8_Inference_and_Serving/03_Batching_and_Scheduling.md#76-routing-a-prefix-across-gpu-and-host-memory-cachesched-sigops-atc-2026) |
+| How quickly does a multi-turn agent progress under load? | [MLPerf Endpoints v1.0](L8_Inference_and_Serving/11_Agentic_Inference.md#61-measuring-an-agentic-endpoint-mlperf-endpoints-v10) |
+
 ## How to Use This Notebook
 
 Each page is a standalone deep-dive on one topic. Pages are sequenced so that later pages assume the contents of earlier ones, but every page stands on its own for review. The style follows the rest of the notebook: "explain as if the reader is a senior engineer who needs the mechanism, the math, the numbers, and the tradeoffs — not a 101 summary."
@@ -41,18 +51,18 @@ Three layers of preparation are interwoven:
 8. [ISA and Execution Model](L3_Microarchitecture/01_ISA_and_Execution_Model.md) — PTX/SASS, warp scheduling, instruction pipeline, latency/throughput tables, divergence, SIMT vs VLIW vs spatial dataflow.
 9. [GPU Architecture](L3_Microarchitecture/02_GPU_Architecture.md) — complete host/front-end/GPC/SM/NoC/L2/GMMU/memory-controller/HBM hierarchy; precise CUDA kernel/grid/block/cluster/warp/thread and memory mapping; SM internals, tensor cores, Hopper/Blackwell specifics, and Threadblock Clusters / DSMEM.
 10. [Memory Hierarchy and Roofline](L3_Microarchitecture/03_Memory_Hierarchy_and_Roofline.md) — HBM, SRAM, registers, TMEM, arithmetic intensity, the roofline model, ridge-point math, multi-chip roofline comparisons.
-11. [Blackwell Architecture](L3_Microarchitecture/04_Blackwell_Architecture.md) — B100/B200/B300/GB200/GB300 (128 SMs confirmed), NVLink-5, NVL72/NVL576, TMEM, FP4 hardware, Vera Rubin R100 announced at GTC March 2026, NVLink-6, Rubin Ultra quad-die outlook.
+11. [Blackwell Architecture](L3_Microarchitecture/04_Blackwell_Architecture.md) — B100/B200/B300, NVLink 5, tensor memory, FP4 hardware and the transition to Rubin NVL72.
 12. [AMD Instinct](L3_Microarchitecture/05_AMD_Instinct.md) — CDNA 3/4/Next, MI300/MI350/MI400 "Altair" (432 GB HBM4, TSMC N2), Helios rack architecture, UALink, Infinity Fabric, ROCm 7 compute model, ROCm kernel optimization.
 13. [Google TPU](L3_Microarchitecture/06_Google_TPU.md) — TPU v4/v5p/v5e/v6e Trillium/v7 Ironwood, TPU 8t/8i split (Apr 2026: training vs inference silicon, 384 MB SRAM on 8i), MXU systolic array, bfloat16, ICI 3D torus, pod-scale architecture (9,216-chip Ironwood, 9,600-chip 8t superpod).
 14. [Huawei Ascend](L3_Microarchitecture/07_Huawei_Ascend.md) — Da Vinci architecture, Ascend 910B/910C/910D, CANN stack, cluster topology (CM-384).
-15. [Cloud ASICs](L3_Microarchitecture/08_Cloud_ASICs.md) — AWS Inferentia/Trainium2/Trainium3, Azure Maia, Meta MTIA v2/v3, Intel Gaudi, in-house accelerators.
-16. [Specialty Accelerators](L3_Microarchitecture/09_Specialty_Accelerators.md) — Cerebras WSE-3 (IPO May 2026), Groq LPU / LPU II (NVIDIA-Groq acquisition, $20B), Tenstorrent Blackhole, edge AI accelerators, FPGA AI acceleration, RAS for AI accelerators.
-17. [Accelerator Landscape 2026](L3_Microarchitecture/10_Accelerator_Landscape_2026.md) — comparative survey of 12+ vendor families, Rubin R100 announced specs, MI455X Altair, TPU v8, Groq 3 LPX, performance/TCO benchmarks, roofline ridge-point comparison, roadmap outlook.
+15. [Cloud ASICs](L3_Microarchitecture/08_Cloud_ASICs.md) — AWS Inferentia/Trainium2/Trainium3, Azure Maia, Meta MTIA v2 and MTIA 300, Intel Gaudi, in-house accelerators.
+16. [Specialty Accelerators](L3_Microarchitecture/09_Specialty_Accelerators.md) — Cerebras WSE-3 (IPO May 2026), Groq LPU / LPU II, Tenstorrent Blackhole, edge AI accelerators, FPGA AI acceleration, RAS for AI accelerators.
+17. [Accelerator Landscape 2026](L3_Microarchitecture/10_Accelerator_Landscape_2026.md) — comparative survey of 12+ vendor families, Rubin NVL72 and MLPerf Training v6.1, MI455X Altair, TPU 8tx/8i Max, Groq 3 LPX, performance/TCO benchmarks, roofline ridge-point comparison, roadmap outlook.
 
 ## L4 — Systems and Interconnects
 
 18. [Networking and Interconnect](L4_Systems_and_Interconnects/01_Networking_and_Interconnect.md) — SerDes physics, PCIe/CXL 3.1/NVLink/UALink/Fabric protocols, IB XDR (800 Gbps), fat-tree/dragonfly/torus topologies, DCQCN, GPUDirect RDMA.
-19. [Rack-Scale Design](L4_Systems_and_Interconnects/02_Rack_Scale_Design.md) — NVL72/NVL36x2/Helios/TPU pod/Rubin NVL576 architectures, 48V power distribution, liquid cooling math, mechanical constraints, NVIDIA-Marvell NVLink Fusion, Spectrum-X MRC.
+19. [Rack-Scale Design](L4_Systems_and_Interconnects/02_Rack_Scale_Design.md) — NVL72, Helios and TPU pod architectures, 48V power distribution, liquid cooling math, mechanical constraints, NVIDIA-Marvell NVLink Fusion, Spectrum-X MRC.
 20. [Storage and Model Loading](L4_Systems_and_Interconnects/03_Storage_and_Model_Loading.md) — Safetensors/pickle/GGUF formats, GDS, checkpoint I/O math, async checkpointing, KV cache offload tiers.
 
 ## L5 — Kernels and Programming
@@ -73,7 +83,7 @@ Three layers of preparation are interwoven:
 31. [State Space Models and Hybrids](L6_Algorithms_and_Models/04_State_Space_Models_and_Hybrids.md) — Mamba-2, RWKV-7, Jamba, Zamba, hybrid SSM-Transformer stacks; serving engineering.
 32. [Quantization](L6_Algorithms_and_Models/05_Quantization.md) — FP16/BF16/FP8/FP4/INT8/INT4, GPTQ, AWQ, SmoothQuant, KV cache quantization, error bounds.
 33. [Modern Quantization Frontier](L6_Algorithms_and_Models/06_Modern_Quantization_Frontier.md) — MXFP4, NVFP4, NVFP4 KV cache, FP6, FP4 inference and training, TurboQuant 2-bit KV, online MXFP8, SpinQuant, Arcquant/2FP4, Transformer Engine v2.
-34. [Frontier Models 2025–2026](L6_Algorithms_and_Models/07_Frontier_Models_2025_2026.md) — DeepSeek V4 Pro, Llama-4 (Scout/Maverick/Muse Spark), Qwen 3/3.5/3.6, Gemma-4, GPT-5/5.5, Claude Opus 4.7, Gemini 3/3.1 Pro, Mistral Medium 3.5/Small 4/Magistral, Kimi K2.6, GLM-5.1; MLA, MTP, MoE as standard.
+34. [Frontier Models 2025–2026](L6_Algorithms_and_Models/07_Frontier_Models_2025_2026.md) — DeepSeek V4 Pro, Llama-4 (Scout/Maverick/Muse Spark), Qwen 3/3.5/3.6, Gemma-4, GPT-5/5.5, Claude Opus 4.7, Gemini 3/3.1 Pro, Mistral Medium 3.5/Small 4/Magistral, Kimi K2.6/K3/K3.1 Pro, GLM-5.1; MLA, MTP, MoE as standard.
 
 ## L7 — Training Stack
 
@@ -146,7 +156,7 @@ These show up on almost every page — if you can pattern-match them quickly, in
 
 **Disaggregated serving is now production, not just research.** NVIDIA Dynamo 1.0 ships disaggregated prefill/decode as a first-class feature with NIXL transport and global KV pooling. Meta's llm-d provides a vendor-neutral open-source counterpart. SGLang and vLLM both support disaggregated modes natively. Attention-FFN disaggregation extends the idea beyond prefill/decode. See [Disaggregated_Serving_2025](L8_Inference_and_Serving/10_Disaggregated_Serving_2025.md).
 
-**NVIDIA-Groq acquisition enables heterogeneous GPU+LPU inference.** The $20B acquisition (2026) gives NVIDIA access to deterministic SRAM-only inference at microsecond latency alongside traditional GPU throughput. GroqLink compilers are being integrated into the CUDA ecosystem. See [Specialty_Accelerators](L3_Microarchitecture/09_Specialty_Accelerators.md), [Accelerator_Landscape_2026](L3_Microarchitecture/10_Accelerator_Landscape_2026.md).
+**Split decode across GPU and LPU.** Rubin GPUs can retain attention and KV state while Groq 3 LPX executes feed-forward experts. Activation transfer becomes part of every layer’s critical path. See the [accelerator survey](L3_Microarchitecture/10_Accelerator_Landscape_2026.md#10-nvidia-groq-3-lpx-and-split-decode).
 
 **Framework convergence toward compiler-style IR.** vLLM's V1 redesign introduces a compiler-style IR layer for model execution. TensorRT-LLM compiles models to optimized execution graphs. The trend is away from eager-mode execution and toward graph-level optimization with compilation. See [vLLM_Internals](L8_Inference_and_Serving/09_vLLM_Internals.md), [Inference_Frameworks](L8_Inference_and_Serving/08_Inference_Frameworks.md).
 
@@ -205,14 +215,14 @@ These numbers come up constantly. Burn them into memory before an interview.
 | B200 FP8 tensor TFLOPS | ~4500 | Blackwell prefill ceiling |
 | B200 FP4 tensor TFLOPS | ~9000 | NVFP4 production target |
 | B300 / Blackwell Ultra HBM | 288 GB @ 12 TB/s | 2026 sweet spot |
-| Rubin R100/R200 (GTC Mar 2026, volume H2 2026) | 336 B transistors, 288 GB HBM4, 22 TB/s, ~25 PFLOP FP8, 50 PFLOP NVFP4; VR200 NVL144 rack 3.3× GB300 FP4, ~190–230 kW | Next generation |
-| MI455X Altair (CES 2026, ships H2 2026) | 320 B transistors, 432 GB HBM4, 19.6 TB/s, 20 PFLOP FP8, 40 PFLOP FP4; Helios 72-GPU: 31 TB, 1.4 PB/s, 2.9 EF FP4 | AMD next-gen |
+| Rubin GPU | 288 GB HBM4, up to 22 TB/s, up to 50 PFLOPS NVFP4 inference | 72 GPUs per Vera Rubin NVL72 |
+| MI455X and MI450X | 432 GB and 288 GB HBM4 respectively, both 23.3 TB/s | 72-GPU Helios rack |
 | TPU v7 Ironwood | 192 GB HBM3e, 7.37 TB/s, 4614 FP8 TFLOPS, 9216-chip pod | Google production |
-| TPU 8t / 8i (Apr 2026) | 8t: 12.6 PF FP4, 216 GB, 9600-chip superpod (2 PB HBM); 8i: 10.1 PF FP4, 288 GB @ 8.6 TB/s, 384 MB SRAM | Google next-gen, GA H2 2026 |
-| Groq LPU II / 3 LPX (NVIDIA-Groq) | deterministic SRAM-only inference, $20B acquisition | Microsecond-latency inference |
+| TPU 8t, 8i, 8tx and 8i Max | 8tx reuses 8t silicon, 8i Max pairs two 8i chips | announced system configurations |
+| NVIDIA Groq 3 LPX | 128 GB aggregate SRAM per 256-LPU rack | feed-forward or MoE work during split decode |
 | NVLink 5 per-GPU | 1.8 TB/s | Intra-node collectives |
 | NVLink 6 per-GPU (Rubin) | ~3.6 TB/s (announced) | Next-gen intra-node |
-| NVSwitch domain | 72-GPU (NVL72), 576-GPU (NVL576, Rubin) | Tensor-parallel scope |
+| Vera Rubin NVL72 | 72 GPUs in one NVLink domain | scale-out links connect separate standard racks |
 | NVL72 HBM total (B200) | 13.5 TB | Cluster KV pool size |
 | InfiniBand NDR | 400 Gbps (50 GB/s) | Inter-node |
 | InfiniBand XDR | 800 Gbps (100 GB/s) | Quantum-X800 era |
@@ -221,12 +231,12 @@ These numbers come up constantly. Burn them into memory before an interview.
 | H100 ridge point (FP16) | ~295 ops/byte | Roofline inflection |
 | Llama-3-70B KV per token (FP16, GQA) | 320 KB | 2 × 80 × 8 × 128 × 2 |
 | Llama-3-70B weights (FP16 / FP8 / INT4 / FP4) | 140 / 70 / 35 / 35 GB | Quant options |
-| DeepSeek-V4 Pro KV per token (MLA) | ~70 KB | ~8.5× smaller than dense MHA |
-| DeepSeek-V4 Pro active / total params | 37B / 671B | MoE asymmetry |
+| DeepSeek-V3 MLA payload | 70,272 B/token at two bytes per element | 61 layers, before overhead |
+| DeepSeek-V4-Pro active / total params | 49B / 1.6T | compute and weight residency scale differently |
 | Llama-4 Maverick active / total | 17B / 400B | Top-1 routing |
 | Llama-4 Scout context window | 10M tokens | Extreme context target |
 | Qwen-3.6 Max Preview Intelligence Index | 52 | Top open-weights contender |
-| Kimi K2.6 Intelligence Index | 54 | Highest-ranked open-weights |
+| Kimi K3.1 Pro attention layers | 69 KDA + 24 gated DSA | account for recurrent state and token-indexed state separately |
 | Typical TTFT SLO (chat) | <500 ms | Interactive UX |
 | Typical TPOT SLO (chat) | <50 ms | Smooth streaming |
 | Reasoning-mode output length (heavy) | 30K–100K tokens | KV pool sizing target |
@@ -237,4 +247,4 @@ These numbers come up constantly. Burn them into memory before an interview.
 
 ---
 
-*Last updated: May 2026.*
+*Selected chapters reviewed November 29, 2026. The November research table above links to the updated material.*

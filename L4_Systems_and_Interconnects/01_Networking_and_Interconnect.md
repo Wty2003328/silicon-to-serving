@@ -680,12 +680,9 @@ The key mathematical benefit of spraying: with $K$ equal-cost paths, the maximum
 
 ### 4.4 Recent Industry Partnerships and Initiatives (2026)
 
-**NVIDIA-Marvell NVLink Fusion ($2B partnership, March 31, 2026):** NVIDIA and Marvell announced a $2B partnership to develop custom NVLink Fusion silicon. NVLink Fusion extends NVLink technology beyond NVIDIA's own GPUs, allowing third-party accelerators (custom ASICs, NPUs) to participate in NVLink coherent domains. This opens NVL72/NVL576 topologies to heterogeneous accelerator combinations — e.g., NVIDIA GPUs + Marvell-custom AI accelerators in the same NVLink fabric.
+**NVIDIA-Marvell NVLink Fusion ($2B partnership, March 31, 2026):** NVIDIA and Marvell announced a $2B partnership to develop custom NVLink Fusion silicon. NVLink Fusion extends NVLink technology beyond NVIDIA's own GPUs, allowing third-party accelerators (custom ASICs, NPUs) to participate in NVLink coherent domains. This opens NVLink integration to heterogeneous accelerator combinations — e.g., NVIDIA GPUs + Marvell-custom AI accelerators in the same NVLink fabric.
 
-**NVIDIA Spectrum-X with MRC (May 6, 2026):** NVIDIA announced Spectrum-X Ethernet switches with MRC (Massive Radix Connectivity), targeting gigascale AI Ethernet networks. Spectrum-X with MRC provides:
-- Up to 512 ports of 800GbE per switch — 10× the radix of traditional Ethernet ToR switches
-- Purpose-built for AI training workloads with adaptive routing and congestion-aware scheduling
-- Targets clusters of 100,000+ GPUs where Ethernet economics beat InfiniBand at extreme scale
+**Multipath Reliable Connection (MRC).** This Ethernet transport spreads traffic over multiple paths while preserving reliable delivery. Measure packet loss, recovery time and collective tails during path failures to establish whether multipathing helps a real training job. [NVIDIA transport description](https://blogs.nvidia.com/blog/spectrum-x-ethernet-mrc/)
 
 **OpenAI-Microsoft "Build A Better Ethernet" Initiative (May 12, 2026):** OpenAI and Microsoft jointly announced an initiative to develop open Ethernet standards optimized for AI training. Goals include:
 - Standardized congestion control profiles for All-to-All collectives at scale
