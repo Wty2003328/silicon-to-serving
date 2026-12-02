@@ -1,0 +1,26 @@
+name: Notebook links
+
+on:
+  pull_request:
+    paths:
+      - '**/*.md'
+      - 'scripts/check_notebook_links.py'
+      - '.github/workflows/notebook-links.yml'
+  push:
+    branches: [main]
+    paths:
+      - '**/*.md'
+      - 'scripts/check_notebook_links.py'
+      - '.github/workflows/notebook-links.yml'
+
+permissions:
+  contents: read
+
+jobs:
+  check-links:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - run: python3 scripts/check_notebook_links.py
