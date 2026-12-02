@@ -684,7 +684,7 @@ KV cache quantization can be applied at different granularities, each with diffe
 
 ### 9.3 FP8 E4M3 vs INT8 vs INT4 for KV
 
-> Below the INT4 floor, 2-bit KV formats (TurboQuant-class) and other emerging KV-compression formats are covered in [Modern_Quantization_Frontier](06_Modern_Quantization_Frontier.md) §10.
+> The [TurboQuant walkthrough](06_Modern_Quantization_Frontier.md#101-turboquant-for-kv-cache) works through rotated vector quantization, the paper's dot-product correction, and per-slot byte accounting for a deployed preset.
 
 | Format | Bits/element | Dynamic range | Precision | KV cache at 128K (Llama-3-70B) |
 |---|---|---|---|---|

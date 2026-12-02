@@ -517,13 +517,72 @@ The fundamental limit is quality: BitNet is not yet competitive with FP8 or FP4 
 
 > Baseline KV-format tradeoffs — FP8 E4M3 vs INT8 vs INT4, native tensor-core paths vs dequant kernels, granularity — are in [Quantization](05_Quantization.md) §9.3; serving-side integration is in [Modern_KV_Compression](../L8_Inference_and_Serving/02_Modern_KV_Compression.md) §3.
 
-### 10.1 TurboQuant 2-bit KV cache
+### 10.1 TurboQuant for KV cache
 
-vLLM introduced **TurboQuant 2-bit KV cache compression**, applying aggressive 2-bit quantization to the key-value cache entries that dominate memory usage during long-context inference. The approach achieves **4x capacity** over FP16 KV cache, meaning a serving deployment can handle 4x longer contexts or 4x more concurrent sequences within the same GPU memory budget.
+During decode, an attention head reads past keys to score tokens and reads values to build the output. For a query $q$, the score of position $j$ is $q^\top k_j/\sqrt{d}$ and the output is $\sum_j \operatorname{softmax}(s)_j v_j$. Compression changes both calculations. A small error in a key can change which token receives the most attention. An error in a value changes the vector contributed by that token. TurboQuant asks how to store each vector as it arrives while controlling either reconstruction error or dot-product error. [Zandieh et al., TurboQuant §§1 and 3](https://arxiv.org/html/2504.19874v1#S3)
 
-The key insight is that KV cache tensors have different statistical properties than model weights: they are activation-like (dynamic, per-request) but accessed sequentially during decode. TurboQuant exploits the sequential access pattern to maintain per-block scaling factors that track the evolving distribution of key/value vectors across sequence positions.
+#### Rotate, encode, and reconstruct
 
-**Practical impact.** For a model with 128K context length, FP16 KV cache may consume 30--50 GB per request. At 2-bit, this drops to 7.5--12.5 GB, making long-context serving economically viable on fewer GPUs.
+1. **Choose the basis and codebook once.** The paper uses a shared random orthogonal rotation $R$. After rotating a unit vector, each coordinate follows the same distribution, concentrated around zero in high dimension. For a fixed dimension and bit budget, choose $2^b$ scalar centroids that minimize expected squared error under that distribution. The centroids are shared across vectors. Lloyd–Max alternates between putting cell boundaries halfway between adjacent centroids and moving each centroid to the mean of its cell.
+2. **Encode a new key.** Factor out the norm $a=\|k\|_2$. Rotate $k/a$ and store the index of the nearest centroid for each rotated coordinate. Store the norm separately when encoding a non-unit vector. A zero vector can be represented with a zero norm.
+3. **Read the key.** Look up the indexed centroids to get $\tilde z$. Reconstruct $\hat k=aR^\top\tilde z$, or compute the same score directly as $a(Rq)^\top\tilde z$. The second form lets one rotated query score many keys. Orthogonality makes the squared reconstruction error equal in the two bases, up to the factor $a^2$. [TurboQuant §3.1, Algorithm 1](https://arxiv.org/html/2504.19874v1#S3.SS1)
+
+**Worked key lookup.** Use $k=(3,4)$ and $R(x,y)=((x+y)/\sqrt{2},(y-x)/\sqrt{2})$. For this exercise, use the toy two-bit codebook $[-0.9,-0.3,0.3,0.9]$ with zero-based indices. The rotation and centroids here are chosen for hand calculation.
+
+| Step | Calculation | Result |
+|---|---|---|
+| Normalize | $(3,4)/5$ | $(0.6,0.8)$ |
+| Rotate | $(1.4,0.2)/\sqrt{2}$ | $(0.990,0.141)$ |
+| Encode | Nearest centroids are $0.9$ and $0.3$ | Indices $(3,2)$, norm $5$ |
+| Reconstruct | $5R^\top(0.9,0.3)$ | $(2.121,4.243)$ |
+| Score with query $q=(1,2)$ | $q^\top\hat k$ before dividing by $\sqrt d$ | $10.607$, versus $11$ with the original key |
+
+For a second candidate with an unchanged raw score of $10.8$, this error flips the order of the two candidates. That is why a small average vector error can still matter to retrieval or attention.
+
+#### Use one bit per coordinate to correct the dot product
+
+The paper's inner-product variant spends $b-1$ bits on each coordinate of the rotated code. Reconstruct the coarse unit vector $\hat x_0$ and form the residual $r=x-\hat x_0$. Draw a shared matrix $S$ with independent standard Gaussian entries. Save the signs $s=\operatorname{sign}(Sr)$ and residual norm $\|r\|_2$. For a query $q$, add this correction to $q^\top\hat x_0$.
+
+$$\widehat{q^\top r}=\frac{\sqrt{\pi/2}}{d}\,\|r\|_2\,(Sq)^\top s$$
+
+Each sign says which side of a random hyperplane contains the residual. To see why the estimate works, decompose one row of $S$ along $u=r/\|r\|_2$ and its orthogonal complement. Multiplication by the sign turns the component along $u$ into the absolute value of a standard Gaussian. Its mean is $\sqrt{2/\pi}$. The orthogonal component still averages to zero. The prefactor cancels that mean and the sum averages over the $d$ rows. Thus the correction recovers the missing dot product **in expectation over the projection**, with variance that scales with the squared residual norm. If $r=0$, the correction is zero. Multiply the corrected score by the original vector norm if it was factored out. [TurboQuant §2.2 and §3.2, Algorithm 2](https://arxiv.org/html/2504.19874v1#S3.SS2)
+
+**Worked residual sketch.** Take $r=(0.3,-0.4)$ and $q=(1,2)$. The true residual term is $-0.5$. For a toy projection with rows $(1,0)$ and $(0,1)$, the signs are $(+1,-1)$ and $(Sq)^\top s=-1$. The stored norm is $0.5$, so the sketch contributes $\sqrt{\pi/2}\cdot 0.5\cdot(-1)/2\approx-0.313$. Another projection gives another estimate. This example shows what is stored and what is computed at read time. A single estimate can be noisy, and softmax of noisy scores can change attention weights even when the scores are unbiased in expectation.
+
+#### Calculate the cache cost in vLLM
+
+In vLLM v0.21.0, the presets named `turboquant_*` use a Hadamard transform and Lloyd–Max centroids for low-bit keys, uniform quantization for values, and optional key-norm correction. The backend omits QJL. It also offers an FP8-key preset that bypasses key rotation. This release's packed slot is `[key payload | value payload | padding]` for one KV head at one token position. The backend reads it through the paged block table. [vLLM v0.21.0 configuration](https://docs.vllm.ai/en/v0.21.0/api/vllm/model_executor/layers/quantization/turboquant/) · [vLLM v0.21.0 attention backend](https://github.com/vllm-project/vllm/blob/v0.21.0/vllm/v1/attention/backends/turboquant_attn.py)
+
+**Worked byte budget.** For $d=128$ and `turboquant_4bit_nc`, the packed key uses $64+2=66$ bytes including its FP16 norm. The packed value uses $64+4=68$ bytes including its FP16 scale and offset. The combined 134 bytes already meet even-byte alignment. FP16 would use $2\cdot128\cdot2=512$ bytes for the pair. The per-slot ratio is $512/134\approx3.82\times$. For 32 identical attention layers, 8 KV heads and 4,096 tokens, the payload is 134 MiB versus 512 MiB. If four layers stay at FP16, the total rises to $28\cdot134/32+4\cdot512/32=181.25$ MiB, or about $2.82\times$ smaller than the FP16 payload. Allocator rounding, workspace and weights still affect whole-engine capacity.
+
+```python
+from math import ceil
+
+
+def packed_slot_bytes(head_dim, key_bits, value_bits):
+    """Byte accounting for the vLLM v0.21.0 TurboQuant slot layout."""
+    key = head_dim if key_bits == 8 else ceil(head_dim * key_bits / 8) + 2
+    value = ceil(head_dim * value_bits / 8) + 4
+    total = key + value
+    return total + total % 2
+
+
+assert packed_slot_bytes(128, 4, 4) == 134
+assert packed_slot_bytes(128, 3, 4) == 118
+```
+
+#### Read the paper's result, then test the deployment
+
+TurboQuant Table 1 reports a LongBench average of 50.06 for full-cache Llama-3.1-8B-Instruct and for the paper's 3.5-bit setup, and 49.44 at 2.5 bits, on the authors' A100 setup. The method uses different widths for outlier and regular channels. Calculate nominal bits as a weighted average. For example, 64 channels at two bits and 64 at three give 2.5 bits per channel before metadata. The paper's listed 96-at-two and 32-at-three example averages 2.25 by that calculation. Keep the table's configuration labels when citing its results. [TurboQuant §4.3 and Table 1](https://arxiv.org/html/2504.19874v1#S4.SS3)
+
+Run the same workload with the reference cache and each supported preset. Hold the model, prompt and output lengths, sampling settings, and latency objective fixed. Track end-task quality, allocated KV bytes, time to first token, and decode latency or throughput at several batch sizes. Smaller reads help when KV bandwidth is the bottleneck. Unpacking, key rotation and different prefill paths can change the latency crossover.
+
+<details>
+<summary>Exercise · Switch the 128-wide slot to 3-bit keys and 4-bit values</summary>
+
+The key shrinks to $48+2$ bytes and the value still takes $64+4$. The total is 118 bytes and the FP16-to-packed ratio rises to about $4.34\times$ for that slot. The two terms to check on a model are whether the coarser keys change attention rankings and whether the backend saves latency at your batch and context lengths.
+
+</details>
 
 ### 10.2 NVFP4 KV cache
 
@@ -533,7 +592,7 @@ NVFP4 (Section 3.3) is already established for weight quantization. Applying it 
 - KV cache entries are quantized per-token (each new token's K/V vectors are compressed immediately after computation).
 - Dequantization happens on-the-fly during attention, fused into the attention kernel to avoid extra memory round-trips.
 
-NVFP4 KV cache provides ~3.5x compression over FP16 with better numerical fidelity than 2-bit alternatives, at the cost of higher per-element storage than TurboQuant 2-bit.
+Block payload plus the FP8 scale gives 4.5 bits per element, about 3.56× smaller than FP16 before any further metadata, padding or skipped layers. Compare cache formats at a matched quality target and confirm the attention backend can read each format directly.
 
 ### 10.3 Online MXFP8 quantization
 
@@ -703,7 +762,7 @@ Delayed scaling uses $S_t = f(A_{t-1})$. In training, consecutive batches have s
 - Ma et al., *The Era of 1-bit LLMs: All Large Language Models are in 1.58 Bits*, arXiv 2402.17764.
 
 **KV-cache and emerging formats**
-- vLLM TurboQuant documentation, 2025.
+- [Zandieh et al., *TurboQuant: Online Vector Quantization with Near-optimal Distortion Rate*](https://arxiv.org/html/2504.19874v1) · [vLLM v0.21.0 packed cache configuration](https://docs.vllm.ai/en/v0.21.0/api/vllm/model_executor/layers/quantization/turboquant/).
 - NVIDIA NVFP4 KV cache specification, 2025.
 - Online MXFP8 quantization --- NVIDIA Transformer Engine v2 release notes.
 

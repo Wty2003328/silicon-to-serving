@@ -127,7 +127,7 @@ v0.21.0 is the most significant vLLM release since the V1 rewrite, introducing i
 
 - **HMA (Heterogeneous Memory Architecture)** — a unified KV Offload layer spanning GPU HBM, CPU DRAM, and NVMe. The scheduler transparently migrates KV blocks between tiers based on access recency and available budget. This effectively triples or quadruples the usable KV cache capacity without additional GPUs.
 - **NVFP4 KV cache** — support for NVIDIA's FP4 format for KV storage, halving memory per block with minimal quality loss on supported hardware (Blackwell+).
-- **TurboQuant 2-bit KV compression** — aggressive KV cache compression achieving 4x capacity increase. Enables serving much longer contexts or larger batches within the same HBM budget.
+- **TurboQuant KV cache presets** — vLLM v0.21.0 offers FP8 or 3–4-bit keys with low-bit values, depending on the preset. See the [format and byte accounting](../L6_Algorithms_and_Models/06_Modern_Quantization_Frontier.md#101-turboquant-for-kv-cache) and [vLLM's versioned configuration](https://docs.vllm.ai/en/v0.21.0/api/vllm/model_executor/layers/quantization/turboquant/).
 - **FlashAttention 4 as default MLA backend** — the latest FlashAttention generation replaces v3 for multi-head latent attention models, providing improved throughput on architectures like DeepSeek-V3.
 - **vLLM IR skeleton** — a compiler-style intermediate representation for the execution graph. This is the foundation for future graph-level optimizations (operator fusion, memory planning) that were previously only possible in compiled engines like TRT-LLM.
 - **Model Runner V2** — refactored model execution layer with cleaner separation between model logic, kernel dispatch, and memory management. Improves extensibility for new architectures.
@@ -517,7 +517,7 @@ BitNet's performance profile is fundamentally different from GPU-centric framewo
 | FP8 weights | Yes | Yes | Yes | Via backend | Via vLLM | Yes | Yes | N/A |
 | FP8 KV cache | Yes | Yes | Yes | Via backend | Via vLLM | Partial | Partial | N/A |
 | NVFP4 KV cache | Yes (v0.21) | No | Yes (Blackwell) | Via backend | Via vLLM | No | No | N/A |
-| 2-bit KV compression | TurboQuant | No | No | No | No | No | No | N/A |
+| TurboQuant KV cache presets | See [vLLM v0.21.0](09_vLLM_Internals.md#56-turboquant-kv-cache-backend-v0210) | — | — | — | — | — | — | — |
 | INT8 (AWQ/GPTQ) | Yes | Yes | Yes | Via backend | Via vLLM | Yes | Yes | N/A |
 | INT4 quantization | Yes | Yes | Yes | Via backend | Via vLLM | Yes | Yes | N/A |
 | 1-bit (ternary) weights | No | No | No | No | No | No | No | Native |

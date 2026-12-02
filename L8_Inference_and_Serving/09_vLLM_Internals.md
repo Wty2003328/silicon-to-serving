@@ -8,7 +8,7 @@
 
 vLLM is the most studied open-source LLM inference engine and the reference implementation for PagedAttention, continuous batching, and automatic prefix caching. Understanding its internals is a forcing function for understanding every other serving system: SGLang, TensorRT-LLM, Dynamo, and llm-d all implement variants of the same scheduler--block-manager--worker decomposition.
 
-This page is a code-level architectural tour. It traces a single request from HTTP arrival to streamed output, dissects the V1 engine's process topology, derives the scheduler's per-step decision loop, explains the block manager's virtual-memory-inspired allocation and copy-on-write prefix sharing, and maps every component back to its source module. v0.21.0 brings a redesigned ModelRunner (V2), a compiler-style IR layer, heterogeneous multi-tier memory, 2-bit KV compression, FlashAttention-4 for MLA, bi-directional disaggregated KV transfers, NIXL/Mooncake connectors, thinking budgets for reasoning models, and adaptive speculative decoding V2. Every design choice is grounded in the scheduling theory from [Batching_and_Scheduling](03_Batching_and_Scheduling.md) and the memory math from [KV_Cache](01_KV_Cache.md).
+This page is a code-level architectural tour. It traces a single request from HTTP arrival to streamed output, dissects the V1 engine's process topology, derives the scheduler's per-step decision loop, explains the block manager's virtual-memory-inspired allocation and copy-on-write prefix sharing, and maps every component back to its source module. v0.21.0 brings a redesigned ModelRunner (V2), a compiler-style IR layer, heterogeneous multi-tier memory, TurboQuant KV cache presets, FlashAttention-4 for MLA, bi-directional disaggregated KV transfers, NIXL/Mooncake connectors, thinking budgets for reasoning models, and adaptive speculative decoding V2. Every design choice is grounded in the scheduling theory from [Batching_and_Scheduling](03_Batching_and_Scheduling.md) and the memory math from [KV_Cache](01_KV_Cache.md).
 
 ### Invariants
 
@@ -22,7 +22,7 @@ This page is a code-level architectural tour. It traces a single request from HT
 | $n_l$ | Transformer layers | 32--126 |
 | $n_{\text{kv}}$ | KV heads per layer | 1--128 |
 | $d_h$ | Head dimension | 64--256 |
-| $b$ | Bytes per KV element | 0.25 (TQ2), 1 (FP8), or 2 (FP16/BF16) |
+| $b$ | Bytes per KV element in a uniform layout | 1 (FP8) or 2 (FP16/BF16). For packed K+V, use slot bytes from §5.6. |
 | $T_{\text{budget}}$ | Thinking token budget for reasoning models | 0--32768 |
 
 ---
@@ -533,62 +533,13 @@ For a 2$\times$H100 system with 512 GB CPU DRAM and 4 TB NVMe:
 
 This is a 40$\times$ increase over HBM-only capacity, enabling the scheduler to keep far more concurrent sequences resident. The tradeoff is that sequences with blocks in SSD or DRAM incur additional latency for block promotion, increasing TTFT and occasionally TPOT when promotion is needed mid-decode.
 
-### 5.6 TurboQuant 2-bit KV Compression (v0.21.0)
+### 5.6 TurboQuant KV cache backend (v0.21.0)
 
-The block manager now supports 2-bit quantized KV cache blocks alongside the existing FP16 and FP8 formats. TurboQuant (TQ2) applies vector quantization to compress each $d_h$-dimensional KV vector from 16 bits (FP16) or 8 bits (FP8) to 2 bits per element -- a **4$\times$ capacity increase over FP16** and a **2$\times$ increase over FP8**.
+The `TURBOQUANT` backend stores both vectors in one byte slot per token and KV head. Its logical cache shape is `(num_blocks, block_size, num_kv_heads, slot_size_aligned)`. On write, the engine uses the token's slot mapping to store packed keys and values. The low-bit key path transforms the vector and packs indices into shared Lloyd–Max centroids. The value path packs uniform indices with scale and offset. An FP8-key preset is also available. [vLLM v0.21.0 cache configuration](https://docs.vllm.ai/en/v0.21.0/api/vllm/model_executor/layers/quantization/turboquant/) · [Backend implementation](https://github.com/vllm-project/vllm/blob/v0.21.0/vllm/v1/attention/backends/turboquant_attn.py)
 
-#### Quantization scheme
+On decode, the backend uses the request's block table to find the packed slots and calls its Triton attention operation. In the low-bit key path, it scores queries and the reconstructed centroids in the rotated basis. The operation unpacks values for accumulation. A fresh prompt can attend to the current batch's raw K/V. A continuation must also read the already packed history. Layers configured to skip quantization have their own native cache allocation. [Backend implementation](https://github.com/vllm-project/vllm/blob/v0.21.0/vllm/v1/attention/backends/turboquant_attn.py)
 
-TurboQuant uses a per-block codebook approach:
-
-- Each block of $B_s = 16$ tokens has a per-head, per-layer codebook of $2^2 = 4$ centroids.
-- The codebook is computed online when KV vectors are written to the block. For each $d_h$-dimensional vector, the 4 centroids are found via mini-k-means (4 iterations) on the $B_s$ vectors in the block.
-- Each element is encoded as a 2-bit index into the codebook. The codebook itself (4 $\times$ $d_h$ $\times$ 2 bytes = $8 d_h$ bytes per head per block) is stored alongside the compressed data.
-
-#### Physical layout
-
-The compressed KV cache tensor per layer has shape:
-
-$$\text{tq2\_cache\_shape} = (N_{\text{blk}},\; 2,\; B_s,\; n_{\text{kv}} / \text{TP},\; d_h / 4)$$
-
-where $d_h / 4$ reflects the 4$\times$ compression (each original $d_h$-element FP16 vector becomes $d_h / 4$ 2-bit indices, packed into uint8). The codebook is stored in a separate tensor:
-
-$$\text{codebook\_shape} = (N_{\text{blk}},\; 2,\; 4,\; n_{\text{kv}} / \text{TP},\; d_h) \quad\text{(FP16 centroids)}$$
-
-#### Integration with PagedAttention
-
-The PagedAttention kernel is extended with a TQ2 dequantization path:
-
-1. Load the 2-bit packed indices from the compressed cache via the block table.
-2. Load the per-block codebook (4 centroids per head).
-3. Dequantize: gather from the codebook using the 2-bit indices to reconstruct approximate FP16 KV vectors.
-4. Proceed with standard attention computation on the dequantized vectors.
-
-The dequantization is fused into the attention kernel -- the reconstructed vectors never materialize in full in HBM. This fusion is critical: without it, the dequantized data would exceed the original FP16 memory, negating the compression benefit.
-
-#### Quality and capacity tradeoff
-
-| KV dtype | Bits/elem | Relative capacity | Perplexity degradation (Llama-3-70B) |
-|----------|-----------|-------------------|--------------------------------------|
-| FP16 (baseline) | 16 | 1.0$\times$ | 0 |
-| FP8 (E4M3) | 8 | 2.0$\times$ | < 0.1% |
-| TQ2 (TurboQuant) | 2 | 4.0$\times$ (net ~3.2$\times$ with codebook) | 0.5--1.2% |
-
-The codebook overhead reduces the raw 8$\times$ compression (16 bit to 2 bit) to a net ~3.2$\times$ capacity gain after accounting for codebook storage. The quality impact is acceptable for most production serving workloads; for math and code tasks where precision matters, FP8 or FP16 remains preferable.
-
-#### Mixed-dtype block tables
-
-The block manager allows per-block KV dtype, enabling mixed precision:
-
-```text
-block_table[seq_id] = [
-    (42,  "hbm",  "fp16"),  # recent decode blocks: full precision
-    (107, "hbm",  "tq2" ),  # older decode blocks: compressed
-    (0,   "dram", "tq2" ),  # offloaded blocks: compressed
-]
-```
-
-The scheduler can configure a policy such as "compress to TQ2 after $N_{\text{keep\_fp16}}$ blocks from the tail," maintaining full precision for recent context while compressing older KV data. This is analogous to the "sliding window attention with full KV compression" pattern.
+For `turboquant_4bit_nc` and head width 128, each quantized layer uses 134 bytes per head and position before page-level overhead. Follow the [TurboQuant walkthrough](../L6_Algorithms_and_Models/06_Modern_Quantization_Frontier.md#101-turboquant-for-kv-cache) to derive the size, account for skipped layers and compare the implementation with the original paper.
 
 ---
 
@@ -767,7 +718,7 @@ Prefill processes multiple query tokens per sequence. vLLM uses FlashAttention-s
 | FlashAttention v3 (Hopper) | FA-native paged attention on H100+ |
 | FlashAttention v4 (Hopper) | MLA backend for DeepSeek-V3/V4; replaces FA3 on MLA paths |
 | Quantized variants | FP8 KV cache, INT8 KV cache |
-| TQ2 dequant variant | 2-bit TurboQuant KV cache with fused dequant+attention |
+| TurboQuant Triton backend | Packed KV slots and fused decode attention (§5.6) |
 
 ### 8.5 FlashAttention 4 as MLA Backend (v0.21.0)
 
@@ -970,8 +921,8 @@ Consider Llama-3-70B on 2$\times$ H100 with TP=2:
 | 20 | APC prefix match length (shared chat template) | 64--2048 tokens | Depends on template length |
 | 21 | V2 ModelRunner Python overhead per step | ~0.4 ms | Eliminates $2n_l$ Python-to-C++ transitions |
 | 22 | HMA effective capacity increase (2×H100 + 512 GB DRAM + 4 TB NVMe) | ~40$\times$ over HBM-only | $N_{\text{blk}}^{\text{HBM}} + N_{\text{blk}}^{\text{DRAM}} + N_{\text{blk}}^{\text{SSD}}$ |
-| 23 | TQ2 net capacity gain (incl. codebook) | ~3.2$\times$ over FP16 | 2-bit quant + 4-centroid codebook overhead |
-| 24 | TQ2 perplexity degradation (Llama-3-70B) | 0.5--1.2% | Acceptable for most serving workloads |
+| 23 | `turboquant_4bit_nc` at head width 128 | 134 B per K+V slot | Key indices and norm, value indices and scale/offset (§5.6) |
+| 24 | Matching FP16 K+V slot at head width 128 | 512 B | $2$ vectors × $128$ elements × $2$ bytes |
 | 25 | FA4 MLA cache data reduction (DeepSeek-V3) | 32$\times$ vs standard MHA | Latent dim 512 vs $n_{\text{kv}} \times d_h = 16384$ |
 | 26 | NIXL intra-node KV transfer bandwidth (NVLink) | ~900 GB/s | Zero-copy RDMA |
 | 27 | NIXL inter-node KV transfer bandwidth (InfiniBand) | ~50--100 GB/s | Depends on IB fabric |
@@ -1089,6 +1040,7 @@ flowchart TB
         subgraph mx["model_executor/"]
             H["models/ — Per-architecture model definitions"]:::py
             I["layers/ — TP-aware building blocks"]:::py
+            O["layers/quantization/turboquant/ — cache presets and centroid tables"]:::py
         end
         subgraph ir["compiler/"]
             J["ir/ — IR node definitions, tracer, optimization passes"]:::py
@@ -1100,14 +1052,13 @@ flowchart TB
             N["mooncake_connector.py — Mooncake SSD store connector"]:::py
         end
         subgraph kv["kv_cache/"]
-            O["tq2_quantizer.py — TurboQuant 2-bit KV compression"]:::py
             P["hma_block_manager.py — Heterogeneous memory tier management"]:::py
         end
     end
     classDef py fill:#fde68a,stroke:#b45309,color:#000
 ```
 
-Additional key directories: `attention/` (PagedAttention dispatch, FA3/FA4 backend selection including MLA path), `csrc/` (custom CUDA/Triton kernels for paged attention, TQ2 dequantization, FA4 MLA), `entrypoints/openai/` (OpenAI-compatible HTTP frontend), and `sampling/sampler.py` (top-k, top-p, grammar, penalties, thinking token detection).
+Additional key directories: `attention/` (PagedAttention dispatch, FA3/FA4 backend selection including MLA path), `csrc/` (custom CUDA/Triton kernels for paged attention, FA4 MLA), `entrypoints/openai/` (OpenAI-compatible HTTP frontend), and `sampling/sampler.py` (top-k, top-p, grammar, penalties, thinking token detection).
 
 Major debugging concentrates in `engine_core.py` (scheduling decisions), `block_manager.py` (KV allocation and prefix cache), and `model_runner.py` (forward pass correctness).
 
@@ -1126,7 +1077,7 @@ Major debugging concentrates in `engine_core.py` (scheduling decisions), `block_
 | `--enable-chunked-prefill` | On (V1) | Toggle chunked prefill. Off only for latency-insensitive batch processing |
 | `--tensor-parallel-size` | 1 | TP degree. Must match GPU count |
 | `--pipeline-parallel-size` | 1 | PP degree. Rarely needed for inference |
-| `--kv-cache-dtype` | auto | FP8 KV halves cache memory at minor quality cost. `tq2` enables 2-bit TurboQuant (3.2$\times$ gain, 0.5--1.2% quality loss) |
+| `--kv-cache-dtype` | auto | Select cache storage format. On compatible backends, `turboquant_4bit_nc` packs 4-bit keys and values with norm correction (§5.6). |
 | `--quantization` | None | Weight quantization (awq, gptq, fp8). Frees HBM for KV |
 | `--kv-transfer-config` | None (v0.21.0) | JSON config for disaggregated KV transfer. `"connector": "nixl"` or `"mooncake"` |
 | `--thinking-budget` | None (v0.21.0) | Per-request cap on thinking tokens for reasoning models |

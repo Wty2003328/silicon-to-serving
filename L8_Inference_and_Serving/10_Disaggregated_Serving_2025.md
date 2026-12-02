@@ -8,7 +8,7 @@
 
 [Prefill_Decode_Disaggregation](05_Prefill_Decode_Disaggregation.md) established the roofline argument: prefill is compute-bound, decode is memory-bound, and mixing them on one pool wastes both resources. That page covered the mechanism — separate GPU pools, KV transfer, pool sizing math. This page covers what happened next: an explosion of systems research and production deployments that took disaggregation from a thesis to the default serving architecture at every major lab.
 
-Four research systems defined the design space. Splitwise (Microsoft, ISCA 2024) proved that heterogeneous hardware assignment saves money. DistServe (OSDI 2024) proved that interference elimination alone justifies disaggregation even on identical hardware. Sarathi-Serve (OSDI 2024) asked whether chunked prefill could substitute for disaggregation at lower complexity. Mooncake (Moonshot AI, 2024) extended disaggregation across the cluster with a global KV pool, achieving prefix-cache hit rates of 80%+ at fleet scale versus 30--50% per replica.
+Four research systems defined the design space. Splitwise (Microsoft, ISCA 2024) proved that heterogeneous hardware assignment saves money. DistServe (OSDI 2024) separated the phases and searched for a placement that maximized per-GPU goodput under latency constraints. Sarathi-Serve (OSDI 2024) asked whether chunked prefill could substitute for disaggregation at lower complexity. Mooncake (Moonshot AI, 2024) extended disaggregation across the cluster with a global KV pool, achieving prefix-cache hit rates of 80%+ at fleet scale versus 30--50% per replica.
 
 By 2025, the ideas landed in production. NVIDIA Dynamo ships disaggregated prefill/decode as a first-class feature with NIXL transport and global KV pooling. Meta's llm-d provides a vendor-neutral open-source counterpart. SGLang and vLLM both support disaggregated modes natively.
 
@@ -34,20 +34,76 @@ The heterogeneous configuration uses cheaper A100-40GB GPUs for decode because d
 
 **Limitation:** Splitwise assumes static pool sizes and does not address dynamic workload shifts where the prefill-to-decode ratio changes over time.
 
-### 1.2 DistServe — Interference Elimination as Justification
+### 1.2 DistServe placement for goodput
 
-DistServe (Zhong et al., OSDI 2024) made a sharper claim: even on identical hardware, disaggregation wins because it eliminates SLO violations caused by phase interference. A single long-prefill request stalls every decode in the same batch; disaggregation prevents this entirely.
+On a coupled GPU, a long prompt can share a batch with requests that are already streaming. The prompt adds work to a GPU step, so existing streams wait longer for their next token. Chunked prefill can shorten those waits by splitting the prompt across steps. DistServe gives prefill and decode separate GPUs and separate model replicas. That frees each phase to use its own batching and parallelism, and introduces a KV handoff between phases. The paper's method chooses where to place those replicas and how many of each to run. [Zhong et al., DistServe §§2–4](https://arxiv.org/html/2401.09670v3#S2.SS3)
 
-**Key results on ShareGPT traces, Llama-2-70B, 8xA100 node:**
+#### Set the objective before choosing GPUs
 
-| Metric | Coupled (vLLM) | DistServe |
-|--------|---------------|-----------|
-| Goodput (req/s at SLO) | 1.8 | 4.4 (+144%) |
-| TTFT p99 | 2,100 ms | 480 ms |
-| TPOT p99 | 180 ms | 42 ms |
-| KV transfer overhead | 0 ms | 8--15 ms |
+Time to first token (TTFT) is the elapsed time from request arrival to the first emitted token. Time per output token (TPOT) is the elapsed time from the first emitted token to the last, divided by the number of gaps. With five output tokens, there are four gaps. Count a request as meeting the service-level objective (SLO) only when it meets **both** bounds. If a replay of 100 requests has five TTFT failures and five TPOT failures affecting different requests, joint attainment is 90%.
 
-The 8--15 ms KV transfer overhead is small relative to the 200--500 ms prefill time and eliminates the interference that causes the coupled system's high tail latency. The "DistServe formulation" — independent SLO satisfaction per phase with pool sizes derived accordingly — became the standard capacity-planning approach.
+Fix the latency bounds, the target attainment fraction, and the GPU budget. At each offered rate $\lambda$, measure joint attainment. DistServe's per-GPU goodput is the largest rate at which attainment meets the target, divided by the number of provisioned GPUs. A high aggregate token rate can still yield low goodput when too many clients wait. [DistServe §§1 and 6.1](https://arxiv.org/html/2401.09670v3#S1)
+
+#### Follow one request through the runtime
+
+1. The controller sends the request to the prefill replica with the shortest queue. Prefill processes the prompt, produces the first token, and retains the prompt KV on its GPUs. The paper profiles the token count at which prefill saturates the hardware. It groups short prompts around that count and can run longer prompts alone.
+2. The controller directs the continuation to a lightly loaded decode replica. Decode pulls the KV when it can take the request. During a burst, pending KV consumes prefill capacity until decode can accept it.
+3. Decode starts from the first token and the transferred prompt KV, then generates the remaining tokens in continuous batches. The two replicas hold the same model weights. The request handoff moves the intermediate state, while ordinary pipeline traffic still moves activations between any model stages. [DistServe §4.3 and Figure 6](https://arxiv.org/html/2401.09670v3#S4.SS3)
+
+#### Search on a fast fabric
+
+1. **Build a workload for the simulator.** Fit arrival and length distributions from request history. The latency model uses prefill compute and decode memory traffic to estimate batch service times. A simulated run includes queueing and variable request lengths.
+2. **Find a configuration for each phase.** Enumerate feasible GPU and parallelism choices. Intra-operator parallelism splits an operation across GPUs. Inter-operator parallelism puts groups of layers in successive pipeline stages. For each candidate, binary-search the offered rate with a simulator to find the highest rate meeting that phase's latency and attainment target. Compare rates per GPU within each phase.
+3. **Scale with replicas.** Divide target traffic by each selected replica's estimated rate and round up. This is the paper's high-node-affinity algorithm, where the cross-node KV path has enough bandwidth for independent placement. Rounding can leave spare capacity in one pool. Validate the final plan at the joint end-to-end SLO. [DistServe §4.1, Algorithm 1 and Appendix A](https://arxiv.org/html/2401.09670v3#S4.SS1)
+
+**Worked replica decision.** Suppose the simulator returns these made-up per-replica rates under the phase SLOs. All listed configurations fit the model. The target load is 14 requests/s and the fast fabric supports the resulting handoff volume.
+
+| Phase | Configuration | GPUs per replica | Rate per replica (req/s) | Rate per GPU (req/s) |
+|---|---|---:|---:|---:|
+| Prefill | One GPU | 1 | 3 | 3 |
+| Prefill | Two pipeline stages | 2 | 8 | 4 |
+| Prefill | Two-way tensor parallel | 2 | 6.4 | 3.2 |
+| Decode | One GPU | 1 | 5 | 5 |
+| Decode | Two-way tensor parallel | 2 | 8 | 4 |
+
+Choose two pipeline stages per prefill replica and one GPU per decode replica. The prefill pool needs $\lceil14/8\rceil=2$ replicas, or four GPUs. The decode pool needs $\lceil14/5\rceil=3$ replicas, or three GPUs. The phase capacities are 16 and 15 requests/s. Every request passes through both pools, so the lower value sets a candidate capacity of 15 requests/s for these assumptions. A replay of the combined system establishes joint attainment, including queues and transfer.
+
+```python
+from math import ceil
+
+
+def size_pools(rate, prefill, decode):
+    """Each phase configuration is (GPUs per replica, requests/s per replica)."""
+    prefill_gpus, prefill_capacity = prefill
+    decode_gpus, decode_capacity = decode
+    prefill_replicas = ceil(rate / prefill_capacity)
+    decode_replicas = ceil(rate / decode_capacity)
+    gpu_count = prefill_replicas * prefill_gpus + decode_replicas * decode_gpus
+    return prefill_replicas, decode_replicas, gpu_count
+
+
+assert size_pools(14, (2, 8), (1, 5)) == (2, 3, 7)
+assert size_pools(19, (2, 8), (1, 5)) == (3, 4, 10)
+```
+
+#### Place matching stages when cross-node bandwidth is scarce
+
+The decoder needs a layer's KV at the corresponding layer. Split both phase replicas into the same pipeline stages. Put the prefill and decode segments for each stage on the same node, on separate GPUs. This keeps the bulk KV transfer on local links. The paper enumerates common stage counts, enumerates pairs of within-node configurations that fit, simulates each paired plan, picks the best rate per GPU, and replicates the pair. For example, if one full prefill replica and one full decode replica each require 224 GB including headroom, their combined 448 GB exceeds a 320 GB node. Two balanced stages need about 224 GB per node for the pair of corresponding segments. Each phase can use two 80 GB GPUs on each four-GPU node. [DistServe §4.2, Algorithm 2](https://arxiv.org/html/2401.09670v3#S4.SS2)
+
+**Worked handoff.** Consider an 80-layer model with 8 KV heads of width 128 and FP16 cache. Each prompt token costs $2\cdot80\cdot8\cdot128\cdot2=327{,}680$ bytes. A 4,096-token prompt hands off 1.25 GiB. Transferring that payload at an effective 25 GB/s takes about 53.7 ms. With two equal stages the payload per node is 0.625 GiB. At an effective local rate of 100 GB/s that is about 6.7 ms per stage, or 13.4 ms if the stage copies serialize. These are payload times with invented effective rates. Actual overlap, readiness, and contention determine time on the critical path.
+
+Suppose token 1 was streamed at 70 ms. The decoder waits 10 ms for room and needs 20 ms per decode step. With the serialized local copies, token 2 arrives at about 113.4 ms. If the next three gaps each take 20 ms, the TPOT over four gaps is $(43.4+3\cdot20)/4\approx25.9$ ms. With the single slower cross-node copy, it is $(83.7+3\cdot20)/4\approx35.9$ ms. Both arrangements meet a 100 ms TTFT bound in this trace. Only the local copy plan meets a 30 ms TPOT bound. Keep the first inter-token gap in the measurement so an expensive handoff stays visible.
+
+#### Read the evaluation at matched objectives
+
+For ShareGPT chatbot requests, the authors report 2.0–4.6× the per-GPU request rate of the tested vLLM baseline under the 90% attainment target across FP16 OPT-13B, OPT-66B and OPT-175B. The testbed used four eight-GPU A100-80GB nodes with 25 Gb/s across nodes. The specific local pairing of stages is part of that result. To test your own deployment, replay the same arrivals, lengths, model and SLOs against a tuned coupled baseline and a split plan. Sweep offered load, count joint attainment, and log prefill queueing, TTFT, the first decode gap, decode batching and KV transfer time. [DistServe §§6.1–6.3 and Figures 8 and 10](https://arxiv.org/html/2401.09670v3#S6)
+
+<details>
+<summary>Exercise · Decide which budget fails when the prompt doubles</summary>
+
+Hold time to the first token, the 10 ms decode wait and the 20 ms decode steps fixed to isolate transfer. With an 8,192-token prompt, the local serialized transfer takes about 26.8 ms and TPOT becomes $(10+26.8+4\cdot20)/4\approx29.2$ ms. Across the slower link, transfer takes about 107.4 ms and TPOT reaches about 49.3 ms. Real traffic also incurs more prefill and context-dependent decode work, so use this calculation to isolate one term before replaying the full workload.
+
+</details>
 
 ### 1.3 Sarathi-Serve — Chunked Prefill as an Alternative
 
@@ -109,13 +165,13 @@ flowchart TB
 
 | Dimension | Splitwise | DistServe | Sarathi-Serve | Mooncake |
 |-----------|-----------|-----------|---------------|----------|
-| Core insight | Heterogeneous HW per phase | Interference elimination | Chunked prefill avoids stalls | Global KV pool for prefix reuse |
+| Core insight | Heterogeneous HW per phase | Bandwidth-aware placement under TTFT and TPOT objectives | Chunked prefill avoids stalls | Global KV pool for prefix reuse |
 | Minimum scale | 2 GPU types | 2+ replicas | 1 GPU | Cluster (10+ nodes) |
-| KV transfer | Required | Required (RDMA) | None | Required (RDMA to/from pool) |
+| KV transfer | Required | Required (intra-node copies or cross-node GPU communication) | None | Required (RDMA to/from pool) |
 | Prefix caching | Per-replica | Per-replica | Per-replica | Cluster-wide DHT |
 | Hardware specialization | Yes | Optional | No | Optional |
 | Complexity | Moderate | Moderate | Low | High |
-| Throughput gain vs coupled | 52--81% | 144% goodput | 30--60% | 1.5--2x |
+| Throughput gain vs coupled | 52--81% | 2.0–4.6× per-GPU request rate on ShareGPT at 90% attainment (§1.2) | 30--60% | 1.5--2x |
 | Best for | Cost-sensitive fleet | SLO-strict production | Small/medium scale | Large chat/agentic fleet |
 
 ---
@@ -274,22 +330,13 @@ The inter-device activation transfer per layer is small ($d_{\text{model}} \time
 
 **When AFD wins.** AFD is most impactful for dense large models (70B+, especially 405B+) at long context lengths where KV cache reads dominate decode time. For small models or short contexts, the scheduling overhead and inter-device latency negate the benefit. Production deployments in 2025--2026 use AFD selectively for the largest model tiers.
 
-### 4.7 TurboQuant 2-bit KV in Disaggregated Serving
+### 4.7 Quantized KV handoff between prefill and decode
 
-TurboQuant applies 2-bit quantization to KV cache blocks, compressing each KV entry from 2 bytes (FP16) or 1 byte (FP8) to 0.25 bytes -- a raw 8x or 4x reduction respectively. However, the **net capacity increase is ~4x from FP16** (2-bit from FP16 = 8x raw compression, ~4x net after accounting for codebook overhead, alignment padding, and metadata). In disaggregated serving, this has compounding benefits:
+Quantization only shrinks the handoff if the connector sends packed bytes. For any prefill/decode pair, first identify the source and destination layouts. If both pools and the connector support the same packed representation, transfer the indices and their scale and norm metadata. Verify that they agree on the codebook and transform, layer and head order, and any tensor-parallel reshaping. If the wire carries FP16 and the decode worker packs on arrival, decode residency shrinks while transfer volume stays at FP16 size. [TurboQuant worked byte budget](../L6_Algorithms_and_Models/06_Modern_Quantization_Frontier.md#101-turboquant-for-kv-cache)
 
-- **~4x KV cache capacity increase** on decode GPUs. A decode pool that previously served 2000 concurrent sequences can now serve ~8000 at the same HBM allocation. This directly increases the throughput per decode GPU.
-- **~4x transfer payload reduction.** KV transfer between prefill and decode pools transmits ~4x less data. On InfiniBand NDR, a 1.25 GB KV payload becomes ~312 MB, reducing transfer time from 25 ms to ~6.25 ms.
-- **Higher batch sizes without OOM.** The decode batch size limit is typically KV-cache-memory-bound. ~4x more KV space allows proportionally larger batches, improving hardware utilization toward the roofline.
+**Worked wire budget.** Reuse the 1.25 GiB FP16 prompt cache from §1.2. In a hypothetical compatible deployment, make every slot use the 134-byte layout for 128-wide keys and values. The full-precision slot is 512 bytes, so the ideal packed payload is $1.25\cdot134/512$ GiB, or 335 MiB. At an effective 25 GB/s, the serialized payload time falls from about 53.7 ms to 14.1 ms. Include any conversion, reshaping, queueing and uncompressed layers when estimating the exposed time. This example uses the [vLLM v0.21.0 slot layout](https://docs.vllm.ai/en/v0.21.0/api/vllm/model_executor/layers/quantization/turboquant/) to calculate bytes.
 
-**Quality impact.** 2-bit KV quantization introduces measurable perplexity degradation on sensitive tasks (mathematical reasoning, code generation). The recommended practice is to use 2-bit KV for the decode pool (where throughput matters most) and FP8 or FP16 KV for the prefill pool (where accuracy of the initial prompt processing is critical). This hybrid approach preserves output quality while capturing most of the throughput benefit.
-
-| Quantization | Bytes/token (KV) | Decode capacity multiplier | Transfer reduction | Perplexity impact |
-|-------------|------------------|---------------------------|-------------------|-------------------|
-| FP16 | 2.0 | 1x | 1x | None |
-| FP8 | 1.0 | 2x | 2x | < 0.1% |
-| INT4 | 0.5 | 4x | 4x | 0.3--0.8% |
-| TurboQuant 2-bit | 0.25 | ~4x net (8x raw from FP16) | ~4x net | 1--3% (task-dependent) |
+Hold prompts, output budgets and the placement fixed on a replay. Verify quality at decode, record actual transferred bytes, and measure the first decode gap and per-token latency. A faster transfer and a smaller cache can still incur more decode work if the kernel spends extra time unpacking.
 
 ---
 
@@ -519,7 +566,7 @@ flowchart TD
 | # | Quantity | Value | Context |
 |---|----------|-------|---------|
 | 1 | Mooncake prefix-cache hit rate (cluster) | 80%+ | Chat workloads, vs 30--50% per replica |
-| 2 | DistServe goodput improvement | 2.4x (144%) | vs coupled vLLM at same SLO |
+| 2 | DistServe, ShareGPT at 90% joint attainment | 2.0–4.6× per-GPU request rate | FP16 OPT models versus the paper's vLLM baseline (§1.2) |
 | 3 | Splitwise throughput gain (heterogeneous) | 81% | A100-80GB prefill, A100-40GB decode |
 | 4 | Sarathi-Serve throughput gain | 30--60% | Single pool, no disaggregation |
 | 5 | Chat workload P:D GPU ratio | 28:1 | $S_p=2000$, $S_d=300$, 70B model |
@@ -546,7 +593,7 @@ flowchart TD
 | 26 | Dynamo 1.0 tiered eviction, SSD → GPU promotion | 10--20 ms | 4x slower than CPU, still faster than re-prefill |
 | 27 | E/P/D TTFT improvement vs coupled (image) | 30%+ | Three-way split: encode/prefill/decode |
 | 28 | AFD inter-device activation per layer | 8--32 KB | Fits in < 1 us on PCIe Gen5 |
-| 29 | TurboQuant 2-bit KV capacity multiplier | ~4x net (8x raw from FP16, ~4x net with codebook overhead) | 2-bit: 0.25 bytes/token; enables ~4x more concurrent requests |
+| 29 | Illustrative packed KV slot at head width 128 | 134 B versus 512 B in FP16 | `turboquant_4bit_nc`, before skipped layers and allocator overhead (§4.7) |
 | 30 | SGLang decode radix cache lookup | O(k) | vs O(k * B_s) linear scan for k-token prefix |
 | 31 | Bidirectional KV, decode → prefill reuse | Eliminates re-prefill on resume | Tool-calling and multi-turn with idle gaps |
 | 32 | MooncakeStoreConnector prefix hit rate (10+ nodes) | 80%+ | Matches native Mooncake deployment |
@@ -671,14 +718,14 @@ Failure rate: $4020 / 2.1 \times 10^9 = 1.9 \times 10^{-6}$, or 0.00019%. Well w
 
 **AFD scheduling overhead for small models.** Attention-FFN disaggregation within a decode step requires inter-device synchronization per layer. For models below ~70B parameters or context lengths below ~8K tokens, the compute time per layer is small enough that the synchronization overhead (even at < 1 us) becomes a measurable fraction of total step time. Reserve AFD for dense 70B+ models at long context.
 
-**TurboQuant 2-bit KV quality cliff.** The 1--3% perplexity degradation from 2-bit KV is averaged across benchmarks. On specific tasks -- mathematical chain-of-thought, code generation, precise factual recall -- the degradation can be significantly worse. Always benchmark end-task accuracy before deploying 2-bit KV in production. A hybrid approach (2-bit on decode, FP8 on prefill) is the safe default.
+**Assuming packed bytes move over the wire.** Measure the connector's byte count and include conversion and reshaping on the handoff path. Check long-context task quality at the cache precision the decode pool will actually read (§4.7).
 
 ---
 
 ## 14. References
 
 1. Patel et al., "Splitwise: Efficient Generative LLM Inference Using Phase Splitting" (ISCA 2024).
-2. Zhong et al., "DistServe: Disaggregating Prefill and Decoding for Goodput-Optimized LLM Serving" (OSDI 2024).
+2. [Zhong et al., *DistServe: Disaggregating Prefill and Decoding for Goodput-Optimized LLM Serving*](https://arxiv.org/html/2401.09670v3) (OSDI 2024).
 3. Holmes et al., "Sarathi-Serve: Taming Compute-End Memory Utilization Imbalance for LLM Serving" (OSDI 2024).
 4. Qin et al., "Mooncake: A KVCache-centric Disaggregated Architecture for LLM Serving" (arXiv 2407.00079, 2024).
 5. NVIDIA Dynamo product documentation and GTC 2024--2025 technical sessions.
@@ -690,7 +737,7 @@ Failure rate: $4020 / 2.1 \times 10^9 = 1.9 \times 10^{-6}$, or 0.00019%. Well w
 11. vLLM v1 bidirectional KV transfer and MooncakeStoreConnector -- vLLM project documentation, 2025.
 12. SGLang decode radix cache -- SGLang project documentation, 2025.
 13. [NVIDIA Groq 3 LPX architecture and attention/FFN mapping](https://developer.nvidia.com/blog/inside-nvidia-groq-3-lpx-the-low-latency-inference-accelerator-for-the-nvidia-vera-rubin-platform/).
-14. TurboQuant: 2-bit KV quantization for inference serving -- arXiv, 2025.
+14. [Zandieh et al., *TurboQuant*](https://arxiv.org/html/2504.19874v1) · [vLLM v0.21.0 TurboQuant configuration](https://docs.vllm.ai/en/v0.21.0/api/vllm/model_executor/layers/quantization/turboquant/).
 
 ---
 

@@ -481,7 +481,7 @@ Typical swap performance for a 70B model:
 
 ### 4.4 Cross-reference to Disaggregated Serving
 
-In disaggregated serving architectures (Mooncake, DistServe), the KV cache is stored in a global pool shared across all inference instances. The storage tier is typically host DDR5 or CXL-attached memory, accessed via RDMA over the data center network. See [Disaggregated_Serving_2025](../L8_Inference_and_Serving/10_Disaggregated_Serving_2025.md) for the full architecture.
+A split prefill/decode system must hand off prompt KV. [DistServe](../L8_Inference_and_Serving/10_Disaggregated_Serving_2025.md#12-distserve-placement-for-goodput) keeps corresponding pipeline stages on the same node when the cross-node link is slow. [Mooncake](../L8_Inference_and_Serving/10_Disaggregated_Serving_2025.md#3-mooncake-deep-dive) adds a cluster-wide KV pool so workers can reuse prefixes from other nodes.
 
 ---
 

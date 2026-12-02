@@ -450,16 +450,7 @@ The heterogeneous config used A100-80GB for prefill and cheaper A100-40GB for de
 
 ### 6.2 DistServe (OSDI 2024)
 
-DistServe evaluated on ShareGPT and LMSYS workload traces with Llama-2-70B on 8×A100 nodes:
-
-| Metric | Coupled (vLLM) | DistServe |
-|--------|----------------|-----------|
-| Goodput (req/s at SLO) | 1.8 | 4.4 (+144%) |
-| TTFT p99 | 2,100 ms | 480 ms |
-| TPOT p99 | 180 ms | 42 ms |
-| KV transfer overhead | 0 ms (none) | 8–15 ms |
-
-The 8–15 ms KV transfer overhead is small relative to the 200–500 ms prefill time and eliminates the interference that causes the coupled system's high tail latency.
+DistServe measures the maximum per-GPU offered rate that satisfies both TTFT and TPOT for a target fraction of requests. On the paper's four-node A100-80GB cluster, DistServe sustained 2.0–4.6× the tested vLLM per-GPU request rate at 90% attainment for ShareGPT workloads with FP16 OPT-13B, OPT-66B and OPT-175B. The low-bandwidth placement groups each prefill pipeline stage with the corresponding decode stage to keep KV transfers local. Work through [replica sizing and the KV handoff](10_Disaggregated_Serving_2025.md#12-distserve-placement-for-goodput). [DistServe §§6.1–6.3](https://arxiv.org/html/2401.09670v3#S6)
 
 ### 6.3 Mooncake (Moonshot AI, 2024)
 
@@ -766,4 +757,4 @@ Even with short prompts on IB, the layer-pipelined transfer is hidden. The only 
 | Example pool ratio | 3 prefill (4×H100, TP4) : 3 decode (2×H200, TP2) | sized to traffic, not 1:1 |
 | KV transfer payload | full per-layer K,V for the prompt, prefill→decode | the price of disaggregation |
 | KV transfer medium | NVLink (intra-node) / IB or RDMA (cross-node) | transfer time must hide under first decode |
-| When it helps | high prefill:decode ratio + variable/bursty prompts, at fleet scale | +52–144% throughput/goodput (§6.1–6.2 above); below that scale, colocated is simpler |
+| When it helps | Variable or bursty prompts with separate TTFT and TPOT objectives | Compare the offered rate at matched joint SLO attainment and GPU budget (§6) |

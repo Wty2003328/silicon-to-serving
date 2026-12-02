@@ -16,6 +16,8 @@ Begin with [what the KV cache stores](L8_Inference_and_Serving/01_KV_Cache.md) a
 2. [Speculative sampling](L8_Inference_and_Serving/04_Speculative_Decoding.md#2-vanilla-speculative-decoding) · Derive how a large model can verify guesses while preserving its output distribution.
 3. [EAGLE-2](L8_Inference_and_Serving/04_Speculative_Decoding.md#54-eagle-2-dynamic-tree-drafting) and [EAGLE-3](L8_Inference_and_Serving/04_Speculative_Decoding.md#55-eagle-3-multi-layer-feature-fusion) · Rank a draft tree and follow the draft decoder's inputs through a rollout.
 4. [DFlash](L8_Inference_and_Serving/04_Speculative_Decoding.md#71-dflash-speculative-decoding) · Trace a parallel draft block through a rejection and use draft and verify times to predict the block-size tradeoff.
+5. [TurboQuant](L6_Algorithms_and_Models/06_Modern_Quantization_Frontier.md#101-turboquant-for-kv-cache) · Quantize one key by hand, estimate its dot-product error, and calculate a vLLM cache slot's actual byte count.
+6. [DistServe](L8_Inference_and_Serving/10_Disaggregated_Serving_2025.md#12-distserve-placement-for-goodput) · Size prefill and decode pools at a latency target, then place matching pipeline stages to keep KV transfers on local links.
 
 ## November 2026 research updates
 
@@ -92,7 +94,7 @@ Three layers of preparation are interwoven:
 30. [Modern MoE](L6_Algorithms_and_Models/03_Modern_MoE.md) — DeepSeekMoE, fine-grained / shared experts, aux-loss-free balancing, top-k routing, expert choice routing, DeepEP, MoE quantization, MoE inference optimizations.
 31. [State Space Models and Hybrids](L6_Algorithms_and_Models/04_State_Space_Models_and_Hybrids.md) — Mamba-2, RWKV-7, Jamba, Zamba, hybrid SSM-Transformer stacks; serving engineering.
 32. [Quantization](L6_Algorithms_and_Models/05_Quantization.md) — FP16/BF16/FP8/FP4/INT8/INT4, GPTQ, AWQ, SmoothQuant, KV cache quantization, error bounds.
-33. [Modern Quantization Frontier](L6_Algorithms_and_Models/06_Modern_Quantization_Frontier.md) — MXFP4, NVFP4, NVFP4 KV cache, FP6, FP4 inference and training, TurboQuant 2-bit KV, online MXFP8, SpinQuant, Arcquant/2FP4, Transformer Engine v2.
+33. [Modern Quantization Frontier](L6_Algorithms_and_Models/06_Modern_Quantization_Frontier.md) — MXFP4, NVFP4, NVFP4 KV cache, FP6, FP4 inference and training, TurboQuant vector quantization, online MXFP8, SpinQuant, Arcquant/2FP4, Transformer Engine v2.
 34. [Frontier Models 2025–2026](L6_Algorithms_and_Models/07_Frontier_Models_2025_2026.md) — DeepSeek V4 Pro, Llama-4 (Scout/Maverick/Muse Spark), Qwen 3/3.5/3.6, Gemma-4, GPT-5/5.5, Claude Opus 4.7, Gemini 3/3.1 Pro, Mistral Medium 3.5/Small 4/Magistral, Kimi K2.6/K3/K3.1 Pro, GLM-5.1; MLA, MTP, MoE as standard.
 
 ## L7 — Training Stack
@@ -114,8 +116,8 @@ Three layers of preparation are interwoven:
 46. [Long Context Engineering](L8_Inference_and_Serving/06_Long_Context_Engineering.md) — YaRN, LongRoPE, iRoPE, NSA, MoBA, ring attention (production), 1M–10M context.
 47. [Multimodal Inference](L8_Inference_and_Serving/07_Multimodal_Inference.md) — VLMs (Qwen-VL, InternVL, Llama-4 early-fusion), audio, video gen, unified models, multimodal E/P/D disaggregation.
 48. [Inference Frameworks](L8_Inference_and_Serving/08_Inference_Frameworks.md) — vLLM v0.21.0, SGLang v0.5.12, TensorRT-LLM v1.3.0, NVIDIA Dynamo 1.0 (replaced Triton Inference Server), llm-d CNCF Sandbox, TGI archived (March 2026), BitNet/bitnet.cpp — feature-by-feature comparison.
-49. [vLLM Internals](L8_Inference_and_Serving/09_vLLM_Internals.md) — V1 engine architecture, compiler-style IR layer, scheduler, V2 ModelRunner, block manager, APC, TurboQuant 2-bit KV compression, FlashAttention-4 for MLA, bi-directional disaggregated KV transfers, NIXL/MooncakeStoreConnector, thinking budgets, adaptive speculative decoding V2.
-50. [Disaggregated Serving 2025](L8_Inference_and_Serving/10_Disaggregated_Serving_2025.md) — Mooncake, DistServe, Splitwise, Sarathi-Serve; NVIDIA Dynamo 1.0 disaggregation, llm-d; multimodal E/P/D disaggregation, bi-directional KV transfer, MooncakeStoreConnector, NIXL, attention-FFN disaggregation, TurboQuant 2-bit in serving; cluster KV pools.
+49. [vLLM Internals](L8_Inference_and_Serving/09_vLLM_Internals.md) — V1 engine architecture, compiler-style IR layer, scheduler, V2 ModelRunner, block manager, APC, TurboQuant packed KV presets, FlashAttention-4 for MLA, bi-directional disaggregated KV transfers, NIXL/MooncakeStoreConnector, thinking budgets, adaptive speculative decoding V2.
+50. [Disaggregated Serving 2025](L8_Inference_and_Serving/10_Disaggregated_Serving_2025.md) — Mooncake, DistServe, Splitwise, Sarathi-Serve; NVIDIA Dynamo 1.0 disaggregation, llm-d; multimodal E/P/D disaggregation, bi-directional KV transfer, MooncakeStoreConnector, NIXL, attention-FFN disaggregation, quantized KV handoff, and cluster KV pools.
 51. [Agentic Inference](L8_Inference_and_Serving/11_Agentic_Inference.md) — serving tool-calling/multi-turn workloads, prefix-cache economics, cache-aware routing, KV offload tiers, compressed-FSM structured output, session scheduling, task-level SLOs, TPU 8i / Rubin CPX rationale.
 52. [GPU Multi-Tenancy](L8_Inference_and_Serving/12_GPU_Multitenancy.md) — MIG/MPS/time-slicing/green contexts, isolation properties, interference math, K8s DRA and fractional GPUs, multi-model packing economics, confidential computing.
 53. [Kubernetes and Orchestration](L8_Inference_and_Serving/13_Kubernetes_and_Orchestration.md) — GPU operator, device plugin, MIG, topology-aware scheduling, HPA/KEDA, OME/llm-d.
