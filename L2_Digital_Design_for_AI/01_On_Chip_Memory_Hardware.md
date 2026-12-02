@@ -14,27 +14,9 @@ A modern AI accelerator is a *bandwidth* machine, not a FLOPS machine. Every hig
 
 ## 1. The bandwidth cliff
 
-### 1.1 The numbers a B300 SM has to feed
+### 1.1 Why operand reuse matters
 
-A Blackwell B300 SM at FP4 peak: ~10.8 PFLOPS at ~1.6 GHz. That is
-
-$$
-N_{\text{ops/cycle}} \;=\; \frac{10.8\times 10^{15}}{1.6\times 10^9} \;\approx\; 6\,750\ \text{ops/cycle}
-$$
-
-each op = one FMA (multiply + add), reading 2 inputs + 1 accumulator and writing 1 accumulator. At FP4 inputs (½ byte each) and FP32 accumulator (4 bytes):
-
-$$
-B_{\text{op}} \;=\; \tfrac{1}{2} + \tfrac{1}{2} + 4 + 4 \;=\; 9\ \text{B per op}
-$$
-
-Per-SM operand bandwidth demand:
-
-$$
-B_{\text{SM}} \;=\; 6\,750 \cdot 9\,\text{B} \cdot 1.6\times 10^9\,\text{Hz} \;\approx\; 97\ \text{TB/s}
-$$
-
-Multiply by ~128 SMs per die (B200 confirmed; B300 SM count is estimated and may differ): ~12.5 PB/s of *internal* operand traffic per die. HBM tops out at ~10 TB/s. The ratio of internal-to-external bandwidth demand is **~1 200×** — the entire purpose of L2 memory hierarchy is to bridge that ratio.
+If a toy compute unit sustains $10^{12}$ FMAs/s, reading two FP4 scalars and independently reading and writing one FP32 accumulator per FMA would require $10^{12}\cdot(0.5+0.5+4+4)=9$ TB/s. That is a scalar traffic model under a no-reuse assumption. A tiled matrix multiply shares each input across multiple output elements and keeps partial sums close to the arithmetic units. Keeping the accumulator local removes its two external movements per FMA in this model. The useful comparison is actual bytes across each boundary, such as HBM to shared memory, against the bandwidth of that boundary.
 
 ### 1.2 The hierarchy with bandwidth budgets
 
@@ -301,56 +283,7 @@ Why this matters for kernel writers: if your CUDA kernel uses 64 registers/threa
 
 ## 5. TMEM — the Blackwell-era second memory tier
 
-### 5.1 The structural argument
-
-§1 showed the operand demand at FP4 is ~97 TB/s per SM. SMEM at 32 banks × 4 B/bank/cycle × 1.6 GHz = ~204 GB/s/bank × 32 = ~6.5 TB/s/SM. **15× short.**
-
-Three theoretical ways to close the gap:
-
-1. **More banks** — say 128 banks. Crossbar-routing area scales as $O(N^2)$; 128-bank SMEM eats half the SM area for the crossbar alone.
-2. **Wider bitcells** — 8R/4W cells. §4.1 derivation: 36× area per bit.
-3. **A separate dedicated memory** — TMEM. Wide bitlines, ports geometrically matched to `wgmma`, addressable only by tensor-core ops.
-
-NVIDIA chose option 3 in Blackwell.
-
-### 5.2 TMEM characteristics
-
-- ~256 KB per SM.
-- ~16 ultra-wide read ports, each 1 024 b wide (one full `wgmma` operand row per cycle).
-- Reads only — writes happen via TMA (async copy) from SMEM.
-- Decoupled from CUDA-thread loads → no probabilistic collision with warp accesses.
-
-### 5.3 Why this is a permanent change, not a one-off
-
-FP4 was the trigger; FP6/FP4 packed tensors and future FP3 will multiply demand again. The bitcell physics from §2.5 says SMEM cannot scale further. Every future architecture from Blackwell onwards will keep tensor-operand staging *physically separate* from general SMEM. AMD CDNA-4 doesn't have an explicit TMEM but achieves similar isolation via aggressively double-buffered LDS regions managed by the compiler.
-
-```mermaid
-%%{init: {"flowchart": {"defaultRenderer": "elk", "nodeSpacing": 60, "rankSpacing": 60, "htmlLabels": false}}}%%
-flowchart TD
-    subgraph PRE["Pre-Blackwell (Hopper et al.)"]
-        direction TB
-        H_SMEM[SMEM<br/>32 banks · 256 KB]
-        H_MAC[wgmma tensor cores]
-        H_TMA[TMA async copies]
-        H_THR[CUDA thread loads]
-        H_SMEM --> H_MAC
-        H_TMA --> H_SMEM
-        H_THR --> H_SMEM
-        H_THR -.contention.-> H_MAC
-        H_TMA -.contention.-> H_MAC
-    end
-    subgraph BW["Blackwell (TMEM bifurcation)"]
-        direction TB
-        B_SMEM[SMEM<br/>32 banks · 256 KB]
-        B_TMEM[TMEM<br/>wide ports · 256 KB]
-        B_MAC[wgmma tensor cores]
-        B_TMA[TMA async copies]
-        B_THR[CUDA thread loads]
-        B_SMEM --> B_TMA --> B_TMEM --> B_MAC
-        B_THR --> B_SMEM
-    end
-    PRE --> BW
-```
+Blackwell's `tcgen05.mma` can keep an accumulator in tensor memory while the kernel streams later reduction tiles through shared memory. On SM100 the 512-column by 128-lane layout stores 256 KiB at four bytes per cell. For a simple GEMM, track TMA into shared memory, MMA into a TMEM accumulator, and `tcgen05.ld` into registers for the epilogue. Specialized forms can use TMEM for additional operands. Follow the [worked allocation and data path](../L3_Microarchitecture/04_Blackwell_Architecture.md#4-tmem--tightly-coupled-memory-for-tensor-cores). [NVIDIA PTX ISA](https://docs.nvidia.com/cuda/parallel-thread-execution/index.html#tensor-memory)
 
 ---
 
@@ -495,7 +428,7 @@ flowchart TD
     L[L2 50 MB ≪ 70 GB working set] --> M[L2 = transient reduction buffer]
     M --> N[L8 inference engines design KV<br/>cache around L2 misses]
 
-    E --> O[Blackwell wgmma exposes TMEM<br/>directly to programmer]
+    E --> O[Blackwell tcgen05 instructions expose TMEM<br/>directly to programmer]
     K --> P[Register pressure = L5<br/>kernel-tuning lever]
     H --> P
     O --> P
@@ -519,7 +452,7 @@ flowchart TD
 | Max threads / SM (Hopper) | 2 048 | Register-budget constrained |
 | Operand collector queue depth | ~8 entries/scheduler | Hides 1R/1W contention |
 | TMEM size | ~256 KB/SM | Blackwell+ |
-| TMEM read-port width | ~1 024 b | Matches `wgmma` operand row |
+| SM100 TMEM layout | 512 columns × 128 lanes × 32 bits | 256 KiB at full capacity |
 | L2 cache size (Blackwell) | ~50 MB | Distributed slices |
 | L2 cache size (MI355X Infinity) | ~64 MB | AMD label |
 | L2 slice count | 32–64 | Per die |

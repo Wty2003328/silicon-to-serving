@@ -114,9 +114,9 @@ For DLRM workloads, SparseCore provides ~5× speedup over GPU implementations th
 
 ### 4.1 ICI links
 
-Each TPU chip has 4–6 ICI links (per generation). Each link: ~50 GB/s unidirectional in v5p, ~100 GB/s in Ironwood.
+For TPU7x, each chip has six ICI links at 200 GB/s bidirectional per link. The links connect nearest neighbors. [Google Cloud TPU7x topology](https://docs.cloud.google.com/tpu/docs/tpu7x#supported-configurations)
 
-Topology: **3D torus** of $x \times y \times z$ chips. v5p pod = $20 \times 20 \times 22 = 8\,800$ chips (8 960 with redundancy). Ironwood = larger, similar topology.
+In the torus topology, links wrap at slice boundaries. The v5p pod holds 8,960 chips. The Ironwood pod holds 9,216 chips built from 144 cubes of 64 chips. [Google Cloud TPU specifications](https://docs.cloud.google.com/docs/compute-area/tpus)
 
 ```mermaid
 %%{init: {"flowchart": {"defaultRenderer": "elk", "nodeSpacing": 60, "rankSpacing": 60, "htmlLabels": false}}}%%
@@ -161,7 +161,7 @@ This is **the** Google differentiator — no other vendor has shipped OCS at sca
 
 For an $N \times N \times N$ torus, bisection bandwidth = $2N^2 \cdot B_{\text{link}}$ (the $N \times N$ cross-section, two links per chip in cut direction).
 
-For v5p 20×20×22: bisection ≈ $2 \cdot 400 \cdot 50$ GB/s = ~40 TB/s. Ironwood ~120 TB/s.
+Worked geometry: in a toy 8×8×8 torus, a plane normal to X contains 64 chip positions. Dividing the torus into two contiguous halves crosses two such planes, giving 128 crossing links. At 200 GB/s bidirectional per link, the geometric sum is 25.6 TB/s bidirectional. Payload rates depend on traffic scheduling and link use.
 
 For a cross-vendor comparison, measure the same traffic pattern and participant count. Per-device injection bandwidth and pod bisection bandwidth have different denominators.
 
@@ -331,7 +331,7 @@ flowchart TD
 | TPU v5p pod | 8 960 chips | 3D torus + OCS |
 | TPU v7 pod | 9 216 chips | spec |
 | ICI link BW (v5p) | ~50 GB/s/link | unidirectional |
-| ICI link BW (Ironwood) | ~100 GB/s | unidirectional |
+| ICI link BW (Ironwood) | 200 GB/s | bidirectional per link |
 | TPU v5p VMEM | ~96 MB SRAM | per chip |
 | OCS reconfig time | seconds | MEMS mirrors |
 | TPU dense-GEMM utilization | 85–95% | vs GPU's 65–75% |

@@ -95,14 +95,15 @@ One auxiliary prediction head predicts token $t+2$ during training. At inference
 
 Measure acceptance on the target prompt and sampling distribution. Batching and verification overhead determine how many accepted draft tokens turn into a latency gain.
 
-### 1.5 FP8 native training
+### 1.5 FP8 mixed-precision training
 
-All forward and backward matmuls use E4M3 FP8. Key details:
+DeepSeek-V3 uses E4M3 FP8 inputs for the main linear-layer forward, activation-gradient, and weight-gradient matrix multiplies. Sensitive components such as attention operators, normalization, MoE gates, and the output head use higher precision. Master weights and accumulated gradients are FP32, while the AdamW moments are BF16.
 
-- Per-tile scaling factors (not per-tensor) for fine-grained range control.
-- FP32 master weights and optimizer state.
-- Custom scaling pipeline: weight gradient and activation gradient each have independent scale factors.
-- Demonstrated $\sim$20-40% wall-clock savings at scale with negligible quality loss.
+1. For a forward projection, derive one activation scale per token per 128 input channels and one weight scale per 128×128 block.
+2. Multiply the FP8 inputs on Tensor Cores. Along the reduction axis, promote partial sums at 128-element intervals.
+3. Multiply each promoted sum by the two scales for its group, then add it to the FP32 accumulator. A raw partial sum of 20 with scales 1/4 and 1/2 contributes 2.5. A second group with different scales must be rescaled independently before addition.
+
+This lets a high-magnitude group use its own scale and limits the length of lower-precision accumulation. [DeepSeek-V3 report §3.3](https://arxiv.org/html/2412.19437#S3.SS3)
 
 ### 1.6 Serving implications
 
@@ -119,9 +120,21 @@ All forward and backward matmuls use E4M3 FP8. Key details:
 
 ### 1.7 Compressed context in V4-Pro and asymmetric work in V4.1-Flash
 
-DeepSeek-V4-Pro has 1.6T parameters, activates 49B per token and supports 1M tokens of context. It combines compressed sparse attention (CSA) and heavily compressed attention (HCA). Its configuration lists 384 routed experts and selects six per token. At 1M context, DeepSeek reports 10% of V3.2's KV cache and 27% of its single-token inference FLOPs. That comparison is specific to the baseline and context length. Size each attention layer's compressed history, local window and index state from the released configuration before summing the cache footprint. [V4-Pro model card](https://huggingface.co/deepseek-ai/DeepSeek-V4-Pro) · [V4-Pro configuration](https://huggingface.co/deepseek-ai/DeepSeek-V4-Pro/blob/main/config.json)
+#### V4-Pro shrinks the history and then decides what to read
 
-DeepSeek-V4.1-Flash uses a causal encoder–decoder and discloses 8B active parameters on the input path and 16B on the output path. For traffic dominated by repeated long prompts, benchmark input processing, cache reuse and output generation separately. A single active-parameter count hides the difference between the two phases. [V4.1-Flash technical report](https://arxiv.org/abs/2609.19969) · [DeepSeek release](https://deepseek.com/en/news/deepseek-v4-1-flash/)
+In **compressed sparse attention (CSA)**, a learned compressor combines short groups of tokens into history entries. The report's CSA uses groups of four and overlapping inputs to the compressor. For each query, the Lightning Indexer scores compressed candidates and returns the highest-scoring indices. The main attention kernel gathers those entries and also sees recent uncompressed tokens through a sliding window. The indexer scores and the main attention scores are different computations. Store the compressed history even when a particular query reads only a subset.
+
+In **heavily compressed attention (HCA)**, the compressor combines non-overlapping groups of 128 tokens. Main attention sees the entire much shorter compressed history, together with the recent window. There is no sparse indexer in this branch. V4 combines these layer types. [DeepSeek-V4 technical report §2.3](https://arxiv.org/html/2606.19348#S2.SS3) · [V4-Pro configuration](https://huggingface.co/deepseek-ai/DeepSeek-V4-Pro/blob/main/config.json)
+
+**Worked cache trace.** Take 4,096 historical tokens, with all groups complete. The structural history count is $4096/4=1024$ compressed rows for a CSA layer or $4096/128=32$ for an HCA layer, before the local window, indexer state and allocator overhead. Suppose the CSA query selects 512 entries. That query reads 512 main compressed rows while the layer still needs to retain 1,024 for future queries. Changing the selection to 256 affects gather and attention work without changing the resident compressed history. Changing the group size affects storage. These counts describe rows, so multiply by the bytes of the layout actually stored in each layer before estimating HBM use.
+
+#### V4.1-Flash shares state across layers and shifts prefill work
+
+The causal encoder–decoder runs the input through its encoder to compute the context used by decoder global attention. The decoder can consume that global state without running its whole stack over most prompt positions. Decoder-local sliding-window state is prepared with bounded replay of recent positions. DeepSeek reports 8B active parameters per input token on the prefill path and 16B per output token on decode. Track the two phases independently when measuring cost.
+
+The revised sparse attention separates ownership of stored state from ownership of selections. In **Full** mode, form main KV, indexer keys, and top-k indices. In **Reindex** mode, use the existing main KV and indexer keys, but rescore and generate new indices. In **Reuse** mode, consume the main KV and the newest matching indices. Each mode still computes the layer's main query and local attention state. [DeepSeek-V4.1-Flash technical report §§2.2–2.3 and Figure 4](https://arxiv.org/html/2609.19969#S2)
+
+**Worked layer trace.** For a toy four-layer sequence `Full → Reindex → Reuse → Full`, retain two sets of global KV and indexer keys and compute three top-k selections. The Reuse layer reads the Reindex layer's selection from the first Full layer's cache. Changing Reindex to Reuse reduces the number of selections to two while keeping two sets of global KV. That distinction is the reason to account for history storage and selection compute independently.
 
 ## 2. DeepSeek-R1 (Reasoning via Long-CoT RL)
 
@@ -129,13 +142,14 @@ R1 is not a new architecture -- it is DeepSeek-V3 pushed through a multi-stage r
 
 ### 2.1 Training pipeline
 
-The pipeline has three stages:
+DeepSeek first trained R1-Zero starting directly from the V3 base with reinforcement learning. R1 is the separate model trained with the following recipe.
 
-1. **R1-Zero.** Pure RL on the V3 base model using GRPO with rule-based rewards (math correctness, code test passing). No supervised fine-tuning. Demonstrates that reasoning can emerge from RL alone, but outputs are often unreadable (mixed languages, formatting issues).
+1. Supervised fine-tuning on curated cold-start traces gives the first policy a consistent response style.
+2. Reasoning reinforcement learning improves the policy on prompts that can be scored with verifiable rewards.
+3. Generate multiple responses from that checkpoint and filter them for correctness and readability. Combine retained reasoning samples with non-reasoning samples for another supervised dataset.
+4. Run a second reinforcement-learning stage that includes broad helpfulness and safety preferences.
 
-2. **Cold-start SFT.** A small curated set of high-quality CoT examples provides a readable seed policy. This resolves the readability issues from R1-Zero.
-
-3. **RL + distillation.** GRPO RL on the cold-started model. The resulting R1 model is then used as a teacher to distill smaller dense models (1.5B through 70B) by training them on R1's generated CoT outputs.
+The authors use supervised training on the curated data to create smaller distilled models as a separate training path. See the [worked R1 pipeline in Training Stack](../L7_Training_Stack/06_Reasoning_Models.md#32-follow-one-prompt-through-training) and the [DeepSeek-R1 report §§2–3](https://arxiv.org/html/2501.12948#S3).
 
 ### 2.2 GRPO (Group Relative Policy Optimization)
 
@@ -442,7 +456,12 @@ Kimi K2.6, from Moonshot AI (China), is the **highest-ranked open-weights model*
 
 ### 10.3 Hybrid attention in Kimi K3 and K3.1 Pro
 
-Moonshot's K3 report describes 2.8T total parameters, 104B active per token and a 1M-token context. The K3.1 Pro card specifies 69 Kimi Delta Attention (KDA) layers and 24 gated DeepSeek Sparse Attention (DSA) layers. During decode, KDA maintains recurrent state, while the sparse layers consult indexed history. For memory planning, account separately for per-sequence recurrent state, token-indexed history, index metadata and allocator overhead. Multiplying a dense KV footprint by all 93 layers gives the wrong context-length dependence. Validate the estimate by sweeping context length at fixed batch size and measuring the slope of allocated bytes. [Moonshot K3 technical report](https://arxiv.org/abs/2607.24653) · [K3.1 Pro model card](https://huggingface.co/moonshotai/Kimi-K3.1-Pro)
+Moonshot's K3 uses recurrent Kimi Delta Attention (KDA) alongside gated multi-head latent attention. K3.1 Pro uses 69 KDA layers and replaces the 24 gated MLA layers with gated DeepSeek Sparse Attention (DSA) layers. During decode the two layer types retain different state. [Kimi K3 report](https://arxiv.org/html/2607.24653) · [K3.1 Pro model card](https://huggingface.co/moonshotai/Kimi-K3.1-Pro)
+
+1. **KDA layers update a per-sequence matrix.** For one head, decay the previous state using a per-key-dimension gate. Read the old association for the current key, subtract that prediction from the incoming value, and write a gated correction. The query reads the updated matrix. This state has a fixed shape for a fixed model. Its size per active sequence is independent of the number of earlier tokens.
+2. **Gated DSA layers select from token-indexed history.** An indexer scores prior positions and supplies a sparse selection for the current query. The engine retains token-indexed state for future selections. Reducing the number of attended positions can reduce query work even when retained history still grows with context. [Kimi Linear §3 for the delta update](https://arxiv.org/html/2510.26692#S3) · [vLLM's K3.1 Pro cache walkthrough](https://vllm.ai/blog/2026-11-04-kimi-k31-pro)
+
+**Worked memory slope.** Suppose each KDA layer uses 256 KiB of recurrent state per sequence and each DSA layer stores 256 bytes per history token including its index payload. These are illustrative layout sizes. The KDA portion is $69\cdot256$ KiB $=17.25$ MiB. At 4,096 tokens the DSA portion is $24\cdot4096\cdot256$ bytes $=24$ MiB, for 41.25 MiB total before allocator overhead. At 8,192 tokens the KDA state stays at 17.25 MiB and the DSA portion grows to 48 MiB, totaling 65.25 MiB. Hold active sequences fixed and sweep context length to measure that slope. A separate batch-size sweep reveals fixed state per sequence and allocator rounding.
 
 ## 11. Cross-Model Comparison
 

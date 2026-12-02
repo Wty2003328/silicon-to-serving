@@ -366,29 +366,9 @@ Attention has no such bottleneck — the KV cache stores every past key-value pa
 
 ### 6.2 Jamba: Mamba + Attention + MoE
 
-AI21's Jamba (Lieber et al., 2024) is a 52B-parameter model with the following layer stack repeated $\times N$:
+The original Jamba uses four blocks of eight layers. Each block mixes one attention layer with seven Mamba layers. Every second layer uses an MoE feed-forward sublayer in place of a single MLP, with two experts chosen per token from sixteen options. The attention-to-Mamba ratio determines which layers allocate token-indexed KV. The MoE placement determines how much feed-forward work each token activates. [Jamba paper §3.1 and Figure 1](https://arxiv.org/html/2403.19887#S3.SS1)
 
-```mermaid
-%%{init: {"flowchart": {"defaultRenderer": "elk", "nodeSpacing": 60, "rankSpacing": 60, "htmlLabels": false}}}%%
-flowchart TB
-    subgraph BLOCK["Jamba block (repeated)"]
-        direction TB
-        M1["Mamba SSM layer"] --> N1["RMSNorm"]
-        N1 --> A1["Multi-head Attention (8 heads)"]
-        A1 --> N2["RMSNorm"]
-        N2 --> MOE["MoE FFN (16 experts, top-2)"]
-    end
-```
-
-Key numbers:
-- 32 total blocks; attention placed every **4th** block (8 attention layers total).
-- MoE with 16 experts, top-2 routing, 2 shared experts.
-- 256K context length during training.
-
-The placement ratio (3 SSM : 1 attention) is not arbitrary. Ablation studies show:
-- **0 attention layers**: needle-in-haystack accuracy drops from 98% to 62%.
-- **Every-other-layer attention**: performance matches all-attention Transformer but KV cache is only halved.
-- **1-in-4 attention**: retains 95%+ needle-in-haystack accuracy while reducing KV cache by $\sim$4x.
+**Worked cache count.** At 1,024 tokens, four attention layers hold 4,096 token-layer KV entries. An otherwise comparable 32-layer all-attention model holds 32,768. The 28 Mamba layers also retain recurrent state, so evaluate total bytes by adding that state separately. The paper selected the 1:7 ratio after comparing it with 1:3 on smaller hybrid models. [Jamba paper §6.1](https://arxiv.org/html/2403.19887#S6.SS1)
 
 ### 6.3 Zamba
 
@@ -435,28 +415,17 @@ flowchart TD
 
 Where $L_{\text{attn}}$ = number of attention layers, $L_{\text{ffn}}$ = number of FFN layers, $h$ = KV heads, $g$ = GQA group size, $S$ = sequence length.
 
-### 7.2 Throughput analysis
+### 7.2 Worked capacity comparison
 
-For a 7B-parameter hybrid model with 28 Mamba layers + 4 attention layers, 128K context:
+Compare three illustrative 32-layer models after weights and runtime buffers are reserved. Each has a 160 GiB cache budget, holds 16,384 tokens per active sequence, and stores each attention key and value element in two bytes. Head dimension is 128. One MHA layer with 32 KV heads uses $2\cdot32\cdot128\cdot16384\cdot2=256$ MiB. One GQA layer with four KV heads uses 32 MiB. Assume each recurrent layer stores 256 KiB per active sequence, including state for this example.
 
-**KV cache per request (FP16):**
-- Attention layers: $4 \times 2 \times 8 \times 128 \times 128\text{K} = 4 \times 256\text{MB} = 1$ GB
-- SSM layers: $28 \times 256 \times 2 = 14$ KB
+| Architecture | Per-sequence state | Ideal cache-limited concurrency |
+|---|---:|---:|
+| 32 MHA attention layers | 8 GiB | 20 |
+| 32 GQA attention layers | 1 GiB | 160 |
+| 4 MHA attention layers and 28 recurrent layers | 1 GiB + 7 MiB | 158 |
 
-**Total KV per request: ~1 GB** (dominated by the 4 attention layers).
-
-Compare to a pure Transformer (32 attention layers): $32 \times 256\text{MB} = 8$ GB per request.
-
-On a B200 with 192 GB HBM, after loading 7B weights in FP8 ($\approx 7$ GB):
-
-| Architecture | Available for KV | Max concurrent requests | Throughput (tok/s) |
-|---|---|---|---|
-| Pure Transformer MHA | 185 GB | 23 requests | 23 $\times$ 114 = 2,622 |
-| Pure Transformer GQA-8 | 185 GB | 185 requests | 185 $\times$ 114 = 21,090 |
-| Hybrid (28 SSM + 4 attn) | 185 GB | 185 requests | 185 $\times$ 114 = 21,090 |
-| Pure Mamba-2 | 185 GB | 185 GB / ~0 | $\gg$10K | near-wire-rate |
-
-The hybrid achieves **8x higher concurrency** than MHA Transformer while maintaining competitive quality. This is the economic case for hybrids at the serving layer.
+Doubling context doubles the attention state in all three cases. The recurrent part stays at 7 MiB per sequence. These numbers are capacity estimates. Throughput also depends on weights, recurrent update cost, memory bandwidth, and how the engine batches each step.
 
 ### 7.3 Prefill latency
 
@@ -516,7 +485,7 @@ flowchart TD
 | 8 | SSD FLOPs | $O(NLC + N^{2}L/C)$ | structured duality |
 | 9 | RWKV-7 state size | $d \times d_{\text{chunk}}$ | larger than Mamba |
 | 10 | Jamba total params | 52B | MoE + Mamba + Attention |
-| 11 | Jamba attention frequency | every 4th layer | 8 of 32 blocks |
+| 11 | Original Jamba attention frequency | 1 in 8 layers | four attention layers among 32 |
 | 12 | Jamba context length | 256K tokens | trained length |
 | 13 | Hybrid KV cache reduction | ~4x vs pure Transformer | from placement ratio |
 | 14 | Pure Mamba KV per layer | ~1 KB | $N \times 2$ bytes |
@@ -539,11 +508,9 @@ flowchart TD
 
 From the ZOH formula: $\bar{b}_n = (e^{a_n \Delta} - 1)/a_n \cdot b_n$. As $a_n \to 0$, apply L'Hopital: $d/da [e^{a\Delta} - 1] = \Delta e^{a\Delta}$, evaluated at $a = 0$ gives $\Delta$. So $\bar{b}_n \to \Delta \cdot b_n$. Physically, when the state has no self-dynamics ($a_n = 0$), the discretized input simply integrates: $x_{k+1} = x_k + \Delta \cdot b_n \cdot u_k$, which is forward Euler integration.
 
-**Q2.** *A 7B Transformer with 32 MHA layers serves 128K context on B200. How many concurrent requests fit? Compare with a 7B hybrid (28 SSM + 4 GQA-8 layers).*
+**Q2.** *What happens if the context in §7.2 doubles to 32,768 tokens?*
 
-Transformer: weights = 7 GB (FP8). KV per layer = $2 \times 32 \times 128 \times 128\text{K} \times 2\text{B} = 2$ GB/layer. Total KV = 64 GB per request. Available HBM for KV = 192 - 7 = 185 GB. Concurrent = floor(185/64) = 2 requests.
-
-Hybrid: attention KV = $4 \times 2 \times 8 \times 128 \times 128\text{K} \times 2 = 1$ GB per request. SSM state = 28 $\times$ 256 $\times$ 2B = 14 KB. Total KV $\approx$ 1 GB per request. Concurrent = floor(185/1) = 185 requests. **93x more concurrent requests.**
+MHA uses 16 GiB per sequence and fits ten sequences. GQA uses 2 GiB and fits 80. The hybrid uses 2 GiB plus 7 MiB and fits 79. Only the attention portion doubles. Calculate the whole-state budget before rounding to a number of requests.
 
 **Q3.** *Show that the SSM output $y_k = \mathbf{C}\bar{\mathbf{A}}^{k}\bar{\mathbf{B}}\,u_0 + \cdots + \mathbf{C}\bar{\mathbf{B}}\,u_k$ is a causal convolution.*
 

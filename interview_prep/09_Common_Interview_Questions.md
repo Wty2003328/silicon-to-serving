@@ -34,12 +34,12 @@ $$\text{Ridge} = \frac{\text{Peak FLOPS}}{\text{Peak BW}} = \frac{989\;\text{TFL
 Below the ridge, the kernel is memory-bound (bandwidth is the bottleneck). Above, it is compute-bound (ALUs are the bottleneck). For H100 SXM with FP16 tensor cores, the ridge is ~295. For FP8 (1979 TFLOPS), it doubles to ~590, making even more kernels memory-bound.
 
 **Q: Compare HBM3 to HBM3e to GDDR.**
-A: HBM stacks DRAM dies vertically with a wide interface (1024-bit), giving very high BW (TB/s class). HBM3e is a refresh with higher per-pin rates (B200: 192 GB at 8 TB/s). GDDR (gaming GPUs) is cheaper but ~10x lower BW per chip. Comparison:
+A: HBM stacks DRAM dies vertically with a wide interface (1024-bit), giving very high BW (TB/s class). HBM3e is a refresh with higher per-pin rates (DGX B200: 180 GB per GPU at 8 TB/s). GDDR (gaming GPUs) is cheaper but ~10x lower BW per chip. Comparison:
 
 | Memory | Bandwidth | Capacity (typical) | Use case |
 |--------|-----------|---------------------|----------|
 | HBM3 (H100) | 3.35 TB/s | 80 GB | Training/inference GPUs |
-| HBM3e (B200) | 8 TB/s | 192 GB | Next-gen datacenter |
+| HBM3e (DGX B200) | 8 TB/s per GPU | 180 GB per GPU | Next-gen datacenter |
 | GDDR6X (RTX 4090) | ~1 TB/s | 24 GB | Consumer/edge |
 
 HBM's advantage is critical for LLM inference where decode is bandwidth-bound.
@@ -266,7 +266,7 @@ A: Mixed-precision training state per parameter: 2 bytes (BF16 param) + 4 bytes 
 ## 8. Inference Frameworks
 
 **Q: vLLM vs TRT-LLM?**
-A: **vLLM**: Python + CUDA, open-source, broad model coverage (new architectures supported within days), fast feature uptake (PagedAttention, chunked prefill, spec decoding), easy ops (pip install, single config). **TRT-LLM**: NVIDIA-tuned C++ engine with an ahead-of-time compilation step, lowest latency on NVIDIA hardware (hand-optimized kernels, FP8 graphs), comprehensive quantization support, but requires per-config build pipelines and lags new architectures by weeks-months. Use vLLM for general serving and rapid iteration; TRT-LLM for latency-critical production where you can invest in the build pipeline.
+A: Compare model support, selected kernels, and SLO goodput on the same trace. TensorRT-LLM 1.3 loads a checkpoint into its PyTorch backend, while legacy TensorRT tutorials may build a serialized engine. [Framework comparison and worked replay](../L8_Inference_and_Serving/08_Inference_Frameworks.md#15-performance-comparison)
 
 **Q: What does SGLang add over vLLM?**
 A: (1) **RadixAttention**: token-granularity prefix sharing via a radix tree (vs vLLM's block-level hash-based approach) — better cache hit rates for structured/agentic workloads. (2) **First-class structured output** via xgrammar integration — grammar-constrained generation without external tools. (3) **Rust-based scheduler** for lower overhead at high RPS. (4) Strong performance on chat, agentic, and RAG workloads where prefix reuse and structured output matter most.
@@ -357,7 +357,7 @@ A: Read papers (arXiv daily for cs.LG/cs.CL, key labs' blogs). Track the OSS eng
 A: (Story.) Structure: the incident (what broke, what was the impact), initial observations (what you saw in metrics/logs), your hypotheses (ranked by likelihood), how you ruled them out (specific diagnostics), the final root cause (often surprising), the fix (both immediate and long-term), and post-incident hardening (what you changed to prevent recurrence — monitoring, testing, architecture).
 
 **Q: What's one thing you'd improve about a popular framework?**
-A: Pick something concrete and grounded. Good examples: "vLLM's V0 scheduler had Python-overhead bottleneck at high RPS; V1 fixed it but I'd push further on prefix-tree caching with LRU eviction policies" or "TRT-LLM's build pipeline is per-config; an in-memory engine cache with warm-start compilation would cut iteration time." Bad answer: anything generic ("better documentation"). Show you've used the framework deeply enough to have opinions.
+A: Pick an observed bottleneck. For example, run the same repeated-prefix trace once with a warm cache and once cold, then compare TTFT, reused tokens, and KV occupancy. Explain what you would change based on the measurements.
 
 **Q: Why this team / role?**
 A: Be specific to the team's actual work. Examples: "The work on disaggregated serving is the hardest unsolved problem in inference cost — I want to work on KV transfer optimization across NVLink fabrics" or "I want to ship kernels that real production stacks rely on, and this team's contributions to FlashAttention/vLLM are exactly that." Generic answers ("you're doing cool stuff") don't land. Research the team's recent papers, PRs, and blog posts.

@@ -287,31 +287,15 @@ $$
 
 So ~51% of fabricated dies are *fully* defect-free. The other 49% would be discarded if the design had no redundancy — which is why nobody designs without redundancy.
 
-### 5.3 Spatial redundancy: how the 49% gets recovered
+### 5.3 Spatial redundancy: what binning can recover
 
-The B200 has **128 SMs per die** (confirmed by NVIDIA). The earlier claim of 152 physical / 144 logical SMs was based on pre-release estimates and has been corrected. With 128 SMs per die, the dual-die B200 presents 256 SMs as a single GPU. The spare-SM redundancy model still applies: physically more than 128 SMs are fabricated, with spares fused off post-test. The "recoverable" yield is:
+The product-level SM count describes enabled execution resources. NVIDIA lists 148 SMs for the B200 GPU. A binning calculation also needs the physical spare count and the distribution of defects, which are separate inputs to the yield model. [NVIDIA B200 comparison table](https://developer.nvidia.com/blog/scaling-autonomous-ai-agents-and-workloads-with-nvidia-dgx-spark/)
 
-$$
-Y_{\text{rec}} \;=\; \Pr[\text{at least 128 of } N_{\text{phys}} \text{ SMs work}]
-$$
-
-with $p$ the per-SM functional probability. If per-SM defect rate ~ $D_0 \cdot a_{\text{SM}}$ and $a_{\text{SM}} \approx 5$ mm², then $p \approx 1 - 0.005 \approx 0.995$ in the simple Poisson limit. Plugging in: $Y_{\text{rec}} \approx 0.99$.
-
-Effective yield jumps from 51% (zero defects, no redundancy) to ~99% (any defects, with spares). This is why **every** modern accelerator advertises a logical SM count below the physical count — and why the spare ratio stays roughly constant (~5%) across nodes even as die area grows.
+**Worked model.** Consider a toy die with four identical compute units. Each passes independently with probability 0.95. A product needs three working units, and we condition on the rest of the die passing. With no spare, three units all pass with probability $0.95^3\approx85.7\%$. With the spare, add the probability of exactly three passing to the probability of all four passing. This yields $4\cdot0.95^3\cdot0.05+0.95^4\approx98.6\%$. Correlated defects and failures in shared logic can lower whole-die yield. These probabilities describe a toy binning policy.
 
 ### 5.4 Binning
 
-Dies that retain fewer than the full 128 working SMs are sold as a lower SKU (e.g., "B200A"). The economics work because foundry cost is per-wafer, not per-good-die; binning recovers revenue from dies that would otherwise be scrap.
-
-```mermaid
-%%{init: {"flowchart": {"defaultRenderer": "elk", "nodeSpacing": 60, "rankSpacing": 60, "htmlLabels": false}}}%%
-pie showData
-    title Wafer-yield breakdown (B200-class on TSMC N4P,<br/>illustrative)
-    "Full B200 (128 SMs working)" : 64
-    "B200A bin (partial SMs)" : 19
-    "Deep bin / scrap" : 10
-    "Completely dead" : 7
-```
+Testing determines usable resources along with timing and power behavior. For a SKU that can operate with fewer enabled units, a die that misses the top requirement can sometimes ship in a lower bin. The revenue benefit depends on how many dies pass each bin and what those products sell for. Yield of the packaged device also includes assembly, memory, and interconnect outcomes.
 
 ### 5.5 Edge-of-wafer yield
 
@@ -353,7 +337,7 @@ Just the silicon — before packaging, testing, or HBM.
 
 NVIDIA sells the H100 for $25{,}000–40{,}000. The 5–10× markup reflects software-ecosystem lock-in (CUDA), supply scarcity (CoWoS capacity), and the fact that the buyer is valuing the *FLOP-year*, not the silicon. The wafer cost is a rounding error in the final price — which is why TSMC's pricing power over NVIDIA is weaker than it appears, and why NVIDIA can absorb a 25% wafer-price increase without flinching.
 
-**High-NA EUV impact on die economics.** The reticle shrinks from 858 mm² to ~429 mm². A B200-class monolithic die (2 × ~800 mm²) cannot be printed in a single exposure. The options are stitched exposures (yield risk) or splitting into chiplets (packaging cost). This is a major driver of chiplet adoption in the Blackwell/Rubin era: not a design preference, but a lithographic necessity that restructures the cost model toward more dies at smaller area, with higher inter-die connectivity cost absorbed by advanced packaging.
+**High-NA EUV field size.** ASML’s anamorphic High-NA optics expose half the field area of its 0.33-NA machines while retaining traditionally sized reticles. A design that exceeds one exposure field must use a different manufacturing or partitioning strategy. Blackwell’s two reticle-sized dies illustrate the role of the field limit in packaging a larger GPU. [ASML EXE:5000](https://www.asml.com/products/euv-lithography-systems/twinscan-exe-5000) · [NVIDIA Blackwell architecture](https://www.nvidia.com/en-us/data-center/technologies/blackwell-architecture/)
 
 ---
 

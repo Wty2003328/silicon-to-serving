@@ -49,8 +49,8 @@ graph TD
 | Frontend | OpenAI-compatible API, streaming SSE, request parsing | FastAPI (vLLM), FastHTTP (SGLang), NVIDIA Dynamo (TRT-LLM), Rust+Python (Dynamo) |
 | Tokenizer | Prompt $\to$ token IDs; detokenize output bytes | HuggingFace tokenizers universally; minor differences in special-token handling |
 | Scheduler | Admission control, continuous batching, chunked prefill, preemption, prefix-cache lookup | Python (vLLM V0), C++ (vLLM V1, TRT-LLM), Rust (SGLang) |
-| KV Cache Manager | Block allocation, prefix sharing, eviction, swap | Hash-based paging (vLLM), radix tree (SGLang), compiled layout (TRT-LLM) |
-| Model Runner | Layer-by-layer forward, TP/PP/EP dispatch, activation offloading | PyTorch eager / compile (vLLM, SGLang), TensorRT compiled graph (TRT-LLM) |
+| KV Cache Manager | Block allocation, prefix sharing, eviction, swap | Hash-chain prefix cache (vLLM), radix index (SGLang), paged KV reuse (TensorRT-LLM) |
+| Model Runner | Forward pass and parallel dispatch | Runtime-selected accelerator kernels and graph optimizations |
 | Custom Kernels | FlashAttention, quantized GEMM, paged attention, sampler | CUDA/Triton (vLLM), CUDA (SGLang), TensorRT closed-source (TRT-LLM) |
 
 Frameworks differ in (a) which kernels they ship versus import, (b) how the scheduler is implemented, (c) what model architectures are supported, (d) how operationally mature they are. These four axes explain most of the performance and usability differences.
@@ -88,7 +88,7 @@ The step loop runs 20–100 times per second depending on batch size and context
 
 ### 4.1 Overview
 
-vLLM originated PagedAttention (SOSP 2023) and has become the de facto open-source inference standard. The engine is Python with C++/CUDA kernels for hot paths. It ships the broadest model coverage of any framework — virtually any HuggingFace model works with `vllm serve <model>`. The latest major release is **v0.21.0** (2025–2026), which introduced heterogeneous memory management, compiler-style IR, and disaggregated KV transfer.
+vLLM began with PagedAttention, which lets a request address its KV cache in logical token blocks. The versioned examples below use its V1 engine in v0.21.0.
 
 ### 4.2 Architecture
 
@@ -97,7 +97,7 @@ vLLM originated PagedAttention (SOSP 2023) and has become the de facto open-sour
 graph TD
     subgraph "vLLM V1 Engine"
         API["OpenAI-compatible API<br/>(FastAPI + asyncio)"]
-        API --> Core["EngineCore (C++)<br/>scheduler + KV manager"]
+        API --> Core["EngineCore (Python)<br/>scheduler + KV manager"]
         Core --> W0["Worker 0<br/>(GPU 0)"]
         Core --> W1["Worker 1<br/>(GPU 1)"]
         Core --> WN["Worker N<br/>(GPU N)"]
@@ -107,7 +107,7 @@ graph TD
     end
 ```
 
-The V1 engine (default since late 2024) decouples the scheduler from the workers via shared-memory queues. The scheduler runs in its own process, dispatching step inputs to worker sub-processes. This eliminates Python GIL contention on the scheduling critical path.
+The V1 engine core runs the scheduler and coordinates model execution. The scheduler decides which requests get tokens and cache blocks this step. The executor sends that batch to the model runner. [vLLM v0.21.0 scheduler source](https://github.com/vllm-project/vllm/blob/v0.21.0/vllm/v1/core/sched/scheduler.py)
 
 ### 4.3 Key Features
 
@@ -125,23 +125,18 @@ The V1 engine (default since late 2024) decouples the scheduler from the workers
 
 v0.21.0 is the most significant vLLM release since the V1 rewrite, introducing infrastructure for next-generation memory management and compiler-style optimization:
 
-- **HMA (Heterogeneous Memory Architecture)** — a unified KV Offload layer spanning GPU HBM, CPU DRAM, and NVMe. The scheduler transparently migrates KV blocks between tiers based on access recency and available budget. This effectively triples or quadruples the usable KV cache capacity without additional GPUs.
+- **Hybrid cache management and CPU offload** solve different allocation problems. Hybrid management assigns GPU cache blocks to layers with different attention patterns. CPU offload keeps reusable KV blocks in a configurable host buffer. [Hybrid cache design](https://docs.vllm.ai/en/v0.21.0/design/hybrid_kv_cache_manager/) · [v0.21.0 offload flags](https://docs.vllm.ai/en/v0.21.0/cli/serve/#-kv-offloading-size)
 - **NVFP4 KV cache** — support for NVIDIA's FP4 format for KV storage, halving memory per block with minimal quality loss on supported hardware (Blackwell+).
 - **TurboQuant KV cache presets** — vLLM v0.21.0 offers FP8 or 3–4-bit keys with low-bit values, depending on the preset. See the [format and byte accounting](../L6_Algorithms_and_Models/06_Modern_Quantization_Frontier.md#101-turboquant-for-kv-cache) and [vLLM's versioned configuration](https://docs.vllm.ai/en/v0.21.0/api/vllm/model_executor/layers/quantization/turboquant/).
-- **FlashAttention 4 as default MLA backend** — the latest FlashAttention generation replaces v3 for multi-head latent attention models, providing improved throughput on architectures like DeepSeek-V3.
-- **vLLM IR skeleton** — a compiler-style intermediate representation for the execution graph. This is the foundation for future graph-level optimizations (operator fusion, memory planning) that were previously only possible in compiled engines like TRT-LLM.
+- **Attention backend selection** — compatible kernels depend on attention type, dtype, GPU architecture, and cache layout. See the [vLLM v0.21.0 backend matrix](https://docs.vllm.ai/en/v0.21.0/design/attention_backends/).
+- **vLLM IR** represents operations so compiler passes can inspect and transform them. See the [v0.21.0 release](https://github.com/vllm-project/vllm/releases/tag/v0.21.0) for the work included at that version.
 - **Model Runner V2** — refactored model execution layer with cleaner separation between model logic, kernel dispatch, and memory management. Improves extensibility for new architectures.
 - **Bi-directional KV transfers** — KV blocks can flow in both directions between prefill and decode instances, enabling more flexible disaggregated serving topologies.
 - **NIXL connector + MooncakeStoreConnector** — native integration with NIXL (NVIDIA's unified transfer library) and Mooncake's distributed KV store for cross-node KV transfer in disaggregated deployments.
 
 ### 4.4 Performance Characteristics
 
-vLLM sits in the high-throughput, good-latency tier. It typically achieves 85–95% of TRT-LLM's throughput on the same hardware, with significantly lower operational overhead. Its prefix caching and chunked prefill make it particularly strong on chat and RAG workloads where prompt reuse is high.
-
-The V1 rewrite closed most of the scheduler-overhead gap. On H100 with Llama-3-70B FP8, 8K context, production chat mix:
-- TTFT p50: 50–100 ms
-- TPOT p50: 15–25 ms
-- Throughput: 3000–5000 tok/s per 8-GPU node
+Use a repeatable traffic replay to find where batching, backend choice, and cache policy limit the request rate. For example, measure prefix-cache hits on identical cold and warm traces before attributing a TTFT change to reuse.
 
 ### 4.5 When to Choose vLLM
 
@@ -161,14 +156,14 @@ SGLang (NeurIPS 2024) originated from the RadixAttention idea — a token-granul
 
 ### 5.2 Architecture
 
-The scheduler is implemented in Rust for low overhead. The model runner uses PyTorch with custom CUDA kernels. The KV cache manager maintains a **radix tree** over token sequences rather than a flat hash table.
+The SGLang v0.5.12 model engine schedules batches in Python. The scheduler and model runner coordinate token and KV allocation before launching GPU computation. An optional Rust gateway handles traffic between clients and engine replicas. [Engine scheduler](https://github.com/sgl-project/sglang/blob/v0.5.12/python/sglang/srt/managers/scheduler.py) · [Model gateway](https://github.com/sgl-project/sglang/tree/v0.5.12/sgl-model-gateway)
 
 ```mermaid
 %%{init: {"flowchart": {"defaultRenderer": "elk", "nodeSpacing": 60, "rankSpacing": 60, "htmlLabels": false}}}%%
 graph TD
     subgraph "SGLang Engine"
         HTTP["HTTP Frontend"]
-        HTTP --> RS["Rust Scheduler<br/>(fast path)"]
+        HTTP --> RS["Engine Scheduler<br/>(Python)"]
         RS --> RT["Radix Tree<br/>KV Cache Manager"]
         RS --> MR["Model Runner<br/>(PyTorch + CUDA)"]
         MR --> CK["Custom Kernels<br/>FlashInfer, FlashAttention"]
@@ -177,16 +172,13 @@ graph TD
 
 ### 5.3 RadixAttention
 
-The radix tree indexes KV blocks by their token prefix. When a new request arrives, the tree is traversed to find the longest matching prefix. Matched KV blocks are shared via refcounting; only the unmatched suffix requires prefill.
+RadixAttention indexes cached KV by token prefix. Each edge in a radix tree represents a run of token IDs. A lookup follows matching edges from the root, then attaches any newly cached suffix at the point where the input diverges.
 
-This is strictly more expressive than hash-based prefix caching:
+1. Prefill `[10, 20, 30]`. The tree initially has one edge for the whole run.
+2. Receive `[10, 20, 40]`. The first two tokens match. Split the edge after `[10, 20]`, leaving `[30]` on its own branch.
+3. Reuse the KV for `[10, 20]`, prefill token `40` with that prior context, and append a second branch `[40]`. The keys and values for `30` and `40` occupy separate slots.
 
-| Scheme | Granularity | Sub-block sharing | Multi-branch prefixes |
-|--------|-------------|-------------------|-----------------------|
-| Hash (vLLM) | Block-aligned (16 tokens) | No | No |
-| Radix (SGLang) | Token-granular | Yes | Yes |
-
-In multi-turn chat, where each turn extends the previous conversation, the radix tree naturally captures the growing prefix. In agentic workflows, where multiple branches share a common system prompt plus divergent tool calls, the tree captures the branching structure. Reported prefix-cache hit rates are 10–30 percentage points higher than hash schemes on these workloads.
+The toy example assumes token-level matching and the same model, positions, and cache namespace. Serving configurations can impose page alignment on which matches can be reused. A prefix match saves recomputing earlier tokens, while the newly computed suffix still attends to their KV. [SGLang paper §5.1](https://arxiv.org/html/2312.07104)
 
 ### 5.4 Key Features
 
@@ -208,12 +200,7 @@ In multi-turn chat, where each turn extends the previous conversation, the radix
 
 ### 5.5 Performance Characteristics
 
-SGLang frequently matches or exceeds vLLM on chat and agentic workloads where prefix reuse is high. The Rust scheduler provides a measurable edge at high request rates. On pure throughput benchmarks with no prefix reuse, the two frameworks are roughly tied.
-
-On H100 with Llama-3-70B FP8, chat workload with high prefix reuse:
-- TTFT p50: 40–80 ms (better when prefix cache hits)
-- TPOT p50: 15–25 ms
-- Throughput: competitive with or ahead of vLLM on chat workloads
+RadixAttention can reduce fresh prefill for a shared prefix. Compare a repeated-turn trace with a low-reuse trace at the same offered rate. Record reused prefix tokens and tail latency for both.
 
 ### 5.6 When to Choose SGLang
 
@@ -228,76 +215,25 @@ On H100 with Llama-3-70B FP8, chat workload with high prefix reuse:
 
 ### 6.1 Overview
 
-TensorRT-LLM is NVIDIA's hand-tuned C++ inference engine, built on the TensorRT compiler stack. It produces the lowest single-stream latency and highest peak throughput on NVIDIA GPUs by compiling the entire model graph into optimized CUDA kernels. The latest major release is **v1.3.0** (2025–2026), which added EAGLE-3 speculative decoding, flexible KV management, and production observability.
+TensorRT-LLM v1.3.0 uses a PyTorch execution backend with NVIDIA GPU kernels. Older releases also shipped a TensorRT backend with a serialized engine. The version distinction determines the deployment workflow. [NVIDIA v1.3.0 migration guide](https://nvidia.github.io/TensorRT-LLM/1.3.0/legacy/tensorrt-backend-removal.html)
 
 ### 6.2 Architecture
 
-TRT-LLM does not interpret a model — it **compiles** it. Each combination of model architecture, tensor parallelism degree, precision, and maximum sequence length is built into a binary "engine" file. This engine is a fused, kernel-scheduled computation graph.
-
-```mermaid
-%%{init: {"flowchart": {"defaultRenderer": "elk", "nodeSpacing": 60, "rankSpacing": 60, "htmlLabels": false}}}%%
-graph TD
-    HF["HuggingFace<br/>Model Weights"] --> Build["TRT-LLM<br/>Build Pipeline"]
-    Config["Config:<br/>TP, precision,<br/>max_seq_len"] --> Build
-    Build --> Engine["Compiled<br/>Engine File"]
-    Engine --> Runtime["TRT-LLM<br/>Runtime"]
-    Runtime --> Serve["Triton Inference<br/>Server"]
-```
+1. Select a supported Hugging Face checkpoint and launch the backend with `trtllm-serve <hf_model>`.
+2. At startup the runtime loads model weights and configures worker execution, parallelism, and the KV cache.
+3. During each inference iteration, the scheduler admits variable-length work. Backend kernels execute the selected token work, return logits for sampling, and update the per-request cache.
 
 ### 6.3 Key Features
 
-- **Compiled execution graph** — operator fusion, memory planning, kernel auto-tuning at build time. No runtime Python overhead.
-- **Best-in-class quantization** — FP8 weights and KV, INT8 weights + KV (SmoothQuant), INT4 (AWQ, GPTQ), FP4 (Blackwell). The most comprehensive quantization menu.
-- **Tensor parallelism, pipeline parallelism, expert parallelism** — all supported with NCCL-optimized collectives.
-- **Inflight batching** — NVIDIA's term for continuous batching. Implemented in C++ with zero Python on the critical path.
-- **KV cache management** — paged KV with block reuse. Prefix caching supported.
-- **Speculative decoding** — draft-model and Medusa-style.
-- **Triton Inference Server integration** — TRT-LLM is the default backend for NVIDIA's production model server (now superseded by NVIDIA Dynamo 1.0 for new deployments). Multi-model hosting, versioning, A/B testing, dynamic batching at the server level.
-- **Multi-LoRA** — fused batched LoRA via UniServe-style kernels.
+TensorRT-LLM provides paged KV reuse and in-flight batching. Supported attention, quantization, and speculative-decoding paths depend on the model and GPU. Changing a launch setting such as tensor parallelism changes how operators and weights are distributed when the server is started. [NVIDIA v1.3.0 documentation](https://nvidia.github.io/TensorRT-LLM/1.3.0/)
 
-### 6.3.1 What's New in v1.3.0
+### 6.4 Versioned deployment example
 
-- **EAGLE-3 dynamic tree speculative decoding** — the third generation of EAGLE speculation with a dynamic tree structure that adapts the draft tree shape based on acceptance probabilities observed at runtime. This outperforms static draft trees by 15–25% on diverse workloads.
-- **FlexKV** — flexible KV cache management that decouples the KV allocation strategy from the compiled engine. Supports paged, contiguous, and hybrid layouts, and can switch strategies without recompiling the engine. This significantly reduces the operational burden of the traditional per-configuration build pipeline.
-- **Conversation-affinity routing** — built-in request routing that directs multi-turn conversations to the same engine replica, maximizing prefix cache hits without external routing infrastructure.
-- **Production Prometheus metrics** — comprehensive out-of-the-box metrics endpoint exposing TTFT/TPOT histograms, KV occupancy, batch utilization, prefix cache hit rates, and queue depths. Previously required custom instrumentation.
-- **Prefix caching for Mamba hybrids** — extends prefix caching to hybrid architectures that combine attention and Mamba (state-space) layers, enabling efficient caching for the next generation of non-transformer models.
-
-### 6.4 The Build Pipeline (and Its Cost)
-
-The compile step is TRT-LLM's greatest strength and its greatest operational burden:
-
-```mermaid
-%%{init: {"flowchart": {"defaultRenderer": "elk", "nodeSpacing": 60, "rankSpacing": 60, "htmlLabels": false}}}%%
-graph TD
-    A["Model weights + config"] --> B["Weight quantization<br/>(FP8, INT8, INT4)"]
-    B --> C["Graph construction<br/>(all layers, attention, sampling)"]
-    C --> D["Kernel auto-tuning<br/>(GEMM shapes, attention impl)"]
-    D --> E["Engine serialization<br/>(binary file, ~GB)"]
-    E --> F["Deploy to Triton"]
-```
-
-Build time: minutes to hours depending on model size and auto-tuning budget. Each configuration (TP=2 FP8 vs TP=4 INT8) is a separate engine. Production deployments need a build CI pipeline that produces and validates engines for every supported configuration.
+For a supported checkpoint, a v1.3.0 deployment starts from the checkpoint and calls `trtllm-serve`. An older engine-based deployment first converts weights if required, builds the TensorRT engine using `trtllm-build`, and serves the resulting engine. When following an example, match the version and its input artifact before choosing commands. [NVIDIA v1.3.0 migration guide](https://nvidia.github.io/TensorRT-LLM/1.3.0/legacy/tensorrt-backend-removal.html)
 
 ### 6.5 Performance Characteristics
 
-TRT-LLM delivers the best peak performance on NVIDIA hardware, especially for:
-- **Single-stream latency** — 10–30% lower TTFT and TPOT than vLLM at low batch.
-- **Quantized throughput** — the most mature FP8 and INT8 paths; fewer accuracy surprises.
-- **MoE models** — optimized EP with custom all-to-all kernels.
-
-On H100 with Llama-3-70B FP8, 8K context, production mix:
-- TTFT p50: 40–70 ms (best-in-class)
-- TPOT p50: 12–20 ms (best-in-class)
-- Throughput: highest among all frameworks at matched batch size
-
-### 6.6 When to Choose TensorRT-LLM
-
-- Latency-critical deployments where 10–20% matters (real-time voice, interactive editing).
-- NVIDIA-only GPU fleets where maximum hardware utilization is the priority.
-- Teams with engineering bandwidth to maintain a build CI pipeline.
-- Deployments already using Triton Inference Server for multi-model serving.
-- MoE models where TRT-LLM's expert-parallel kernels provide a clear edge.
+Measure startup separately from steady-state serving. For serving, hold model, precision, and request trace fixed, then compare an operating point under TTFT and TPOT targets. See §15 for a worked example.
 
 ---
 
@@ -346,7 +282,7 @@ Dynamo treats the inference engine as a pluggable backend. SGLang, TRT-LLM, and 
 - **Grove** — a Kubernetes operator for topology-aware gang scheduling on NVIDIA NVL72 racks. Ensures that all replicas in a deployment are scheduled on the same NVL72 rack to maximize NVLink bandwidth and minimize cross-rack traffic.
 - **AIConfigurator** — simulates 10,000+ deployment configurations (model, hardware, parallelism, batch size, KV budget) and ranks them by cost-performance ratio. Reduces the manual tuning that previously took weeks of benchmarking to an automated process.
 - **Multimodal E/P/D** — disaggregated encode, prefill, and decode for multimodal models. Image/video encoders run on dedicated GPUs; the encoded representations are transferred to prefill GPUs; decode happens on a third pool. Achieves 30% faster TTFT on image inputs compared to collocated serving.
-- **Benchmarks** — NVIDIA reports 7x higher throughput on DeepSeek R1 GB200 compared to previous-generation serving stacks, and 750x throughput on GB300 NVL72 (multi-node). These are peak synthetic benchmarks; real-world gains will vary.
+- **Benchmarks** — compare an end-to-end latency-throughput curve at a matched SLO. See §15 for the replay method.
 
 ### 7.4 When to Choose Dynamo
 
@@ -375,7 +311,7 @@ llm-d is an open-source disaggregated serving stack that entered **CNCF Sandbox*
 
 ### 8.3 Performance
 
-llm-d v0.6 achieves approximately **3,100 tok/s per B200 decode GPU** in isolated benchmarks. On a 16x16 B200 cluster (256 GPUs), it sustains up to **50,000 output tok/s** aggregate throughput. These numbers represent near-linear scaling efficiency on the B200 platform.
+For split pools, report the count of decode GPUs as well as total GPUs. A decode-only measurement describes a different operating point from an end-to-end request trace with routing, prefill, handoffs, and queueing.
 
 ### 8.4 When to Choose llm-d
 
@@ -406,7 +342,7 @@ TGI was HuggingFace's production serving stack. The frontend was Rust (for HTTP 
 
 ### 9.3 Strengths and Weaknesses
 
-TGI trades peak performance for operational simplicity. Throughput is typically 10–30% below vLLM at matched hardware, but the deployment experience is the smoothest in the ecosystem. Best for teams that want to serve HF models with minimal configuration.
+TGI is a deployment option for existing installations. Compare steady-state performance, model support, and migration cost at the same workload and revision.
 
 ### 9.4 When to Choose TGI
 
@@ -505,7 +441,7 @@ BitNet's performance profile is fundamentally different from GPU-centric framewo
 | Disaggregated PD | Yes (bi-dir KV) | Yes | Via Dynamo | Native (4-tier) | Native | No | No | N/A |
 | Streaming output | SSE | SSE | Via Dynamo | SSE | SSE | SSE | SSE | No (library) |
 | Speculative decoding | Yes | V2 (default) | EAGLE-3 | Via backend | Via vLLM | Yes | Partial | No |
-| KV tiering (GPU→CPU→SSD) | HMA (v0.21) | No | FlexKV | Native (4-tier) | Via vLLM | No | No | N/A |
+| KV offloading | Configurable CPU buffer | Backend/config dependent | Backend/config dependent | KV block manager | Depends on engine | Backend/config dependent | N/A | N/A |
 | Kubernetes operator | Via llm-d | No | No | Grove | Native CRDs | No | No | No |
 | CPU inference | Partial | MLX (Apple) | No | No | No | Partial | No | Primary target |
 
@@ -555,43 +491,17 @@ BitNet's performance profile is fundamentally different from GPU-centric framewo
 
 ## 13. Deep Dive: SGLang vs vLLM Architecture Comparison
 
-The two most popular open-source engines share the same logical architecture (scheduler, block manager, model runner) but differ in three critical design choices: KV cache indexing, scheduler implementation language, and attention kernel library.
+Compare the engines at the cache index, scheduler, and attention backend. Each component affects a different part of request latency.
 
 ### 13.1 RadixAttention vs PagedAttention prefix caching
 
-| Dimension | vLLM (hash-chain APC) | SGLang (RadixAttention) |
-|-----------|------------------------|-------------------------|
-| Indexing structure | Flat hash table: `Dict[block_hash, block_id]` | Radix tree (compact trie) over token sequences |
-| Matching granularity | Block-aligned ($B_s = 16$ tokens) | Token-granular (any prefix length) |
-| Matching algorithm | Sequential hash probing from block 0; first miss terminates | Tree traversal from root; partial node match triggers node split |
-| Sub-block sharing | Not possible: tokens 0--95 match but token 96 differs = miss at block 6 | Possible: tree splits the node at the divergence point, sharing tokens 0--95 |
-| Multi-branch support | No: each hash key maps to exactly one block | Yes: tree branches naturally model divergent suffixes from shared prefixes |
-| Insertion cost | Hash computation + table probe per block: $O(S/B_s)$ | Tree traversal + optional node split: $O(S)$ worst case, $O(S/B_s)$ amortized |
-| Eviction | LRU on unreferenced hash entries, $O(1)$ via linked list | LRU on tree leaf nodes + tree compaction (merge single-child chains) |
+RadixAttention organizes token runs as tree edges. vLLM's automatic prefix cache hashes completed KV blocks with their parent hashes, so a later block matches only in the right sequence context. Both can cache different continuations of the same shared history. [vLLM v0.21.0 prefix caching design](https://docs.vllm.ai/en/v0.21.0/design/prefix_caching/) · [SGLang paper §5.1](https://arxiv.org/html/2312.07104)
 
-**Concrete example.** Three requests share a 100-token system prompt, then diverge:
-
-- Request A: 100 shared + 50 unique = 150 tokens
-- Request B: 100 shared + 80 unique = 180 tokens
-- Request C: 100 shared + 30 unique = 180 tokens (different suffix from B)
-
-vLLM hash-chain: blocks 0--5 (tokens 0--95) match. Block 6 (tokens 96--111) differs between A, B, and C because the unique suffix starts at token 100. Cache hit = 96/150 = 64% for A.
-
-SGLang radix tree: tree has a node for tokens 0--99 (the shared prefix). Three child branches for the three suffixes. Cache hit = 100/150 = 67% for A. The 4-token improvement (100 vs 96) comes from sub-block matching.
-
-The difference grows with shorter shared prefixes and longer block sizes. With $B_s = 16$ and a 17-token shared prefix, hash-chain matches 0 tokens (the entire block differs) while the radix tree matches all 17.
+**Worked boundary case.** Requests A and B share the first 100 tokens, then diverge. After caching A, a 16-token hash-block cache reuses six full blocks, for 96 tokens of B. A toy token-granular radix index reuses 100. For a 17-token shared prefix the counts are 16 and 17. Real reuse depends on the engine's page alignment and valid cache namespace. Compare measured hits with the configured granularity before attributing a TTFT gap to the index.
 
 ### 13.2 Scheduler implementation
 
-| Dimension | vLLM V1 | SGLang |
-|-----------|---------|--------|
-| Language | C++ core with Python wrapper | Rust |
-| Scheduling overhead per step | ~50 $\mu$s | ~10--30 $\mu$s |
-| GIL involvement | None on hot path (separate process) | None (Rust has no GIL) |
-| Communication | Shared-memory queues (zmq) | Shared-memory channels |
-| Policy | FCFS with priority tiers | FCFS with prefix-locality awareness |
-
-Both eliminate Python from the scheduling critical path. SGLang's Rust scheduler has slightly lower overhead at very high request rates (>500 concurrent sequences), but the difference is small enough (tens of microseconds) to be negligible compared to GPU step times (20--80 ms).
+Both engines have Python scheduler implementations at the versions examined here. A scheduler cycle decides which requests get phase work, allocates their cache space, and returns a batch for execution. For example, four decode requests each taking one token use four slots in a toy eight-token budget. The scheduler can spend the other four on a prefill chunk if cache capacity and policy allow. Measure host scheduling time separately from GPU execution time to locate the bottleneck. [vLLM v0.21.0 scheduler](https://github.com/vllm-project/vllm/blob/v0.21.0/vllm/v1/core/sched/scheduler.py) · [SGLang v0.5.12 scheduler](https://github.com/sgl-project/sglang/blob/v0.5.12/python/sglang/srt/managers/scheduler.py)
 
 ### 13.3 Attention kernel choice
 
@@ -605,87 +515,19 @@ FlashInfer provides better performance on heterogeneous batch shapes (mixed pref
 
 ### 13.4 Benchmark comparison
 
-Approximate performance on H100 8-GPU node, Llama-3-70B FP8:
-
-| Workload | vLLM V1 TTFT p50 | vLLM V1 TPOT p50 | SGLang TTFT p50 | SGLang TPOT p50 | Notes |
-|----------|-------------------|-------------------|------------------|------------------|-------|
-| Synthetic, no prefix reuse | 50--100 ms | 15--25 ms | 55--110 ms | 15--25 ms | Roughly tied |
-| Chat with system prompt (2K shared) | 50--100 ms | 15--25 ms | 30--60 ms | 15--25 ms | SGLang faster TTFT (higher prefix hit) |
-| Multi-turn chat (5 turns) | 40--80 ms | 15--25 ms | 25--50 ms | 15--25 ms | SGLang advantage grows with turns |
-| Agentic (branching tool calls) | 50--100 ms | 15--25 ms | 35--65 ms | 15--25 ms | Radix tree captures branch structure |
-| Pure throughput (offline) | ~4500 tok/s | -- | ~4500 tok/s | -- | Tied when prefix reuse is absent |
-
-The SGLang advantage concentrates in workloads with complex prefix reuse patterns. On workloads with no reuse, the frameworks are within measurement noise.
+To compare prefix caching, keep the prefix token IDs and arrivals identical. Measure cold and warm traces, then vary the amount of prefix reuse and the working-set size. A higher cache-hit rate can still cost more latency when it causes a queue or remote KV transfer. Follow the worked replay in §15.
 
 ---
 
 ## 14. Deep Dive: TensorRT-LLM Internals
 
-### 14.1 The compilation pipeline
+### 14.1 In-flight batching
 
-TRT-LLM does not interpret a model at runtime. It compiles the full inference graph into an optimized binary engine before deployment. The pipeline:
-
-```mermaid
-%%{init: {"flowchart": {"defaultRenderer": "elk", "nodeSpacing": 60, "rankSpacing": 60, "htmlLabels": false}}}%%
-flowchart TD
-    A["HuggingFace<br/>safetensors"] --> B["Weight<br/>quantization"]
-    B --> C["ONNX export<br/>(per-layer graph)"]
-    C --> D["TensorRT graph<br/>optimization"]
-    D --> E["Kernel auto-tuning<br/>(GEMM shapes)"]
-    E --> F["Memory planning<br/>(activations, KV)"]
-    F --> G["Engine<br/>serialization"]
-```
-
-**Step 1: Weight quantization.** Weights are quantized offline (FP8, INT8 SmoothQuant, INT4 AWQ/GPTQ). Quantization happens before graph optimization so that the compiler can fuse quantize-dequantize (QDQ) nodes with adjacent operations, eliminating unnecessary casts.
-
-**Step 2: ONNX export.** Each transformer layer is exported to an ONNX subgraph. TRT-LLM's model definitions (`models/` directory) contain both a PyTorch reference implementation and an ONNX export path. Not all HuggingFace models are supported -- only those with explicit TRT-LLM model definitions.
-
-**Step 3: Graph optimization.** TensorRT applies compiler passes:
-- **Operator fusion**: combine QKV projection + bias + activation into a single GEMM. Fuse layer normalization with the subsequent linear projection. Fuse MLP gate + up projections with SwiGLU activation.
-- **Kernel selection**: for each fused subgraph, select the best kernel from TRT's kernel library (hundreds of pre-tuned CUDA kernels for different GEMM shapes, attention implementations, and precisions).
-- **Precision casting**: insert FP8/INT8 casts at layer boundaries, keeping intermediate computations in the highest precision that fits the kernel's requirements.
-- **Memory planning**: pre-compute the exact activation tensor sizes and lifetimes. Allocate a single contiguous buffer reused across layers (activation memory pool), eliminating dynamic allocation at runtime.
-
-**Step 4: Kernel auto-tuning.** For each GEMM in the graph, TRT benchmarks multiple kernel implementations (cuBLAS, cuDNN, custom TRT kernels) across a range of batch sizes and sequence lengths. The fastest kernel for the target GPU is selected. This step takes minutes to hours and is the main reason engine builds are slow. The auto-tuning results are specific to the GPU architecture -- an engine built for H100 will not run optimally on A100.
-
-**Step 5: Engine serialization.** The optimized graph, selected kernels, quantized weights, and memory plan are serialized into a single binary file (the "engine"). This file is typically several GB and is loaded at deployment time with zero additional compilation.
+In-flight batching changes batch membership at iteration boundaries. Imagine a two-request limit. Request A is decoding and B needs three prefill tokens. In one iteration, A's next decode token and B's three inputs can be packed into the work list when the token budget permits. If A emits its final token, its slot can go to request C on the following iteration while B continues. The cache keeps each request's positions and state separate throughout. [TensorRT-LLM attention documentation](https://nvidia.github.io/TensorRT-LLM/1.3.0/legacy/advanced/gpt-attention.html)
 
 ### 14.2 Kernel fusion
 
-TRT-LLM achieves its performance advantage primarily through aggressive kernel fusion that Python-based frameworks cannot replicate:
-
-| Fused operation | Separate kernels (vLLM/SGLang) | Fused kernel (TRT-LLM) | Savings |
-|-----------------|-------------------------------|------------------------|---------|
-| QKV projection + bias + RoPE | 3 GEMM + bias add + RoPE kernel | Single fused kernel | 4 kernel launches + 3 global memory round-trips |
-| LayerNorm + linear projection | 2 kernels | 1 fused kernel (norm output fed directly to GEMM input) | 1 kernel launch + 1 global memory read/write |
-| MLP gate + up + SwiGLU + down | 4 kernels | 2 fused kernels (gate+up fused, activation+down fused) | 2 kernel launches + 2 global memory round-trips |
-| Attention (QKV + softmax + V) | 1 kernel (FlashAttention) | 1 kernel (custom fused paged attention) | Similar; TRT advantage is in surrounding ops |
-| Sampling (top-k + top-p + multinomial) | 3--4 kernels | 1 fused sampling kernel | 2--3 kernel launches |
-
-Each eliminated kernel launch saves 5--20 $\mu$s of overhead. Each eliminated global memory round-trip saves a read and write of the activation tensor ($B \times d$ elements). Across 80 layers, these savings compound to 10--30% lower latency.
-
-### 14.3 Plugin architecture
-
-Not all operations can be expressed as standard TensorRT layers. TRT-LLM uses a **plugin** system for custom operations:
-
-- **CustomGemmPlugin**: dispatches to architecture-specific GEMM kernels (FP8 tensor-core GEMM on Hopper, INT8 HMMA on Ampere).
-- **LlamaAttentionPlugin**: implements paged attention with block-table indirection, integrating FlashAttention-style tiling with TRT's memory planning.
-- **QuantizePlugin / DequantizePlugin**: handle weight and activation quantization with hardware-native instructions.
-- **RmsNormPlugin**: fused RMS normalization kernel.
-- **NCCL plugins**: optimized all-reduce and all-to-all for TP and EP.
-
-Plugins are compiled CUDA code loaded at engine build time. They are not open source -- they ship as precompiled `.so` files in the TRT-LLM package. This is the primary source of vendor lock-in: the best kernels are NVIDIA-proprietary and cannot be inspected, modified, or ported to other hardware.
-
-**Adding a new model** requires: (1) writing a model definition in TRT-LLM's Python API that constructs the ONNX-compatible graph, (2) ensuring all operations have either a TRT native implementation or a plugin, (3) running the build pipeline for each target configuration. This typically takes days to weeks per model, compared to hours for vLLM (which just needs a PyTorch model definition).
-
-### 14.4 Batched inference handling
-
-TRT-LLM handles batching differently from vLLM/SGLang:
-
-- **Inflight batching** (TRT-LLM's term for continuous batching) is implemented in C++ with zero Python on the critical path.
-- The scheduler maintains the same three-queue structure (waiting, running, swap) but operates on fixed-shape tensor slots. TRT-LLM pre-allocates tensor buffers for the maximum batch size and max sequence length at engine build time.
-- **Padded sequences**: unlike vLLM's fully paged approach, TRT-LLM historically used padded sequences within the batch, with custom kernels that skip padding tokens. Newer versions support paged KV cache, but the scheduler still works with slot-based allocation rather than fully dynamic block allocation.
-- The advantage of slot-based allocation: kernel launch overhead is lower because tensor shapes are known at engine build time. The disadvantage: less flexible memory utilization, especially at highly variable sequence lengths.
+Consider two separate kernels where the second consumes a 4,096-element BF16 intermediate. Materializing that intermediate costs up to 8 KiB of writes and 8 KiB of reads across the global-memory interface. A compatible fused kernel can pass values through registers or shared memory. This toy count describes the data movement avoided. Profiler measurements determine which traffic actually reaches HBM and whether trade-offs such as register pressure offset it.
 
 ---
 
@@ -693,49 +535,24 @@ TRT-LLM handles batching differently from vLLM/SGLang:
 
 ### 15.1 Latency and Throughput
 
-Approximate performance on H100 8-GPU node, Llama-3-70B FP8, 8K context, production chat workload. These numbers shift with releases — always benchmark on your workload.
-
-| Framework | TTFT p50 | TPOT p50 | Throughput (tok/s/node) | Prefix cache benefit |
-|-----------|----------|----------|--------------------------|---------------------|
-| TRT-LLM v1.3 | 35–65 ms | 10–18 ms | Highest | High (FlexKV + EAGLE-3) |
-| vLLM v0.21 | 45–90 ms | 14–22 ms | High (HMA extends capacity) | High |
-| SGLang v0.5.12 | 35–70 ms | 14–22 ms | High (best with prefix hits) | Highest (RadixAttention) |
-| TGI (archived) | 70–140 ms | 20–35 ms | Medium | Moderate |
-| LMDeploy | 50–90 ms | 15–25 ms | High (on supported models) | Moderate |
-| BitNet (CPU) | 200–500 ms | 100–300 ms | 5–7 tok/s (100B on 1 CPU) | N/A |
+Start with a replay of timestamped requests. Keep the checkpoint, precision, sampling policy, hardware, GPU count, and requested output lengths fixed. Compare each engine at the same latency objective and record the selected attention backend, parallelism, batching limits, and effective cache configuration. A run on an already warmed shared prefix answers a different question from cold-cache inference. Run and label both when both occur in production. Tools such as `vllm bench serve` report request rate, output token throughput, TTFT, TPOT, and inter-token latency. [vLLM serving benchmark CLI](https://docs.vllm.ai/en/stable/cli/bench/serve/)
 
 ### 15.2 Multi-Node / Cluster Performance (2026)
 
-For large-scale disaggregated deployments, the orchestration-layer frameworks report:
-
-| Stack | Hardware | Throughput | Notes |
-|-------|----------|------------|-------|
-| Dynamo 1.0 | DeepSeek R1 GB200 | 7x vs prev-gen | NVIDIA benchmark |
-| Dynamo 1.0 | GB300 NVL72 (multi-node) | 750x throughput | Peak synthetic |
-| llm-d v0.6 | Single B200 decode GPU | ~3,100 tok/s | Isolated decode |
-| llm-d v0.6 | 16x16 B200 cluster (256 GPU) | ~50,000 tok/s | Near-linear scaling |
+Report both total GPU count and the split by role for separate prefill and decode pools. Measure useful output under the same request-level objective. Include KV bytes, exposed transfer latency, and first decode gap. See the [DistServe placement trace](10_Disaggregated_Serving_2025.md#12-distserve-placement-for-goodput) for a worked example where an unchanged TTFT hides a slow handoff.
 
 ### 15.3 Where Performance Differences Come From
 
-The same model on the same hardware produces different throughput across frameworks. The sources of the gap:
+At a fixed offered rate, define SLO attainment as the fraction of offered requests that meet both TTFT and TPOT targets. Track rejected requests and timeouts as misses. Divide output tokens by measurement time for throughput. Throughput includes late output, so use joint attainment to decide whether an operating point qualifies.
 
-$$\text{Throughput} = \frac{\text{Effective tokens per step}}{\text{Step latency}}$$
-
-1. **Kernel quality** — TRT-LLM's compiled kernels fuse more operations and have tighter memory access patterns. The gap is largest on quantized GEMM and attention kernels.
-2. **Scheduler overhead** — at high RPS, the time spent in `scheduler.next_step()` matters. TRT-LLM's C++ scheduler, SGLang's Rust scheduler, and Dynamo's Rust orchestrator have lower overhead than vLLM's V0 Python scheduler (largely fixed in V1 C++).
-3. **Prefix cache effectiveness** — SGLang's radix tree achieves higher hit rates on chat workloads, reducing effective prefill cost per request.
-4. **Memory efficiency** — framework overhead (Python runtime, temporary buffers, framework-managed tensors) reduces the KV cache budget. TRT-LLM's compiled runtime has the smallest overhead.
-5. **Sampling path** — structured-output grammar masking adds per-step cost. Implementations vary in how much they GPU-accelerate the constraint application.
+**Worked replay.** Aim for 90% of requests at TTFT ≤ 250 ms and TPOT ≤ 40 ms. Run the same 100-request, 10-second trace against two hypothetical configurations on identical GPU counts. A emits 3,200 output tokens and 84 requests meet both limits. B emits 2,900 output tokens and 94 meet both. A leads raw throughput (320 vs 290 tok/s), while B is the feasible configuration at 10 offered requests/s. A single replay gives one point on the curve. To estimate the maximum sustainable rate, sweep the offered load for each configuration and find the highest rate passing both latency bounds.
 
 ### 15.4 Benchmarking Methodology
 
-When comparing frameworks, control for:
-
-- **Identical hardware** — same GPU type, same NVLink topology, same HBM capacity.
-- **Identical model and precision** — same checkpoint, same quantization scheme, same KV dtype.
-- **Realistic workload** — use your actual request distribution (prompt lengths, output lengths, prefix overlap). Synthetic uniform-random prompts understate prefix-cache benefits.
-- **Warm cache** — run for enough iterations that prefix caches are populated before measuring.
-- **Same parallelism config** — TP degree, PP degree, max-batch-tokens, chunked-prefill budget.
+1. Warm up the model, record the cache state and use fixed request arrivals and token-length distributions for each run.
+2. Check output quality at the chosen precision and sampling settings. Report both aggregate throughput and request-level latency percentiles.
+3. Sweep one setting at a time when isolating a mechanism. To estimate prefix reuse, compare the same trace cold and warm, and record reused tokens, transfer time and fresh prefill work.
+4. Publish the command or trace, engine revisions, hardware topology, and the maximum offered rate meeting the SLO. Include run-to-run variability or enough raw results for a reader to repeat the comparison.
 
 ---
 
@@ -745,8 +562,8 @@ When comparing frameworks, control for:
 
 | Priority | Recommended | Rationale |
 |----------|-------------|-----------|
-| General-purpose, broad model coverage | vLLM v0.21 | Largest model support, HMA for extended KV capacity, fastest feature uptake, massive community |
-| Lowest latency on NVIDIA | TRT-LLM v1.3 | EAGLE-3 speculation, compiled kernels, C++ scheduler, best peak perf |
+| Broad model coverage | vLLM v0.21 | Verify the model and selected attention backend in the versioned documentation |
+| NVIDIA-specific kernel paths | TRT-LLM v1.3 | Replay the workload with the same model, precision, and serving SLO |
 | Chat/agentic with prompt reuse | SGLang v0.5.12 | RadixAttention, Spec Decoding V2, best prefix-cache hit rates |
 | Quickest time-to-production | vLLM | TGI was the previous recommendation but is now archived; vLLM fills this role |
 
@@ -824,20 +641,9 @@ Adapter weights are small ($< 1$ GB typically), so they can be cached in GPU mem
 
 ---
 
-## 18. The Build vs. Interpret Tradeoff
+## 18. Deployment Artifacts and Runtime Optimization
 
-TRT-LLM's compiled approach and vLLM/SGLang's interpreted approach represent a fundamental design axis.
-
-| Dimension | Compiled (TRT-LLM) | Interpreted (vLLM, SGLang) |
-|-----------|--------------------|-----------------------------|
-| Peak performance | Highest (fused kernels, auto-tuned) | 85–95% of compiled |
-| Time to deploy new model | Hours to days (rebuild engine) | Minutes (load weights) |
-| Configuration flexibility | Per-engine (fixed TP, precision, max_seq) | Per-request (dynamic batch, variable params) |
-| Debugging | Hard (binary engine, limited introspection) | Easier (Python stack traces, PyTorch profiler) |
-| Operational complexity | High (build CI, engine versioning) | Low (single binary, dynamic config) |
-| Community velocity | Slower (NVIDIA release cycle) | Faster (open-source, community patches) |
-
-Most production deployments land on a hybrid: TRT-LLM for the latency-critical flagship model, vLLM for the long tail of models that need rapid iteration.
+Record which inputs a specific version loads at deployment. A serialized engine can bind build-time profiles to an artifact that must be versioned alongside the runtime. A checkpoint-loading backend can still select vendor kernels, compile graphs, or capture CUDA graphs after loading weights. When measuring a deployment, identify the cold path up to readiness, the warm-up path up to stable performance, and the steady-state request path.
 
 ---
 
@@ -858,11 +664,11 @@ Dynamo 1.0's Multimodal E/P/D (encode/prefill/decode disaggregation) takes this 
 
 ## 20. Common Pitfalls
 
-1. **Picking TRT-LLM without a build pipeline.** Each model + TP + precision + max_seq_len combination is its own compiled engine. Without automated build and validation CI, deployment becomes manual and error-prone. (FlexKV in v1.3 reduces but does not eliminate this burden.)
+1. **Mixing deployment instructions across releases.** Confirm the runtime version, required input artifact, and supported model before using a command from a tutorial.
 
-2. **Underestimating scheduler overhead.** At high RPS (hundreds of concurrent requests), the scheduler can become CPU-bound. vLLM V1's C++ scheduler, SGLang's Rust scheduler, and Dynamo's Rust orchestrator address this; older Python schedulers bottleneck at $\sim$50–100 concurrent requests.
+2. **Underestimating scheduler overhead.** Profile scheduler time, queue delay, and GPU execution separately under the same offered load.
 
-3. **No prefix caching.** For chat, RAG, and agentic workloads, prefix caching is a 2–5$\times$ throughput improvement that costs almost nothing to enable. Leaving it off is the single most common misconfiguration.
+3. **Assuming prefix-cache gains.** Replay the request mix to measure reuse and the prefill work saved. Cache pressure, link traffic, and routing imbalance can change the result.
 
 4. **Wrong attention implementation.** Forgetting to enable FlashAttention (v2/v3/v4), or using a paged-attention kernel that doesn't support the current block size. Always verify the kernel in use via logs or profiling.
 
@@ -874,7 +680,7 @@ Dynamo 1.0's Multimodal E/P/D (encode/prefill/decode disaggregation) takes this 
 
 8. **Using TGI for new deployments.** TGI was archived in March 2026. New deployments should use vLLM (HuggingFace's recommendation) or SGLang. Existing TGI deployments should plan migration.
 
-9. **Ignoring heterogeneous memory.** vLLM's HMA and Dynamo's tiered KV eviction mean that GPU HBM is no longer the hard limit on KV cache capacity. Not using these features leaves significant throughput on the table for long-context workloads.
+9. **Ignoring KV reload cost.** Host offload can improve reuse across requests. Its value depends on hit rate, reload latency, and available GPU cache for active tokens.
 
 ---
 
@@ -882,12 +688,12 @@ Dynamo 1.0's Multimodal E/P/D (encode/prefill/decode disaggregation) takes this 
 
 | Quantity | Value | Why it matters |
 |---|---|---|
-| vLLM latency (typical) | TTFT p50 50–100 ms · TPOT p50 15–25 ms | the high-throughput baseline |
-| vLLM throughput | 3000–5000 tok/s per 8-GPU node | ~85–95% of TRT-LLM on same HW |
-| SGLang | TTFT p50 40–80 ms (RadixAttention prefix reuse) | wins when prompt reuse is high |
-| TensorRT-LLM | TTFT p50 40–70 ms (best-in-class), 10–30% lower at low batch | compiled engine, peak single-stream |
+| TTFT | Request arrival to first emitted token | specify the percentile and workload |
+| Sustainable offered rate per GPU | maximum rate satisfying the selected joint SLO | include the GPU count and quality target |
+| Prefix reuse | matched tokens per request | separate cache-hit from cache-miss latency |
+| Deployment startup | process launch to ready | record checkpoint loading and warm-up conditions |
 | Chunked-prefill chunk size | default 512–4096 tokens | interleaves long prompts with decode |
-| Throughput vs latency tiers | TRT-LLM ≳ vLLM ≳ SGLang (latency) | the build-vs-interpret tradeoff |
+| Operating point | matched workload, quality and latency bounds | see the worked replay in §15 |
 | Engine anatomy | scheduler + block manager + model runner + workers | the shape every framework shares |
 
 ---
@@ -896,11 +702,11 @@ Dynamo 1.0's Multimodal E/P/D (encode/prefill/decode disaggregation) takes this 
 
 - Kwon et al., "Efficient Memory Management for Large Language Model Serving with PagedAttention" (SOSP 2023) — the vLLM paper.
 - Zheng et al., "SGLang: Efficient Execution of Structured Language Model Programs" (NeurIPS 2024) — RadixAttention and the SGLang engine.
-- TensorRT-LLM v1.3 documentation, NVIDIA Developer — EAGLE-3, FlexKV, build pipeline, deployment guides.
+- [TensorRT-LLM v1.3.0 migration guide](https://nvidia.github.io/TensorRT-LLM/1.3.0/legacy/tensorrt-backend-removal.html).
 - NVIDIA Dynamo 1.0 documentation and GTC 2026 talks — disaggregated serving, KV Block Manager, Grove, Planner, AIConfigurator.
 - llm-d project repository (CNCF Sandbox) — open-source disaggregated serving stack, v0.6 performance data.
 - BitNet / bitnet.cpp (Microsoft) — 1-bit LLM inference framework, CPU and GPU kernels.
-- vLLM v0.21 release notes — HMA, TurboQuant, FlashAttention 4, vLLM IR, bi-directional KV transfer.
+- [vLLM v0.21.0 release notes](https://github.com/vllm-project/vllm/releases/tag/v0.21.0).
 - SGLang v0.5.12 release notes — Spec Decoding V2, piecewise CUDA graphs, NIXL-EP, MLX backend, SGLang-Diffusion.
 - "Deep Dive into LLM Inference Acceleration" — Anyscale, Mosaic AI, and NVIDIA technical blogs.
 

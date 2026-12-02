@@ -630,7 +630,7 @@ In typical MoE workloads, **token routing is highly skewed**: ~80% of tokens act
 
 The caching policy can be determined online by tracking a running average of each expert's routing frequency (exponential moving average over the last $N$ batches). Experts that drop below a threshold are evicted from HBM to CPU.
 
-For a 256-expert model with FP8 weights at ~38.5 MB per expert (3 matrices of $d \times d_{\text{ff}} = 7168 \times 1792$): keeping 52 hot experts in HBM costs ~2.0 GB — fits comfortably within a B200's 192 GB alongside attention weights and KV cache.
+For a 256-expert model with FP8 weights at ~38.5 MB per expert (3 matrices of $d \times d_{\text{ff}} = 7168 \times 1792$): keeping 52 hot experts in HBM costs ~2.0 GB — fits comfortably within a DGX B200 GPU's 180 GB alongside attention weights and KV cache.
 
 ### 9b.2 Dynamic expert loading
 
@@ -728,7 +728,7 @@ $$
 M_{\text{V3}} \approx 2 \cdot 671 \times 10^9 = 1{,}342\,\text{GB (FP16)} \quad ; \quad 671\,\text{GB (FP8)}
 $$
 
-This is why MoE models require multi-GPU serving: 671 GB exceeds any single GPU's HBM. With tensor parallelism $TP = 8$ on B200 (192 GB each): $671 / 8 \approx 84$ GB per GPU — fits with room for KV cache.
+This is why MoE models require multi-GPU serving: 671 GB exceeds any single GPU's HBM. With tensor parallelism $TP = 8$ on DGX B200 (180 GB each): $671 / 8 \approx 84$ GB per GPU — fits with room for KV cache.
 
 ### 10.3 The bandwidth question
 

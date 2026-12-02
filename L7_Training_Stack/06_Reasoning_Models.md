@@ -57,78 +57,15 @@ where $C_{\text{train}} = 6 N T_{\text{train}}$ (standard training compute) and 
 
 ## 2. OpenAI o1/o3/o4-mini Architecture
 
-### 2.1 What is known
+### 2.1 Public evidence
 
-OpenAI has not published architectural details of o1, o3, or o4-mini. What can be inferred from public demos, API behavior, and disclosures:
+The o-series system cards describe reinforcement learning on reasoning traces. The API reports reasoning token counts as part of output usage for supported models. A count lets you analyze output usage for a request. The search algorithm, reward model, and ordering of training stages would each need their own technical disclosure. For an example whose training pipeline is publicly described, follow the DeepSeek-R1 report in §3. [OpenAI o1 system card](https://openai.com/index/openai-o1-system-card/) · [o3 and o4-mini system card](https://openai.com/index/o3-o4-mini-system-card/) · [Reasoning guide](https://developers.openai.com/api/docs/guides/reasoning)
 
-- **Hidden reasoning tokens.** The API returns a `reasoning_tokens` count alongside `completion_tokens`. The reasoning content is not exposed to the user. For o3 on difficult problems, reasoning tokens can exceed 100K.
-- **Reinforcement learning from verifiable outcomes.** o1 was trained with RL on tasks with ground-truth answers (math, code, science). The reward signal is binary: correct or incorrect. No human preference data is needed for the reasoning RL phase.
-- **Chain-of-thought is native, not prompted.** The model was trained to produce long reasoning traces organically. Prompting a base model with "think step by step" is a weak approximation; o-series models have internalized multi-step verification and backtracking.
-- **Process reward models (PRM) likely used during training.** A PRM scores each intermediate step of the reasoning trace, providing denser reward signal than outcome-based RL alone.
-- **o4-mini** is a smaller, faster variant optimized for cost-efficient reasoning. It uses fewer parameters but compensates with more aggressive test-time search (beam-like behavior inferred from latency patterns).
+### 2.2 Work from observed token usage
 
-### 2.2 The hidden reasoning token mechanism
+**Worked request.** Suppose an API response reports 3,200 output tokens, including 2,800 reasoning tokens. That leaves 400 other output tokens. If a second run uses 1,400 reasoning tokens and the same 400 other output tokens, output usage falls from 3,200 to 1,800. Measure wall-clock latency as well. The token count alone does not specify backend parallelism, queue time, or the time spent on tool calls.
 
-```mermaid
-%%{init: {"flowchart": {"defaultRenderer": "elk", "nodeSpacing": 60, "rankSpacing": 60, "htmlLabels": false}}}%%
-flowchart TD
-    P["User Prompt"] --> ENC["Tokenize prompt<br/>T_prompt tokens"]
-    ENC --> THINK["Autoregressive Thinking Phase<br/>Generate T_think hidden tokens<br/>(not shown to user)"]
-    THINK --> ANS["Autoregressive Answer Phase<br/>Generate T_answer visible tokens"]
-    ANS --> DEC["Decode + Stream to user"]
-
-    subgraph THINK
-        direction TB
-        T1["Step 1: Parse problem"] --> T2["Step 2: Plan approach"]
-        T2 --> T3["Step 3: Execute sub-problem"]
-        T3 --> T4["Step 4: Verify result"]
-        T4 --> T5{"Correct?"}
-        T5 -- "No" --> T6["Step 5: Backtrack"]
-        T6 --> T3
-        T5 -- "Yes" --> T7["Step 6: Integrate"]
-    end
-```
-
-The thinking phase is pure autoregressive decoding. There is no beam search, no external verifier, no tree-of-thought data structure in production. The model has learned to simulate search within a flat token sequence. Backtracking is encoded linguistically: the model writes "Wait, that approach won't work because..." and then tries an alternative.
-
-### 2.3 Training pipeline (inferred)
-
-The o-series training pipeline is believed to follow this structure:
-
-```mermaid
-%%{init: {"flowchart": {"defaultRenderer": "elk", "nodeSpacing": 60, "rankSpacing": 60, "htmlLabels": false}}}%%
-flowchart TD
-    subgraph STAGE1["Stage 1: Pre-training"]
-        PT["Standard next-token pretraining<br/>on large text/code corpus"]
-    end
-
-    subgraph STAGE2["Stage 2: SFT for Reasoning"]
-        SFT["Supervised fine-tuning on<br/>high-quality CoT traces<br/>(human + synthetic)"]
-    end
-
-    subgraph STAGE3["Stage 3: Long-CoT RL"]
-        RL["Reinforcement learning with<br/>verifiable outcome rewards<br/>(math, code execution)"]
-    end
-
-    subgraph STAGE4["Stage 4: Safety & Alignment"]
-        SAFE["Standard RLHF / Constitutional AI<br/>alignment layer"]
-    end
-
-    PT --> SFT --> RL --> SAFE
-```
-
-**Stage 2** produces a model that emits structured reasoning traces. **Stage 3** scales the traces to extreme lengths (10K--100K tokens) by rewarding correct outcomes regardless of trace length. The model learns to allocate more tokens to harder problems.
-
-### 2.4 Token usage patterns
-
-| Model | Typical T_think (easy) | Typical T_think (hard) | Max observed T_think | T_answer (typical) |
-|---|---|---|---|---|
-| o1-preview | 500--2K | 5K--30K | ~100K | 200--1K |
-| o1 | 200--1K | 2K--20K | ~80K | 200--2K |
-| o3 | 100--1K | 5K--50K | ~100K+ | 200--5K |
-| o4-mini | 300--2K | 3K--30K | ~60K | 100--1K |
-
-The critical observation: T_think spans 2--3 orders of magnitude depending on problem difficulty. This makes capacity planning for reasoning model serving fundamentally harder than standard LLM serving.
+For a measurement across tasks, keep the model revision, output budget, tool availability, and effort setting fixed. Track task quality, reasoning token count, visible output length, and wall-clock latency together. Then vary the effort setting and compare the resulting quality and cost distribution on the same tasks.
 
 ---
 
@@ -138,59 +75,20 @@ The critical observation: T_think spans 2--3 orders of magnitude depending on pr
 
 DeepSeek-R1 uses the same base architecture as DeepSeek-V3: 671B total parameters, 37B active, 61 layers, 256 routed MoE experts with top-8 gating, MLA attention. The reasoning capability is entirely a product of post-training.
 
-### 3.2 The three-stage pipeline
+### 3.2 Follow one prompt through training
 
-DeepSeek-R1 is the most thoroughly documented reasoning model. Its training has three stages:
+1. **Cold-start SFT.** Start from DeepSeek-V3-Base and use a curated set of long reasoning examples to teach a readable format and consistent language.
+2. **Reasoning RL.** Draw completions from the policy for verifiable tasks. For a toy math prompt with the correct answer 12, suppose four rollouts end in 10, 12, 15, and 12. An accuracy-only toy reward gives `[0, 1, 0, 1]`, with group mean 0.5. The correct rollouts have positive centered rewards and the incorrect ones have negative centered rewards. GRPO also scales those rewards before the policy update. DeepSeek uses language-consistency feedback as part of reasoning RL.
+3. **Rejection sampling and SFT.** Sample several new traces from the reasoning checkpoint. The two correct answers in the toy set would pass an exact-answer filter. Apply readability filters as well, then use selected traces as supervised examples along with non-reasoning data. The authors report about 600K reasoning and 200K non-reasoning examples for this data recipe.
+4. **Broad RL.** Train again with reasoning rewards and preference-oriented signals for helpfulness and safety. See the [DeepSeek-R1 report §3 and Appendix B.3](https://arxiv.org/html/2501.12948#S3).
 
-```mermaid
-%%{init: {"flowchart": {"defaultRenderer": "elk", "nodeSpacing": 60, "rankSpacing": 60, "htmlLabels": false}}}%%
-flowchart TD
-    subgraph STAGE1["Stage 1: Cold-Start SFT"]
-        direction TB
-        C1["~1K high-quality<br/>long-CoT examples<br/>(human curated + filtered)"]
-        C1 --> SFT1["Supervised fine-tuning<br/>on V3 base<br/>~1--2 epochs"]
-    end
+### 3.3 Distillation
 
-    subgraph STAGE2["Stage 2: Long-CoT RL (GRPO)"]
-        direction TB
-        RL1["GRPO reinforcement learning<br/>on verifiable tasks<br/>(math, code, logic)"]
-        RL1 --> RL2["Model learns to produce<br/>long reasoning traces<br/>(self-evolves to 10K+ tokens)"]
-        RL2 --> RL3["Reject sampling +<br/>language consistency reward<br/>(prevent CoT language mixing)"]
-    end
+The smaller R1-Distill models learn via supervised fine-tuning on examples collected for R1. In the toy trace, a retained input and output become next-token training targets for the student. Distillation is a separate training path for smaller backbones.
 
-    subgraph STAGE3["Stage 3: Distill + Align"]
-        direction TB
-        D1["RL-trained R1 as teacher"]
-        D1 --> D2["Distill into smaller models<br/>(R1-Distill-Qwen-7B/14B/32B,<br/>R1-Distill-Llama-8B/70B)"]
-        D2 --> D3["Optional: further RL on<br/>distilled models for<br/>quality refinement"]
-    end
+### 3.4 R1-Zero experiment
 
-    SFT1 --> RL1
-    RL3 --> D1
-```
-
-**Stage 1: Cold-start SFT.** Without any reasoning examples, the base model cannot produce coherent long CoT traces. DeepSeek found that starting RL from scratch on a non-reasoning model leads to unstable training and language mixing (the model switches between languages mid-trace). The cold-start SFT uses approximately 1,000 carefully curated examples, each containing a long, structured reasoning trace. This is tiny compared to the full training corpus but essential for bootstrapping.
-
-**Stage 2: Long-CoT RL via GRPO.** The core reasoning capability emerges here. GRPO (Group Relative Policy Optimization -- see [Modern_Post_Training](05_Modern_Post_Training.md)) samples a group of completions for each prompt, scores them against ground-truth outcomes, and updates the policy to favor higher-scoring traces. The key insight: with enough RL steps, the model *self-evolves* longer and more sophisticated reasoning traces. No human data is needed beyond the cold-start. The model discovers backtracking, verification, and alternative exploration on its own.
-
-**Stage 3: Distillation.** The full 671B R1 model serves as a teacher for smaller models. Distillation uses standard next-token prediction: the student model trains on R1's reasoning traces as supervised data. Remarkably, distilled 32B models outperform the 671B V3 base on reasoning benchmarks -- the reasoning capability transfers efficiently through distillation.
-
-### 3.3 Key technical details
-
-| Parameter | Value |
-|---|---|
-| Base model | DeepSeek-V3 (671B / 37B active) |
-| Cold-start SFT examples | ~1,000 |
-| RL algorithm | GRPO (group size 64) |
-| RL training tasks | Math (MATH, AIME), Code (LiveCodeBench), Logic puzzles |
-| Reward signal | Binary (correct/incorrect) + format compliance |
-| Language consistency reward | Prevents language mixing in CoT |
-| Distillation targets | Qwen-2.5 (7B, 14B, 32B, 72B), Llama-3 (8B, 70B) |
-| Distilled model performance | R1-Distill-32B matches o1-preview on MATH |
-
-### 3.4 Ablation: R1-Zero (no cold start)
-
-DeepSeek also trained R1-Zero: V3 base model with GRPO RL and *no* cold-start SFT. R1-Zero achieves competitive accuracy but produces less readable traces with frequent language mixing and formatting inconsistencies. This ablation proves that the cold-start SFT is not required for capability, only for coherence and usability.
+R1-Zero starts reinforcement learning directly from the V3 base. The authors report improved accuracy on some verifiable reasoning tasks and weaker readability, including language mixing. [DeepSeek-R1 report §2](https://arxiv.org/html/2501.12948#S2)
 
 ---
 
@@ -379,11 +277,9 @@ During reasoning, the KV cache grows with every thinking token. For a model with
 
 $$\text{KV}_{\text{think}} = 2 \cdot L \cdot H_{\text{KV}} \cdot d_h \cdot (T_{\text{prompt}} + T_{\text{think}}) \cdot \text{sizeof(dtype)}$$
 
-For DeepSeek-R1 (671B / 37B active) using MLA with latent KV dimension $d_c = 512$:
+For a DeepSeek-R1-style MLA cache, one half-precision payload stores the 512-element latent and 64-element positional key per layer. With 61 layers, the payload is $61(512+64)\cdot2=70{,}272$ bytes per token. See [the MLA derivation](../L6_Algorithms_and_Models/02_Attention_Mechanisms.md#5-multi-head-latent-attention-mla--deepseek-v2v3).
 
-$$\text{KV}_{\text{think}} = 2 \cdot 61 \cdot 512 \cdot T_{\text{total}} \cdot 2\,\text{B} = 124{,}928 \cdot T_{\text{total}} \text{ bytes}$$
-
-At $T_{\text{think}} = 50{,}000$ with $T_{\text{prompt}} = 2{,}000$: $\text{KV} \approx 6.5$ GB per request. This is manageable on a single B200 with 192 GB HBM, but at batch size 32: $32 \times 6.5 = 208$ GB -- exceeding a single GPU's capacity. This motivates KV cache compression (see [Modern_KV_Compression](../L8_Inference_and_Serving/02_Modern_KV_Compression.md)) and disaggregated serving.
+For 2,000 prompt tokens and 50,000 generated reasoning tokens, the cache payload is about $52{,}000\cdot70{,}272=3.65$ GB per request across the 61 layers. At 32 simultaneous sequences this is about 117 GB before weights, allocator overhead and any inter-rank replication. Include all three terms when sizing the deployment.
 
 For a standard GQA model like Llama-3-70B ($L=80$, $H_{\text{KV}}=8$, $d_h=128$):
 
@@ -430,50 +326,11 @@ For comparison, a non-reasoning 70B model answering the same prompt (no thinking
 
 ## 8. Reasoning Model Comparison
 
-| Feature | o1 | o3 | o4-mini | DeepSeek-R1 | Qwen-3 (thinking) | Claude Opus 4.7 (extended thinking) |
-|---|---|---|---|---|---|---|
-| Base model size | ~200B (est.) | ~200B (est.) | ~70B (est.) | 671B / 37B active | Various (8B--72B) | ~200B (est.) |
-| Open weights | No | No | No | Yes | Yes | No |
-| Reasoning RL method | Outcome RL | Outcome RL | Outcome RL | GRPO | GRPO (est.) | Outcome RL (est.) |
-| Cold-start SFT | Yes (est.) | Yes | Yes | Yes (~1K examples) | Yes | Yes (est.) |
-| Max thinking tokens (observed) | ~100K | ~100K+ | ~60K | ~32K | ~16K | ~128K |
-| Thinking token visibility | Not exposed | Not exposed | Not exposed | User can request | User can toggle | Summary shown |
-| Tool use during reasoning | Limited (est.) | Code execution | Code + search | Code execution | Code execution | Code + search |
-| Distillation variants | No | No | No | Yes (7B--70B) | Yes | No |
-| Key benchmark (MATH) | ~85% | ~96% (est.) | ~90% (est.) | ~79% | ~85% (72B) | ~92% (est.) |
-| Key benchmark (SWE-bench) | ~48% | ~72% (est.) | ~55% (est.) | ~57% | ~62% (72B) | ~70% (est.) |
-| Inference cost vs non-reasoning | 5--10$\times$ | 5--15$\times$ | 3--8$\times$ | 5--10$\times$ | 3--8$\times$ | 5--10$\times$ |
-
----
+For an open model with a technical report, use the disclosed architecture to estimate KV growth. For an API, use the fields reported by that endpoint to measure output usage and times. For a toy comparison, API A emits a 500-token visible answer and reports 2,000 reasoning tokens. API B emits a 500-token answer and reports 500 reasoning tokens. With each provider counting reasoning in output usage, the billable counts would be 2,500 and 1,000 before provider-specific pricing. Compare answer quality and end-to-end latency separately. Equal visible lengths leave both quantities open.
 
 ## 9. End-to-End Cause/Effect Flow
 
-```mermaid
-%%{init: {"flowchart": {"defaultRenderer": "elk", "nodeSpacing": 60, "rankSpacing": 60, "htmlLabels": false}}}%%
-flowchart TD
-    A["Reasoning model goal:<br/>higher accuracy via more inference compute"] --> B["Long chain-of-thought RL<br/>(GRPO / outcome RL)"]
-    B --> C["Model learns to emit<br/>10K-100K thinking tokens"]
-    C --> D["Accuracy scales with<br/>thinking token count"]
-
-    A --> E["Cold-start SFT<br/>~1K curated CoT traces"]
-    E --> F["Stable RL training<br/>(no language mixing)"]
-    F --> C
-
-    C --> G["5-10x more output tokens<br/>per request"]
-    G --> H["KV cache grows to<br/>50K-100K tokens"]
-    H --> I["Per-request KV cache:<br/>6-17 GB (model dependent)"]
-    I --> J["Limited batch size<br/>or disaggregated serving"]
-
-    G --> K["10-100x higher cost<br/>per query"]
-    K --> L["Thinking budget as<br/>cost/accuracy knob"]
-
-    D --> M["Adaptive budgets:<br/>more tokens for harder problems"]
-    M --> N["Difficulty estimation<br/>from prompt features"]
-
-    C --> O["Tool use during reasoning<br/>(code exec, search)"]
-    O --> P["Sandboxed execution<br/>environment required"]
-    P --> Q["KV cache must survive<br/>tool-call pauses"]
-```
+Each extra generated token adds a decode step. For full-history attention it also adds a cache entry at each participating layer. Long requests therefore occupy scheduler slots and GPU memory for longer. Measure the request-length distribution alongside concurrency and TTFT/TPOT. Use the architecture to calculate what goes in the cache, then use a trace to learn how long that memory is held.
 
 ---
 
@@ -483,13 +340,13 @@ flowchart TD
 |---|---|---|
 | 1 | Reasoning token multiplier (typical) | 5--10$\times$ vs non-reasoning |
 | 2 | DeepSeek-R1 total / active params | 671B / 37B (same as V3) |
-| 3 | R1 cold-start SFT examples | ~1,000 |
+| 3 | R1 cold-start input | curated readable reasoning traces (§3.2) |
 | 4 | R1 RL algorithm | GRPO (group size 64) |
 | 5 | R1 max observed thinking tokens | ~32K |
 | 6 | o3 max observed thinking tokens | ~100K+ |
 | 7 | Test-time scaling exponent $\beta$ | 0.3--0.7 (domain dependent) |
 | 8 | KV cache per request at 50K think (Llama-3-70B) | ~17 GB |
-| 9 | KV cache per request at 50K think (DeepSeek-R1, MLA) | ~6.5 GB |
+| 9 | R1 MLA at 50,000 cached tokens | 3.51 GB raw payload at 70,272 bytes per token, prompt tokens additional |
 | 10 | Reasoning decode latency (70B, H100, batch=1) | ~30 ms/token |
 | 11 | Wall time for 10K thinking tokens (70B, H100) | ~333 s |
 | 12 | Cost multiplier for reasoning vs non-reasoning | 10--100$\times$ |
@@ -506,21 +363,9 @@ flowchart TD
 
 ### Problem 1: KV Cache Capacity Planning for Reasoning
 
-**Question.** You want to serve DeepSeek-R1 (671 B parameters, FP8) with tensor parallelism TP=8 at a thinking length of 20,000 tokens (with $T_{\text{prompt}} = 2{,}000$). Does the model fit on 8xH100 (80 GB HBM each)? If not, size the deployment on 8xB200 (192 GB each) and compute the concurrent-request capacity.
+**Question.** Under a simple model, DeepSeek-R1 has 671 GB of FP8 weights. Use eight-way tensor parallelism with balanced weights and replicate the half-precision MLA cache on each rank. How many 22,000-token requests fit on eight 180 GB B200 GPUs?
 
-**Solution.** *Step 1 — weight fit.* With TP=8, each GPU holds $671\text{B} \times 1\,\text{B (FP8)} / 8 \approx 84$ GB of weights — more than an H100's 80 GB before any KV or activation memory. 8xH100 cannot host R1 in FP8 without offloading; move to B200.
-
-*Step 2 — KV budget per GPU (B200).* Available for KV cache: $192 - 84 = 108$ GB.
-
-*Step 3 — KV per request.* With MLA, the cache is the latent $c_{\text{KV}}$ ($d_c = 512$, $L = 61$), stored once per layer and shared across all heads (each head reconstructs its K/V locally); under TP the latent cache is replicated on every rank:
-
-$$\text{KV}_{\text{per-req}} = 2 \cdot 61 \cdot 512 \cdot (2{,}000 + 20{,}000) \cdot 2\,\text{B} = 2.75 \text{ GB}$$
-
-*Step 4 — capacity.*
-
-$$N_{\text{max}} = \frac{108 \text{ GB}}{2.75 \text{ GB/req}} \approx 39 \text{ requests}$$
-
-**Reality check.** With overhead (activation memory, fragmentation), practical capacity is ~25--30 concurrent reasoning requests at 22K total tokens. This is 4--6$\times$ fewer than the same hardware serving non-reasoning requests at 4K context (~150+ concurrent).
+**Solution.** Each rank needs $671/8=83.875$ GB just for weights. That already exceeds an 80 GB H100. A 180 GB B200 leaves $96.125$ GB before runtime reserves. With 61 layers and a 576-element payload per layer, one request needs $22{,}000\cdot61\cdot576\cdot2=1{,}545{,}984{,}000$ bytes on each rank. The ideal bound is $\lfloor96.125/1.545984\rfloor=62$ requests. Reserving another 10 GB per GPU for workspace, metadata and runtime buffers gives $\lfloor86.125/1.545984\rfloor=55$. Measure rank allocation and rounding in the engine before using this as an admission limit.
 
 ---
 

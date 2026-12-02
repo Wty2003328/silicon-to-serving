@@ -606,14 +606,20 @@ Traditional quantization requires an **offline calibration step**: run represent
 
 The tradeoff is slight accuracy degradation vs. offline-calibrated MXFP8 (which can use activation-aware methods like AWQ to optimize scales), but the deployment simplicity is compelling for rapid iteration and autoscaling scenarios where spinning up quantized model replicas must be fast.
 
-### 10.4 Arcquant / 2FP4
+### 10.4 ARCQuant and 2FP4
 
-**Arcquant** and **2FP4** are newer quantization formats targeting the space between FP4 and INT4:
+#### ARCQuant adds residual channels to the matmul
 
-- **2FP4** uses two FP4 values to represent a single higher-precision element, effectively doubling the representable values from 13 to a much larger set through a two-component decomposition. The format pairs a coarse-scale FP4 value with a residual FP4 correction, similar in spirit to vector quantization with a two-level codebook.
-- **Arcquant** applies arc-aware scaling that adapts quantization parameters to the curvature of the loss landscape around each weight group, providing more principled scale selection than max-absolute-value calibration.
+Block-scaled FP4 can lose a useful part of a large activation when it rounds to the nearest representable level. ARCQuant first uses calibration to choose outlier channels per layer. At inference, it reorders and quantizes the entire activation, reconstructs the selected channels, then quantizes the difference between their original and reconstructed values. It appends those residual channels to the activation and duplicates the selected quantized weight columns. The correction now lives along the reduction dimension of one NVFP4 matmul. [Meng et al., ARCQuant §§3.2–3.3](https://arxiv.org/html/2601.07475v2#S3.SS2)
 
-Both formats are in early-stage deployment (2025) and target the W4A4 regime where every fraction of a bit matters for maintaining model quality at 4-bit precision.
+**Worked linear layer.** Take activations $x=(2.75,1)$ and reconstructed weights $w=(4,2)$. Suppose the primary quantizer gives $\hat x=(2.5,1)$ and calibration selected the first channel. The ordinary low-bit dot product is $2.5\cdot4+1\cdot2=12$. The residual is $0.25$. If its separately scaled quantizer preserves it, the augmented dot product is $(2.5,1,0.25)\cdot(4,2,4)=13$, the original dot product for these weights. Extra channels increase the inner dimension from $K$ to $K+S$ and add activation packing work. The example isolates activation error. Weight quantization and residual rounding can still affect the result.
+
+#### TensorRT-LLM uses two FP4 components for selected cache coordinates
+
+The documented 2FP4 option for DeepSeek-V4's compressed cache stores a primary FP4 component plus an FP4 encoding of its residual for the RoPE slice. The rest of the row can stay single-component NVFP4. For example, if a value of $0.70$ is reconstructed as $0.75$ by the primary component and as $-0.046875$ by the residual component on its own scale, the combined reconstruction is $0.703125$. This is storage and reconstruction of selected KV coordinates. The cost is another code plus its share of scale metadata for that slice. [TensorRT-LLM 1.4.0rc1 codec guide](https://nvidia.github.io/TensorRT-LLM/1.4.0rc1/developer-guide/kv-cache-compression-development.html)
+
+Compare either method to its single-component baseline at the same hardware and task. For ARCQuant, measure the larger GEMM and packing cost alongside model quality. For 2FP4, measure cache bytes, attention latency, and quality on long-context inputs that exercise the affected coordinates.
+
 
 ---
 
@@ -710,7 +716,7 @@ From [FP_Unit_Design](../L2_Digital_Design_for_AI/02_FP_Unit_Design.md), the FP4
 
 Combined: $1.5 \times (2/1.5) = 2.0\times$ exactly.
 
-Cross-check: B200 FP4 / H100 FP8 $= 4500 / 1979 = 2.27\times$. The excess $0.27\times$ comes from B200 having 128 SMs (vs 132 on H100) at higher clock plus dual-die architecture, not from the FP4/FP8 ratio per SM.
+For a cross-generation ratio, match dense to dense (or sparse to sparse) and check the GPU SKU, precision, and measurement basis. The [NVIDIA DGX B200 specifications](https://www.nvidia.com/en-us/data-center/dgx-b200/) label sparsity explicitly in their peak-performance table.
 
 **Q4. You are calibrating a 70B model for W4A4 MXFP4 inference. After calibration with 256 samples, MMLU drops 2.1pp vs BF16. What interventions would you try, in order?**
 

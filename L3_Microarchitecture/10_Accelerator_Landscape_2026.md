@@ -18,7 +18,7 @@ This survey compares accelerator families by workload, memory, scale-up topology
 |---|---|---|---|---|---|---|---|---|---|---|
 | NVIDIA | H100 | Hopper | TSMC 4N | 80 | 3.35 | 1.98 | – | NVLink-4 (8) | CUDA | 700 |
 | NVIDIA | H200 | Hopper | TSMC 4N | 141 | 4.8 | 1.98 | – | NVLink-4 (8) | CUDA | 700 |
-| NVIDIA | B200 | Blackwell | TSMC 4NP dual-die | 192 | 8.0 | 4.5 | 9.0 | NVL72 (72) | CUDA + TE2 | 1 000 |
+| NVIDIA | B200 (HGX/DGX) | Blackwell | TSMC 4NP dual-die | 180 | 8.0 | 4.5 | 9.0 | HGX/DGX (8) | CUDA + TE2 | 1 000 |
 | NVIDIA | B300 | Blackwell Ultra | TSMC 4NP dual-die | 288 | 8.0 | 5.4 | 10.8 | NVL72 (72) | CUDA + TE2 | 1 200 |
 | NVIDIA | Rubin GPU | Vera Rubin | dual-die | 288 (HBM4) | up to 22 | see §11 | 50 NVFP4 inference | NVL72 (72), NVLink 6 | CUDA + TE3 | — |
 | AMD | MI300X | CDNA 3 | N5 + N6 | 192 | 5.3 | 2.6 | – | xGMI (8) | ROCm 6 | 750 |
@@ -250,7 +250,7 @@ flowchart TD
 | Quantity | Value | Why |
 |---|---|---|
 | MI455X matrix BF16 | 5 PFLOPS dense, 10.1 PFLOPS with structured sparsity | specify the operation count |
-| Frontier HBM capacity per chip | 192 GB (B200) → 432 GB (MI455X) | HBM4 era jump |
+| Product HBM capacity per GPU | 180 GB (DGX B200) → 432 GB (MI455X) | [DGX B200 system specification](https://docs.nvidia.com/dgx/dgxb200-user-guide/introduction-to-dgxb200.html) |
 | Vera Rubin NVL72 | 72 GPUs in one NVLink domain | map tensor-parallel groups to physical topology |
 | LPX memory hierarchy | 128 GB SRAM per 256-LPU rack | budget resident weights and activation transfers |
 | MI455X dense BF16 HBM ridge | about 215 FLOP/byte | §2 derives when larger batches can change the bottleneck |

@@ -386,20 +386,18 @@ FlashAttention (Tri Dao lab) is the canonical training implementation. FA-v3 (Ho
 |---|---|---|
 | Primary use case | Training, bulk prefill | Inference decode, paged KV |
 | Peak perf (training) | ~75% FP16 peak on Hopper | ~65-70% (paged overhead) |
-| Paged KV | No (FA3) / Yes (FA4) | Yes |
+| Paged KV | Depends on engine backend and build | Supported |
 | Variable batch | Limited | Native |
 | Spec decoding | No | Tree attention |
-| FP8 KV | Partial (FA3) / Full (FA4) | Native |
-| MLA support | Yes (FA4) | Yes |
-| ROCm / AMD | Yes (FA4) | Limited |
+| FP8 KV | Verify the backend and KV dtype together | Supported by compatible kernels |
+| MLA support | Depends on engine and model-specific backend | Supported |
+| ROCm / AMD | See the FlashAttention project’s separate ROCm setup | Verify your backend and build |
 
 ---
 
 ## 6. FlashAttention 4 (Beta) — Blackwell and Beyond
 
-> **Moved:** the FA4 deep dive now lives in [FlashAttention_Deep_Dive](05_FlashAttention_Deep_Dive.md) §6, following the FA-1 → FA-3 lineage.
->
-> One-paragraph summary: FA4 (Tri Dao lab, beta 2026) adds Blackwell SM100/SM120 and AMD ROCm support, native head_dim=256, full FP8, paged KV, MLA, block sparsity, a 2CTA cross-CTA cooperation scheme, and a CuTe-DSL codebase — blurring the traditional training/inference kernel split (FlashInfer remains stronger for pure decode serving, §5.4).
+The [FlashAttention-4 walkthrough](05_FlashAttention_Deep_Dive.md#6-flashattention-v4-beta--blackwell-and-beyond) follows a score tile through asynchronous MMA, softmax, and tensor memory. It derives why conditional rescaling preserves the output and why a paired CTA can reduce shared-memory traffic in the backward pass.
 
 ---
 
@@ -744,7 +742,7 @@ Liger Kernel (LinkedIn, 2024+) is an open-source library of fused Triton kernels
 | Fused SwiGLU / GeGLU | gate + activation + multiply | 1 intermediate tensor | 10-15% |
 | Fused Linear + Cross-Entropy | matmul + log-softmax + NLL loss | **entire (B,S,V) logits tensor** | 10-20% |
 | Fused JSD / KL | log-softmax + divergence | intermediate tensors | 5-10% |
-| CISPO / SAPO loss | truncated loss variants for RLHF | intermediate tensors | 5-10% |
+| CISPO / SAPO loss | Policy-gradient surrogate variations | [CISPO and SAPO worked update](../L7_Training_Stack/05_Modern_Post_Training.md#93-cispo-and-sapo-policy-updates) | Measure with your rollout and batch setup |
 | GRPO loss (Triton) | group relative policy optimization | intermediate tensors | 10-15% |
 | Fused Neighborhood Attention | local window attention in Triton | KV intermediates | 5-10% |
 | Sparsemax | sparse attention activation | intermediate tensors | 5-10% |
@@ -754,7 +752,7 @@ Liger Kernel (LinkedIn, 2024+) is an open-source library of fused Triton kernels
 | Feature | Description |
 |---|---|
 | Transformers v5 support | Compatible with HuggingFace Transformers v5 API |
-| CISPO / SAPO loss types | Clipped importance sampling and self-adaptive policy optimization losses for RLHF/PPO training |
+| Policy loss variants | See the [worked token updates](../L7_Training_Stack/05_Modern_Post_Training.md#93-cispo-and-sapo-policy-updates) for the difference between weighted and gated gradients |
 | GRPO loss in Triton | Group Relative Policy Optimization loss implemented as a fused Triton kernel |
 | NPU (Huawei Ascend) support | Runs on Huawei Ascend NPUs via TorchNPU backend |
 | XPU (Intel) support | Runs on Intel GPUs via Intel Extension for PyTorch |
@@ -890,7 +888,7 @@ flowchart TB
         SPEC["Speculative Decoding"]
     end
 
-    TRAIN --> FA4["FlashAttention-v4<br/>Blackwell + ROCm, paged KV, MLA"]
+    TRAIN --> FA4["FlashAttention-4<br/>Blackwell async MMA and TMEM"]
     TRAIN --> FA3["FlashAttention-v3<br/>75% peak FP16, Hopper CUTLASS"]
     TRAIN --> RING["RingFlashAttn<br/>sequence-parallel training"]
 
@@ -910,7 +908,7 @@ flowchart TB
 
 | Kernel variant | Architecture | Producer | Notes |
 |---|---|---|---|
-| FlashAttention-v4 | Blackwell SM100/SM120, Hopper, ROCm | Tri Dao | Paged KV, MLA, FP8, block sparsity, 2CTA |
+| FlashAttention-4 | Blackwell B200 in the paper | Zadouri et al. | Asynchronous MMA, conditional softmax rescaling, paired-CTA backward |
 | FlashAttention-v3 | Hopper CUTLASS/CuTe | Tri Dao | ~75% FP16 peak, FP8 mode |
 | FlashInfer batched attn | All inference GPU | CMU team | Paged KV, ragged batch, GQA |
 | PagedAttention (vLLM) | CUDA (not Triton) | vLLM team | Block-table indirect addressing |
@@ -936,7 +934,7 @@ Speculative decoding has emerged as a critical inference acceleration technique,
 | **Suffix automaton (TRT-LLM)** | Builds a suffix automaton from the prompt to generate high-quality draft tokens without a separate draft model | Production in TensorRT-LLM | 1.3-2.0x latency reduction |
 | **EAGLE-3 dynamic tree** | Learns a dynamic tree structure for draft tokens, verifying multiple tree paths in one attention pass | Production in vLLM, SGLang, TRT-LLM | 2.0-3.5x latency reduction |
 
-The key kernel challenge in speculative decoding is **tree attention**: verifying a tree-structured batch of draft tokens against the KV cache in a single kernel launch, rather than verifying each token sequentially. FlashInfer's tree attention API and FA4's paged KV support both address this, but EAGLE-3's dynamic trees require even more flexible tree-topology handling within the attention kernel.
+Tree verification must ensure that each candidate sees its prefix and ancestors. Paged KV layout describes physical placement. The verifier also needs a mask that encodes the tree. See [the speculative decoding walkthrough](../L8_Inference_and_Serving/04_Speculative_Decoding.md#42-tree-attention).
 
 The key trend: attention kernels are no longer one-size-fits-all. Each model architecture and serving scenario demands a kernel tuned for its specific access pattern (paged, sparse, compressed, linear, tree-structured, speculative).
 
@@ -999,7 +997,7 @@ The data flows through GEMM kernels (CUTLASS or Triton), attention kernels (FA-v
 | H100 FP8 tensor-core peak | 1,979 TFLOPS | FP8 E4M3 |
 | B200 FP4 tensor-core peak | ~9,000 TFLOPS (dense) | NVFP4 on 5th-gen cores; ~4,500 is FP8 peak |
 | H100 HBM bandwidth | 3.35 TB/s | HBM3, 80 GB |
-| B200 HBM bandwidth | 8 TB/s | HBM3e, 192 GB |
+| DGX B200 HBM bandwidth | 8 TB/s per GPU | 180 GB HBM3e per GPU |
 | Triton matmul vs cuBLAS | 85-95% of peak | Autotuned |
 | CUTLASS GEMM vs peak | 95-100% | Hand-tuned, TMA + wgmma |
 | FA-v3 on H100 | ~75% of FP16 peak | Training attention |
@@ -1068,7 +1066,7 @@ For interview preparation: read FlashAttention-v4 source (CuTe DSL patterns, 2CT
 2. NVIDIA, "CuTe Layout Algebra," included in CUTLASS repository.
 3. NVIDIA, "CUTLASS-Python / CuteDSL," 2025 release.
 4. Tri Dao et al., "FlashAttention-3: Fast and Accurate Attention with Asynchrony and Hardware-Awareness," 2024.
-5. Tri Dao et al., "FlashAttention-4 (Beta): Blackwell, ROCm, MLA, and Paged KV Support," 2026.
+5. [Zadouri et al., *FlashAttention-4*](https://arxiv.org/html/2603.05451v1).
 6. FlashInfer team (Yu et al.), "FlashInfer: Efficient and Customizable Attention for Inference," 2024-2025.
 7. DeepSeek-AI, "DeepEP: Efficient Expert Parallelism for Mixture-of-Experts," 2025.
 8. TileLang team (BitMagic / OSU), "TileLang: A Tile-Level DSL for Hopper/Blackwell," 2024-2025.

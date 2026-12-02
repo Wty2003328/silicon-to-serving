@@ -12,7 +12,7 @@ Blackwell is **the** generation that made FP4 a hardware-supported tensor-core f
 
 1. **Dual-die packaging** (NV-HBI bridge) — first NVIDIA datacenter GPU exceeding the EUV reticle limit.
 2. **5th-gen tensor cores** with native FP4, FP6, MXFP4, NVFP4 support.
-3. **TMEM** — a dedicated tensor-operand SRAM tier separating wgmma traffic from SMEM.
+3. **TMEM** — a software-managed tile memory used by Blackwell SM100 matrix instructions, including for long-lived accumulators.
 4. **NVLink 5** at 1.8 TB/s/GPU, supporting 72-GPU NVL72 domains.
 5. **HBM3e at 8 TB/s/package**, growing to 12 TB/s on Blackwell Ultra (B300).
 
@@ -43,7 +43,7 @@ gantt
 | Hopper H100 | 2022 | TSMC 4N | monolithic (~814 mm²) | 80 GB HBM3 | 700 W | wgmma, TMA, FP8, NVLink-4 |
 | Hopper H200 | 2024 | TSMC 4N | monolithic | 141 GB HBM3e | 700 W | HBM3e refresh, more capacity |
 | Blackwell B100 | 2024 | TSMC 4NP | dual-die | 192 GB HBM3e | 700 W | early sample / DGX |
-| Blackwell B200 | 2024 | TSMC 4NP | dual-die | 192 GB HBM3e | 1000 W | mainstream FP4 part |
+| Blackwell B200 | 2024 generation | TSMC 4NP | dual-die | 180 GB HBM3e (DGX B200) | 1000 W | data center FP4 |
 | Blackwell Ultra B300 | 2025 | TSMC 4NP | dual-die | 288 GB HBM3e | 1200 W | larger HBM, higher TDP |
 | Rubin GPU | 2026 | 3 nm class | dual-die | 288 GB HBM4 | — | NVLink 6, NVL72 |
 | Rubin Ultra | roadmap | — | — | — | — | future platform |
@@ -65,8 +65,8 @@ flowchart TD
         H1[HBM 1]:::hbm
         H4[HBM 4]:::hbm
         H5[HBM 5]:::hbm
-        DA["Compute die A<br/>≈128 SMs<br/>≈800 mm²"]:::die
-        DB["Compute die B<br/>≈128 SMs<br/>≈800 mm²"]:::die
+        DA["Compute die A<br/>≈800 mm²"]:::die
+        DB["Compute die B<br/>≈800 mm²"]:::die
         H2[HBM 2]:::hbm
         H3[HBM 3]:::hbm
         H6[HBM 6]:::hbm
@@ -198,67 +198,19 @@ These are *spec sheet dense* numbers. Real-world utilization at FP4 caps around 
 
 ### 4.1 Why TMEM exists
 
-Covered in detail at [L2 On_Chip_Memory_Hardware §5](../L2_Digital_Design_for_AI/01_On_Chip_Memory_Hardware.md). TL;DR:
-
-- FP4 wgmma demands ~50 TB/s/SM operand bandwidth.
-- SMEM provides ~30 TB/s/SM (32 banks, mod-32 conflict-prone).
-- Doubling SMEM doubles capacity, not port count → doesn't help.
-- TMEM = 256 KB/SM with wide read ports (1 024 b each) geometrically matched to wgmma tile rows, accessible *only* by tensor cores.
+On Blackwell SM100, tensor memory holds tiles that the Tensor Cores repeatedly use or produce without occupying each thread's registers for the entire accumulation. Common paths keep the GEMM accumulator in TMEM across iterations. This frees register space and changes where the kernel spends its data movement. [NVIDIA PTX ISA, fifth-generation Tensor Core instructions](https://docs.nvidia.com/cuda/parallel-thread-execution/index.html#tensor-memory)
 
 ### 4.2 TMEM Architecture Detail
 
-TMEM is a dedicated SRAM structure per SM, physically separate from SMEM, designed exclusively as a staging buffer for tensor core operands. It is not a cache — there is no tag array, no eviction, no replacement policy. It is a software-managed scratchpad with a hardware interface optimized for wgmma tile shapes.
-
-**Capacity and organization:**
-- 256 KB per SM (73.7 MB total across 288 logical SMs on B200 — significant silicon area).
-- Organized as 64 rows × 4 KB/row, where each row maps to one tile row in the wgmma inner dimension.
-- Read port width: 1,024 bits per cycle — wide enough to feed an entire wgmma K-dimension strip in one cycle.
-- Write port: filled exclusively by the TMA engine (async DMA from HBM/L2).
-- Latency: 2–4 cycles from wgmma issue to operand availability (vs 8–20 for SMEM).
-
-**How TMEM is accessed:**
-- TMA `cp.async.bulk.tensor` instructions specify a TMEM destination via the tensor map descriptor. The TMA engine handles address generation, bounds checking, and swizzling.
-- `wgmma` instructions reference a TMEM-based descriptor (not register-based fragments). The tensor core reads operands directly from TMEM without going through the register file or SMEM.
-- CUDA threads cannot read or write TMEM directly. This eliminates contention: no thread can evict or corrupt a tensor tile mid-computation.
-- Synchronization uses the same `mbarrier` mechanism as SMEM: `cp.async.bulk` signals the barrier when the TMEM fill completes; `wgmma.wait_group` blocks until the tensor core has consumed the operands.
-
-**Use cases for AI kernels:**
-
-| Kernel | TMEM role | Benefit |
-|---|---|---|
-| Dense GEMM (FP4) | A and B tiles staged in TMEM; accumulator in registers | Eliminates SMEM bank conflicts; doubles effective operand bandwidth |
-| FlashAttention-3 | Q tile in TMEM; K, V streamed through SMEM | Q is reused across all K blocks — TMEM gives 2× bandwidth for the hot operand |
-| MoE expert FFN | Expert weights prefetched into TMEM | Expert switching is a TMEM descriptor swap, not a cache flush |
-| Convolution (im2col) | Input tile in TMEM, weight in SMEM | Avoids redundant SMEM reads for sliding-window access patterns |
+NVIDIA documents 512 columns × 128 lanes × 32 bits on `sm_100a` / `sm_100f`. This gives 256 KiB at full capacity. The kernel allocates columns with `tcgen05.alloc` and releases them with `tcgen05.dealloc`. Warps can transfer tile data between registers and TMEM with `tcgen05.ld` and `tcgen05.st`. Supported descriptor forms can copy data from shared memory to TMEM with `tcgen05.cp`. Blackwell's MMA uses `tcgen05.mma`. The commonly used dense GEMM path reads A and B from shared memory and accumulates into TMEM, with additional operand forms defined in the ISA.
 
 ### 4.3 Programming model
 
-- TMA copies tiles HBM → TMEM via async DMA (with mbarrier signal).
-- wgmma reads operands directly from TMEM (no SMEM round-trip).
-- General CUDA threads cannot touch TMEM → no contention with wgmma.
+1. Stage global-memory A and B tiles into shared memory, for example with TMA. Synchronize before the MMA reads them.
+2. Allocate the TMEM accumulator and launch `tcgen05.mma` for the first tile. For later reduction tiles, accumulate into the same allocation.
+3. Track completion with the prescribed `tcgen05` and barrier operations. Use `tcgen05.ld` to bring completed results into registers for the epilogue, then store the output to global memory. Do not recycle the shared memory input buffers before the MMA has consumed them.
 
-```mermaid
-%%{init: {"flowchart": {"defaultRenderer": "elk", "nodeSpacing": 60, "rankSpacing": 60, "htmlLabels": false}}}%%
-flowchart TB
-    HBM[HBM3e]:::off
-    TMA[TMA engine<br/>cp.async.bulk.tensor]:::tma
-    TMEM["TMEM 256 KB<br/>64 rows × 4 KB<br/>1,024-bit read ports<br/>tensor-core-only access"]:::tmem
-    SMEM[SMEM 256 KB<br/>32 banks, general access]:::smem
-    WGMMA[wgmma tensor cores]:::tc
-    THR[CUDA threads]:::thr
-    HBM --> TMA --> TMEM --> WGMMA
-    HBM --> SMEM --> THR
-    classDef off fill:#fca5a5,stroke:#991b1b,color:#000
-    classDef tma fill:#bae6fd,stroke:#0369a1,color:#000
-    classDef tmem fill:#bbf7d0,stroke:#15803d,color:#000
-    classDef smem fill:#fde68a,stroke:#b45309,color:#000
-    classDef tc fill:#c7d2fe,stroke:#4338ca,color:#000
-    classDef thr fill:#fbcfe8,stroke:#9d174d,color:#000
-```
-
-### 4.3 Performance impact
-
-A FlashAttention-3 kernel on Hopper hits ~75% of FP8 peak. The same algorithm refactored for Blackwell TMEM hits ~80% of FP4 peak — and FP4 peak is 2× FP8 peak. Net: **~2× speedup at iso-quality** with calibrated quantization.
+**Worked accumulator budget.** A $128\times128$ FP32 tile holds 65,536 bytes. On a 128-lane TMEM layout it uses 128 columns at one 32-bit element per lane per column. Keeping two such accumulators in flight occupies 256 columns before other tiles and allocation constraints. A tile that fits in TMEM can still bottleneck on shared-memory operands or synchronization. See the [FlashAttention-4 forward and backward traces](../L5_Kernels_and_Programming/05_FlashAttention_Deep_Dive.md#6-flashattention-v4-beta--blackwell-and-beyond) for concrete uses of that tradeoff. [NVIDIA CUTLASS Blackwell functionality](https://docs.nvidia.com/cutlass/latest/media/docs/cpp/blackwell_functionality.html)
 
 ---
 
@@ -479,11 +431,11 @@ flowchart TD
 | Quantity | Value | Why |
 |---|---|---|
 | B200 die count | 2 | NV-HBI bridged |
-| B200 SMs (logical) | 256 (128 × 2) | dual-die unified |
+| B200 enabled SMs | 148 per GPU | [NVIDIA product comparison](https://developer.nvidia.com/blog/scaling-autonomous-ai-agents-and-workloads-with-nvidia-dgx-spark/) |
 | B200 BF16 dense | 2 250 TFLOPS | spec |
 | B200 FP8 dense | 4 500 TFLOPS | spec |
 | B200 FP4 dense | 9 000 TFLOPS | NVFP4 |
-| B200 HBM | 192 GB HBM3e @ 8 TB/s | spec |
+| B200 HBM | 180 GB HBM3e @ 8 TB/s for the DGX B200 SKU | [DGX B200 system specifications](https://docs.nvidia.com/dgx/dgxb200-user-guide/introduction-to-dgxb200.html) |
 | B300 HBM | 288 GB HBM3e @ 8 TB/s | Ultra refresh |
 | B200 ridge FP4 | 1 125 FLOP/B | π/β |
 | B200 TMEM | 256 KB/SM | new tier |

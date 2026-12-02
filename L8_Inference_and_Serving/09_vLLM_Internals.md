@@ -8,7 +8,7 @@
 
 vLLM is the most studied open-source LLM inference engine and the reference implementation for PagedAttention, continuous batching, and automatic prefix caching. Understanding its internals is a forcing function for understanding every other serving system: SGLang, TensorRT-LLM, Dynamo, and llm-d all implement variants of the same scheduler--block-manager--worker decomposition.
 
-This page is a code-level architectural tour. It traces a single request from HTTP arrival to streamed output, dissects the V1 engine's process topology, derives the scheduler's per-step decision loop, explains the block manager's virtual-memory-inspired allocation and copy-on-write prefix sharing, and maps every component back to its source module. v0.21.0 brings a redesigned ModelRunner (V2), a compiler-style IR layer, heterogeneous multi-tier memory, TurboQuant KV cache presets, FlashAttention-4 for MLA, bi-directional disaggregated KV transfers, NIXL/Mooncake connectors, thinking budgets for reasoning models, and adaptive speculative decoding V2. Every design choice is grounded in the scheduling theory from [Batching_and_Scheduling](03_Batching_and_Scheduling.md) and the memory math from [KV_Cache](01_KV_Cache.md).
+This page is a code-level architectural tour. It traces a single request from HTTP arrival to streamed output, dissects the V1 engine's process topology, derives the scheduler's per-step decision loop, explains the block manager's virtual-memory-inspired allocation and copy-on-write prefix sharing, and maps every component back to its source module. v0.21.0 brings a redesigned ModelRunner (V2), a compiler-style IR layer, heterogeneous multi-tier memory, TurboQuant KV cache presets, bi-directional disaggregated KV transfers, NIXL/Mooncake connectors, thinking budgets for reasoning models, and speculative decoding integrations. Every design choice is grounded in the scheduling theory from [Batching_and_Scheduling](03_Batching_and_Scheduling.md) and the memory math from [KV_Cache](01_KV_Cache.md).
 
 ### Invariants
 
@@ -263,25 +263,9 @@ The scheduler enforces this by tracking a per-sequence thinking token counter. W
 
 The budget applies only to thinking tokens (identified by special token IDs that demarcate the thinking region). Tokens in the answer region are governed by `max_tokens` as before.
 
-### 3.7 Adaptive speculative decoding V2 (v0.21.0)
+### 3.7 Speculative tokens and scheduler load
 
-Speculative decoding (see [Speculative_Decoding](04_Speculative_Decoding.md)) in vLLM uses a draft model or self-speculation to propose multiple candidate tokens per step, then verifies them in a single forward pass. The original implementation used static draft length and temperature parameters.
-
-V2 integrates adaptive spec decoding directly into the scheduler's per-step loop:
-
-**Dynamic draft length adjustment.** The scheduler tracks the per-sequence acceptance rate $\alpha_i$ (fraction of draft tokens accepted by the verifier over a sliding window of 32 steps). The draft length for sequence $i$ at step $t$ is:
-
-$$L_i^{(t)} = \max\!\Big(1,\;\min\!\big(L_{\max},\;\lfloor \bar{\alpha}_i \times L_{\max} \rfloor\big)\Big)$$
-
-where $L_{\max}$ is the configured maximum draft length (default 5) and $\bar{\alpha}_i$ is the exponentially-weighted moving average of the acceptance rate. Sequences with consistently high acceptance rates get longer drafts (up to $L_{\max}$); sequences with low acceptance revert to non-speculative decode ($L = 1$).
-
-**Scheduler integration.** The draft tokens are accounted for in the token budget:
-
-$$\sum_{\text{prefill chunks}} C_i + \sum_{\text{decodes}} L_i^{(t)} \le B_{\text{tok}}$$
-
-Each speculative sequence consumes $L_i^{(t)}$ tokens from the budget rather than 1. This means the scheduler dynamically adjusts how many speculative sequences it can batch based on their acceptance rates. A batch of sequences with high acceptance rates ($\alpha \approx 0.9$, $L \approx 4$) consumes more budget per sequence but yields 3--4$\times$ the tokens per step.
-
-**Draft model switching.** For multi-tenant serving, the scheduler can switch between different draft models based on the active request's source model family. The draft model is loaded in a separate weight buffer and swapped via CUDA stream-ordered memory operations with minimal overhead (~2 ms swap time for a 1B draft model on H100).
+Speculation adds draft work and increases the number of positions that a target forward pass can verify. The scheduler must provide room for the intermediate slots and release unused positions after verification. A versioned example is the vLLM v0.34.0 [batch-size-based policy](https://docs.vllm.ai/en/v0.34.0/features/speculative_decoding/dynamic_speculative_decoding/), which uses a fixed drafter and a configured table to shorten or disable drafts as concurrency rises. Follow the [batch-size trace](04_Speculative_Decoding.md#73-dynamic-speculative-decoding-by-batch-size) and measure decode latency as the batch grows.
 
 ---
 
@@ -467,71 +451,13 @@ $$\text{slot} = \text{physical\_block} \times B_s + \text{offset}$$
 
 The GPU kernel uses `slot_mapping` as a scatter index: `kv_cache[slot] = new_kv_value`. This is a single integer indirection per token -- negligible cost compared to the $d_h$-dimensional write.
 
-### 5.5 Heterogeneous Memory Architecture -- HMA (v0.21.0)
+### 5.5 Hybrid KV Cache Management and CPU Offload
 
-The original block manager operated on a single memory tier: GPU HBM. CPU DRAM existed only as a swap target for preempted sequences (Section 3.4). HMA extends the block manager to treat GPU HBM, CPU DRAM, and NVMe SSD as a **unified three-tier memory pool**, with PagedAttention spanning all tiers transparently.
+The hybrid cache manager handles models whose layers retain different amounts of history. It uses a common GPU block pool and applies allocation policies per layer group. Full attention keeps the full reachable history, while sliding-window attention can recycle blocks that have moved beyond its window. Each group maintains its own mapping. [vLLM v0.21.0 hybrid design](https://docs.vllm.ai/en/v0.21.0/design/hybrid_kv_cache_manager/)
 
-#### Tier topology
+**Worked example.** Take one full-attention layer and one sliding-window layer with equal KV bytes per token. Suppose a block holds 16 tokens, the window spans 32 tokens, and this step ends exactly on a block boundary at token 96. The full layer retains six blocks for tokens 1–96. The local layer retains two for tokens 65–96. That is eight occupied blocks in this simplified snapshot, compared with twelve if both layers retained the full history. A window that straddles block boundaries can need an extra block.
 
-```mermaid
-%%{init: {"flowchart": {"defaultRenderer": "elk", "nodeSpacing": 60, "rankSpacing": 60, "htmlLabels": false}}}%%
-flowchart TB
-    subgraph "Tier 0 — GPU HBM (hot)"
-        HBM["Physical KV blocks<br/>latency: ~0 ns (on-chip)<br/>bandwidth: 3.35 TB/s (H100)<br/>capacity: ~60 GB"]
-    end
-    subgraph "Tier 1 — CPU DRAM (warm)"
-        DRAM["Host KV blocks<br/>latency: ~500 ns (HBM→DRAM)<br/>bandwidth: 64 GB/s (PCIe Gen5)<br/>capacity: 256--512 GB"]
-    end
-    subgraph "Tier 2 — NVMe SSD (cold)"
-        SSD["SSD KV blocks<br/>latency: ~10 μs (DRAM→SSD)<br/>bandwidth: 7--14 GB/s (NVMe)<br/>capacity: 1--8 TB"]
-    end
-    HBM <-->|"PCIe Gen5<br/>async DMA"| DRAM
-    DRAM <-->|"NVMe DMA<br/>via NIXL/Mooncake"| SSD
-
-    style HBM fill:#d1fae5,stroke:#065f46,color:#000
-    style DRAM fill:#fef3c7,stroke:#92400e,color:#000
-    style SSD fill:#fecaca,stroke:#991b1b,color:#000
-```
-
-#### Tiered block tables
-
-Each logical block can reside in any tier. The block table is extended with a tier tag:
-
-```text
-# Block table entry: (physical_block_id, tier)
-block_table[seq_id] = [ (42, "hbm"), (107, "hbm"), (0, "dram"), (3, "dram"), ... ]
-```
-
-The PagedAttention kernel is tier-aware: it reads HBM blocks directly, issues asynchronous DMA prefetch for DRAM blocks (copying them into a temporary HBM staging buffer before the attention kernel launches), and signals the scheduler when all required blocks are in HBM. NVMe blocks are never read directly by the GPU -- they must be promoted to DRAM first, then to HBM.
-
-#### Tiered eviction policy
-
-When the HBM free list is exhausted, the block manager evicts blocks to the next tier:
-
-1. **HBM eviction**: Select the least-recently-accessed unreferenced block. If DRAM has capacity, DMA the block's KV data to a DRAM physical block and update the tier tag. If DRAM is full, evict a DRAM block to NVMe first.
-
-2. **DRAM eviction**: Select the least-recently-prefetched block. DMA to NVMe, update the tier tag to `"ssd"`.
-
-3. **Promotion on access**: When a sequence's attention step requires a block that is in DRAM or SSD, the scheduler schedules an asynchronous DMA promotion before the forward pass. The sequence waits (or is preempted) until the block arrives in HBM.
-
-The eviction order respects prefix cache reference counts: shared prefix blocks are never evicted from HBM while any active sequence references them. Private decode blocks (refcount = 1, no prefix hash) are evicted first.
-
-#### Memory math with HMA
-
-Effective KV capacity with HMA becomes:
-
-$$N_{\text{blk}}^{\text{eff}} = N_{\text{blk}}^{\text{HBM}} + N_{\text{blk}}^{\text{DRAM}} + N_{\text{blk}}^{\text{SSD}}$$
-
-For a 2$\times$H100 system with 512 GB CPU DRAM and 4 TB NVMe:
-
-| Tier | Capacity for KV | Blocks (Llama-3-70B, FP16, 5.24 MB/block) |
-|------|----------------|-------------------------------------------|
-| HBM | ~60 GB | ~11,440 |
-| DRAM | ~400 GB | ~76,300 |
-| SSD | ~2 TB | ~381,000 |
-| **Total** | **~2.46 TB** | **~468,740** |
-
-This is a 40$\times$ increase over HBM-only capacity, enabling the scheduler to keep far more concurrent sequences resident. The tradeoff is that sequences with blocks in SSD or DRAM incur additional latency for block promotion, increasing TTFT and occasionally TPOT when promotion is needed mid-decode.
+CPU KV offload is a separate feature. In v0.21.0, `--kv-offloading-size 16` configures a 16 GiB CPU offload buffer in total across tensor-parallel ranks. Reusing a stored block entails loading it back for GPU execution. Budget the hot GPU working set and measure reload time alongside the hit rate. [vLLM v0.21.0 serve flags](https://docs.vllm.ai/en/v0.21.0/cli/serve/#-kv-offloading-size)
 
 ### 5.6 TurboQuant KV cache backend (v0.21.0)
 
@@ -716,32 +642,15 @@ Prefill processes multiple query tokens per sequence. vLLM uses FlashAttention-s
 | `paged_attention_v1` | Short-to-medium decode ($S \le 4096$) |
 | `paged_attention_v2` | Long-sequence decode ($S > 4096$), split-K |
 | FlashAttention v3 (Hopper) | FA-native paged attention on H100+ |
-| FlashAttention v4 (Hopper) | MLA backend for DeepSeek-V3/V4; replaces FA3 on MLA paths |
+| FlashAttention v4 | Blackwell standard-attention path where selected and compatible. See the versioned backend matrix in §8.5. |
 | Quantized variants | FP8 KV cache, INT8 KV cache |
 | TurboQuant Triton backend | Packed KV slots and fused decode attention (§5.6) |
 
-### 8.5 FlashAttention 4 as MLA Backend (v0.21.0)
+### 8.5 MLA cache layout and backend choice
 
-Multi-head Latent Attention (MLA), introduced in DeepSeek-V2 and used in DeepSeek-V3/V4, compresses the KV cache by projecting $K$ and $V$ through a low-rank bottleneck into a compressed latent vector of dimension $d_{\text{latent}} \ll d_h \times n_{\text{kv}}$. This fundamentally changes the attention kernel's access pattern: the cached "KV" is a single latent vector per token, not separate $K$ and $V$ matrices.
+DeepSeek-V3 MLA stores a shared latent vector and a decoupled positional-key vector for each token at each layer. That layout follows the model architecture. For 61 layers, a 512-element latent and a 64-element positional key at two bytes each give $61(512+64)\cdot2=70,272$ KV payload bytes per token before allocator overhead. That is the full-layer payload. Determine whether the runtime shards or duplicates it before sizing one GPU. [DeepSeek-V3 MLA description](https://arxiv.org/html/2412.19437#S2.SS1)
 
-**Why FA4 replaces FA3 for MLA.** FlashAttention v3 was designed for standard multi-head and grouped-query attention where $K$ and $V$ are separate tensors of shape $(S, n_{\text{kv}}, d_h)$. MLA requires:
-
-1. **Latent-to-KV upprojection** fused with attention: the compressed latent $c \in \mathbb{R}^{d_{\text{latent}}}$ is projected to $K$ and $V$ on-the-fly inside the attention kernel.
-2. **Asymmetric head count**: MLA uses $n_q$ query heads but a single latent per token, requiring a broadcast-style attention pattern where all query heads share the same KV source.
-3. **Absorbed RoPE**: position-dependent projections are absorbed into the upprojection, requiring a modified RoPE application point.
-
-FlashAttention v4 introduces a dedicated MLA kernel path that:
-
-- Loads the compressed latent cache ($d_{\text{latent}} = 512$ for DeepSeek-V3, vs $d_h \times n_{\text{kv}} = 128 \times 128 = 16384$ for standard MHA) -- a **32$\times$ reduction** in cache data movement per attention step.
-- Performs the upprojection $c \to K, V$ inside the SRAM tile, avoiding intermediate writes to HBM.
-- Applies absorbed RoPE during the upprojection.
-- Computes paged attention over the projected $K$, $V$ using the standard block-table indirection.
-
-**Architectural implication for DeepSeek-V3/V4 serving.** With FA4, DeepSeek-V3's effective KV cache per token drops to $2 \times d_{\text{latent}} \times b = 2 \times 512 \times 2 = 2$ KB (FP16) or 1 KB (FP8), compared to $2 \times n_{\text{kv}} \times d_h \times b = 2 \times 128 \times 128 \times 2 = 64$ KB for a standard MHA model with equivalent head configuration. This 32$\times$ cache reduction means that:
-
-- A single H100 can serve DeepSeek-V3 (671B, 37B active per MoE expert) with KV cache for hundreds of concurrent sequences.
-- The PagedAttention block manager's effective capacity (in sequences) increases by ~32$\times$ compared to a hypothetical non-MLA DeepSeek-V3.
-- The bottleneck shifts from KV memory to compute (MoE expert routing and MLP), changing the scheduling optimization target.
+In vLLM v0.21.0, backend selection depends on hardware, head layout, cache type, and attention mode. The published matrix lists separate backends for standard attention, dense MLA, and sparse MLA. For instance, the Blackwell table prioritizes `FLASHINFER_MLA` for compatible dense MLA configurations. Record the selected backend when benchmarking and measure prefill and decode under the same cache layout. [vLLM v0.21.0 attention backend matrix](https://docs.vllm.ai/en/v0.21.0/design/attention_backends/)
 
 ---
 
@@ -803,7 +712,7 @@ class NIXLConnector(KVTransferBackend):
     def barrier(self)
 ```
 
-The connector is activated via `--kv-transfer-config '{"connector": "nixl"}'`. It coexists with the HMA tier system: blocks can be transferred from any tier on the sender to any tier on the receiver, with NIXL handling the staging (e.g., SSD on sender → DRAM staging → RDMA → HBM on receiver).
+The public configuration names the connector using `kv_connector` in `--kv-transfer-config`. The connector transfers blocks for disaggregated prefill and decode. [vLLM v0.21.0 disaggregated prefill](https://docs.vllm.ai/en/v0.21.0/features/disagg_prefill/)
 
 ### 9.3 MooncakeStoreConnector
 
@@ -920,17 +829,17 @@ Consider Llama-3-70B on 2$\times$ H100 with TP=2:
 | 19 | Block allocation latency | ~0.001 ms | Free-list pop |
 | 20 | APC prefix match length (shared chat template) | 64--2048 tokens | Depends on template length |
 | 21 | V2 ModelRunner Python overhead per step | ~0.4 ms | Eliminates $2n_l$ Python-to-C++ transitions |
-| 22 | HMA effective capacity increase (2×H100 + 512 GB DRAM + 4 TB NVMe) | ~40$\times$ over HBM-only | $N_{\text{blk}}^{\text{HBM}} + N_{\text{blk}}^{\text{DRAM}} + N_{\text{blk}}^{\text{SSD}}$ |
+| 22 | Toy hybrid allocation at token 96 | 8 blocks | 6 full-attention blocks + 2 sliding-window blocks in §5.5 |
 | 23 | `turboquant_4bit_nc` at head width 128 | 134 B per K+V slot | Key indices and norm, value indices and scale/offset (§5.6) |
 | 24 | Matching FP16 K+V slot at head width 128 | 512 B | $2$ vectors × $128$ elements × $2$ bytes |
-| 25 | FA4 MLA cache data reduction (DeepSeek-V3) | 32$\times$ vs standard MHA | Latent dim 512 vs $n_{\text{kv}} \times d_h = 16384$ |
+| 25 | DeepSeek-V3 BF16 MLA payload | 70,272 bytes/token across 61 layers | includes both latent and decoupled positional key (§8.5) |
 | 26 | NIXL intra-node KV transfer bandwidth (NVLink) | ~900 GB/s | Zero-copy RDMA |
 | 27 | NIXL inter-node KV transfer bandwidth (InfiniBand) | ~50--100 GB/s | Depends on IB fabric |
 | 28 | Mooncake SSD write throughput | ~12 GB/s | NVMe Gen5 |
 | 29 | Mooncake end-to-end KV transfer (4096 tokens, 70B, FP16) | ~350 ms | Write + read, amortized by batching |
 | 30 | vLLM IR compilation time | 10--60 seconds | At startup, not offline |
 | 31 | vLLM IR throughput vs TRT-LLM | ~85--95% | Trades peak perf for dynamic shapes + PagedAttention |
-| 32 | Adaptive spec dec V2 acceptance rate EWMA window | 32 steps | Exponentially weighted |
+| 32 | Draft length under load | configured or measured per engine | compare committed tokens and decode latency (§3.7) |
 | 33 | Thinking budget default range | 0--32768 tokens | Per-request scheduler parameter |
 
 ---
@@ -1029,8 +938,8 @@ flowchart TB
             B["engine_core.py — EngineCore (scheduler + coordinator)"]:::py
         end
         subgraph core["core/"]
-            C["scheduler.py — Per-step scheduling, thinking budget, adaptive spec dec"]:::py
-            D["block_manager.py — KV pool, block tables, free list, HMA tiers"]:::py
+            C["scheduler.py — Per-step scheduling, thinking budget, speculative token scheduling"]:::py
+            D["block_manager.py — KV pool, block tables, free list"]:::py
             E["prefix_caching.py — Hash-chain prefix cache"]:::py
         end
         subgraph wrk["worker/"]
@@ -1051,14 +960,11 @@ flowchart TB
             M["nixl_connector.py — NIXL RDMA transport"]:::py
             N["mooncake_connector.py — Mooncake SSD store connector"]:::py
         end
-        subgraph kv["kv_cache/"]
-            P["hma_block_manager.py — Heterogeneous memory tier management"]:::py
-        end
     end
     classDef py fill:#fde68a,stroke:#b45309,color:#000
 ```
 
-Additional key directories: `attention/` (PagedAttention dispatch, FA3/FA4 backend selection including MLA path), `csrc/` (custom CUDA/Triton kernels for paged attention, FA4 MLA), `entrypoints/openai/` (OpenAI-compatible HTTP frontend), and `sampling/sampler.py` (top-k, top-p, grammar, penalties, thinking token detection).
+Additional key directories: `attention/` (PagedAttention dispatch, FA3/FA4 backend selection including MLA path), `csrc/` (custom CUDA/Triton kernels for paged attention, attention variants), `entrypoints/openai/` (OpenAI-compatible HTTP frontend), and `sampling/sampler.py` (top-k, top-p, grammar, penalties, thinking token detection).
 
 Major debugging concentrates in `engine_core.py` (scheduling decisions), `block_manager.py` (KV allocation and prefix cache), and `model_runner.py` (forward pass correctness).
 
@@ -1081,12 +987,11 @@ Major debugging concentrates in `engine_core.py` (scheduling decisions), `block_
 | `--quantization` | None | Weight quantization (awq, gptq, fp8). Frees HBM for KV |
 | `--kv-transfer-config` | None (v0.21.0) | JSON config for disaggregated KV transfer. `"connector": "nixl"` or `"mooncake"` |
 | `--thinking-budget` | None (v0.21.0) | Per-request cap on thinking tokens for reasoning models |
-| `--speculative-max-model-len` | 5 (v0.21.0) | Max draft length for adaptive speculative decoding V2 |
-| `--hma-enabled` | False (v0.21.0) | Enable heterogeneous memory architecture (GPU + CPU + NVMe tiers) |
-| `--hma-dram-size` | 0 (v0.21.0) | CPU DRAM allocation for HMA tier 1 (bytes) |
-| `--hma-ssd-path` | None (v0.21.0) | NVMe mount path for HMA tier 2 |
+| `--speculative-config` | unset | Configures a supported drafter and token budget. See the versioned example in §3.7. |
+| `--kv-offloading-size` | unset (v0.21.0) | CPU KV offload buffer in GiB, total across TP ranks |
+| `--kv-offloading-backend` | native (v0.21.0) | Select native or LMCache offload when a buffer is configured |
 
-**Tuning heuristic:** increase `max_num_seqs` until p99 TPOT reaches the SLO limit. Then increase `max_num_batched_tokens` until TTFT meets its target. If KV pool is the bottleneck (frequent preemption), either quantize weights or enable FP8 KV. If KV pool is still insufficient, enable HMA with `--hma-enabled` and configure DRAM/SSD tiers. For reasoning models, set `--thinking-budget` to bound KV consumption per request.
+**Tuning heuristic.** Replay a fixed workload while varying batch-token and sequence limits. Measure TTFT, TPOT, and cache preemption together. If adding CPU offload for reusable blocks, include CPU-to-GPU reload latency in the measurements.
 
 ---
 

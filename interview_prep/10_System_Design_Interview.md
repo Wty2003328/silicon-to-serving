@@ -31,7 +31,7 @@ Most candidates rush to step 4. Strong candidates spend ~30% of the interview on
 | H100 HBM3 BW | 3.35 TB/s |
 | H100 HBM capacity | 80 GB (HBM3) / 96 GB (HBM3e) |
 | H100 ridge (FP16) | ~295 FLOP/B |
-| B200 HBM | 192 GB @ 8 TB/s |
+| DGX B200 HBM | 180 GB per GPU at 8 TB/s ([system specifications](https://docs.nvidia.com/dgx/dgxb200-user-guide/introduction-to-dgxb200.html)) |
 | B200 FP8 | ~5 PFLOPS dense |
 | NVLink 4 (Hopper) per-GPU BW | ~900 GB/s aggregate |
 | NVL72 NVLink fabric | ~1.8 TB/s per GPU |
@@ -601,7 +601,7 @@ For each: run the 7-step framework, write down the numbers, draw the boxes, talk
 A: Clarify scope: what scale? Single model or family? SLO targets? Multi-tenant? Then estimate load (RPS, tokens/sec). Only then start drawing components.
 
 **Q: How do you decide between vLLM, TRT-LLM, and a custom engine?**
-A: Off the shelf wins until proven otherwise. vLLM for general purpose and rapid feature uptake. TRT-LLM when you need NVIDIA peak performance and have a build pipeline. Custom only when you have a very specific bottleneck the OSS engines don't address. Mention you'd benchmark before committing.
+A: Start with a supported engine and replay your expected request mix at the target model quality. Measure the highest offered rate that satisfies both TTFT and TPOT. Consider custom work when you can point to the limiting component and show the gain under the same conditions. [Worked serving comparison](../L8_Inference_and_Serving/08_Inference_Frameworks.md#15-performance-comparison)
 
 **Q: Walk me through the math: 1000 RPS of 70B FP8 inference on H100.**
 A: Average 200 input + 200 output tokens. Throughput per H100 ~1500 tok/s. 1000 RPS × 400 = 400K tok/s. 400K / 1500 = 267 H100s. Round up for headroom (~300, ~38 nodes of 8 GPUs).

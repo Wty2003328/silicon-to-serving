@@ -231,7 +231,7 @@ flowchart TB
 
 **Key numbers**:
 - Total GPU compute (FP4): $72 \times 4.5 = 324$ PFLOP/s
-- Total GPU HBM3e: $72 \times 192 = 13{,}824$ GB $= 13.5$ TB
+- Total GPU HBM3e on GB200 NVL72: 13.4 TB for the rack, per the [NVIDIA rack specification](https://www.nvidia.com/en-us/data-center/gb200-nvl72/). Use the per-system spec when estimating model residency.
 - Total NVLink BW: 129.6 TB/s (non-blocking)
 - TDP: ~120–140 kW (depending on B200 vs B300 mix)
 - Power: 48 V distribution, ~10 PSUs × 15 kW
@@ -306,16 +306,9 @@ Helios uses 18 four-GPU trays with 72 MI455X or MI450X GPUs. AMD quotes 3.6 TB/s
 
 ### 3.6 Google TPU v7 Pod
 
-Google's TPU v7 (expected 2026) scales to ~8,960 chips per pod:
+Ironwood (TPU7x) connects up to 9,216 chips in a pod. A 4×4×4 cube has 64 chips, and 144 such cubes make up the full pod. Each chip lists six nearest-neighbor ICI links at 200 GB/s bidirectional per link.
 
-- **Intra-pod topology**: 3D torus via ICI (Inter-Chip Interconnect)
-- **Per-chip ICI BW**: ~1,600 GB/s bidirectional (6 links × ~267 GB/s)
-- **Optical Circuit Switching (OCS)**: MEMS mirrors reconfigure torus links dynamically
-- **TDP per chip**: ~400 W
-- **Pod power**: ~3,600 kW
-- **Cooling**: D2C liquid + air hybrid
-
-The OCS is the key innovation: by physically reconfiguring optical paths, Google can remap the torus topology on the fly to match the communication pattern of the current training job.
+**Worked topology example.** An 8×8×8 slice contains 512 chips or eight cubes. For a chip inside that slice, there are two links along each axis. The two X-axis links sum to 400 GB/s bidirectional, and all six sum to 1,200 GB/s bidirectional per chip. A collective can attain a different rate because its mapping and traffic pattern determine how many of those links it can use at once. [Google Cloud TPU7x topology](https://docs.cloud.google.com/tpu/docs/tpu7x#supported-configurations)
 
 ### 3.7 Cerebras CS-3 + MemoryX + SwarmX
 
@@ -410,7 +403,7 @@ flowchart TD
 |---|---|---|
 | NVL72 TDP | ~120–140 kW | 10–15× traditional rack; liquid cooling mandatory |
 | NVL72 GPU count | 72 B200/B300 | Largest NVLink domain; TP ≤ 72 without leaving rack |
-| NVL72 total HBM | 13.5 TB (72 × 192 GB) | Can host a 700B FP16 model split across GPUs |
+| GB200 NVL72 total GPU HBM | 13.4 TB HBM3e | Must shard weights and working state to fit per-GPU limits |
 | NVL72 NVLink aggregate | 129.6 TB/s | Strictly non-blocking by design |
 | NVL72 NVSwitch count | 9 × 144-port ASICs | Copper backplane spine in rack center |
 | 48V vs 12V I²R loss | 16× reduction | 10 kW busbar loss → 625 W at 48V |
@@ -427,7 +420,7 @@ flowchart TD
 | Vera Rubin NVL72 aggregate HBM | 20.736 TB | 72 × 288 GB distributed |
 | Vera Rubin NVL72 NVFP4 inference peak | 3,600 PFLOPS | 72 × 50 PFLOPS |
 | Rubin Ultra TDP (projected) | ~1,800 W | Approaches D2C liquid cooling practical limit |
-| TPU v7 pod size | ~8,960 chips | 3D torus + OCS |
+| TPU v7 pod size | 9,216 chips | 144 cubes of 64 chips |
 | Cerebras WSE-3 on-die BW | 21 PB/s | Inverts the roofline; compute-bound on almost everything |
 | Dry cooler capacity | ~500 kW per unit | 24 units for 12 MW cluster (100 NVL72s) |
 | Coolant supply temperature | ~35°C (inlet) | Limited by HBM thermal limit of 95°C |

@@ -106,7 +106,7 @@ After allocation, the container sees exactly the assigned GPUs. Running `nvidia-
 
 The v0.17--0.19 release series brings substantial changes for Blackwell architecture support and multi-device injection:
 
-**Blackwell architecture labels.** The device plugin and GPU Feature Discovery (GFD) now expose detailed Blackwell-specific labels. Nodes with B200/B300 GPUs receive labels including GPU product identifier, HBM3e capacity (192 GB or 288 GB), FP4/FP8 compute capability flags, and NVLink generation (NVLink 5). This enables the scheduler to distinguish Blackwell from Hopper nodes for heterogeneous pool placement in disaggregated serving.
+**GPU product labels.** Match scheduling constraints to GPU models or profiles reported by the installed discovery plugin. For capacity planning, map those labels to the physical SKU and verify memory with the device inventory.
 
 **CDI (Container Device Interface) support.** CDI is becoming the standard mechanism for injecting devices into containers in Kubernetes, replacing the older device plugin `Allocate()` gRPC approach for multi-device scenarios. In the CDI model:
 
@@ -972,7 +972,7 @@ flowchart TD
 | IMEX channel bandwidth (Blackwell) | ~800 GB/s per channel | NVL72 inter-complex communication |
 | Dynamo Grove topology scoring | ~50 ms per placement decision | Trivial vs cold-start time |
 | llm-d CNCF founding members | 5 (Red Hat, Google, IBM, CoreWeave, NVIDIA) | Sandbox since March 2026 |
-| B200 HBM3e capacity | 192 GB | 2.4x H100; changes replica packing math |
+| DGX B200 HBM3e capacity | 180 GB per GPU | [DGX system specification](https://docs.nvidia.com/dgx/dgxb200-user-guide/introduction-to-dgxb200.html) |
 | B300 HBM3e capacity | 288 GB | Largest GPU memory tier; dense model hosting |
 
 ---

@@ -88,7 +88,7 @@ See [Index.md](Index.md) for the full page index and reading paths.
 
 Start with the baseline and identify where time, memory, or compute goes. Follow the method through a small example, then change one input and predict what happens. Use the paper's evaluation to check when that prediction applies. The [serving walkthroughs](Index.md#learn-serving-by-walking-through-the-methods) show this sequence with request traces and worked exercises.
 
-When adding a paper to the notebook, explain the inputs and state, walk through the algorithm or system design, and give the reader an example they can recompute. State the invariant or quality tradeoff, cite the paper section for the mechanism, and record the baseline, workload, hardware, and metric when reporting a result. Use implementation links for engine-specific behavior and version claims. Link shorter survey entries to the chapter that teaches the method.
+Use the [contribution guide](CONTRIBUTING.md) when adding a paper or changing a technical claim. It covers worked examples, primary sources, benchmark setup, and checking related chapters for conflicting copies.
 
 ## Currency
 

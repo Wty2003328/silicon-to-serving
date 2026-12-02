@@ -72,7 +72,7 @@ Stride per thread is 64 * 4 = 256 B = stride 64 in 4-B words. Bank = 64·i mod 3
 
 **Q3.** *Why isn't TMEM just a renamed bigger SMEM?*
 
-Three reasons. (a) Read-port topology: TMEM has wide (1024-bit) read ports geometrically matched to wgmma tile rows; SMEM has 32 narrow (32-bit) banks for arbitrary thread-pattern access. (b) Isolation: SMEM can be touched by any CUDA thread instruction, creating probabilistic conflict with wgmma. TMEM is addressable only by tensor-core ops — zero contention. (c) Address mapping: SMEM is byte-addressed and bank-interleaved; TMEM uses tensor-tile addressing matched to mma matrix layout. Effectively, TMEM is an *operand cache* for the tensor core, not a general scratchpad.
+On SM100, `tcgen05.mma` can accumulate into TMEM while operands arrive through shared memory. This keeps a live tile out of the register file. A $128$×$128$ FP32 tile uses 64 KiB of TMEM. The epilogue loads the completed values into registers with `tcgen05.ld`. [Worked Blackwell data path](../L3_Microarchitecture/04_Blackwell_Architecture.md#4-tmem--tightly-coupled-memory-for-tensor-cores).
 
 **Q4.** *Estimate the bitcell area cost of a true 6R/2W register file vs 1R/1W banked + operand collector, both for 256 KB.*
 

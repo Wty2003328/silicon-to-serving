@@ -6,7 +6,7 @@
 
 ## 0. Why this page exists
 
-A B200 costs ~$30–40K and most inference workloads cannot saturate it alone: a 8B model at moderate traffic uses a fraction of its compute and a sliver of 192 GB. Fleets therefore pack multiple models, tenants, and job classes per GPU — but a GPU is not a CPU: there is no per-process page protection by default, no preemptive fair scheduler, and one tenant's memory-bandwidth storm degrades everyone. Every production serving platform must choose a point on the sharing-vs-isolation spectrum, and "how would you run 30 small models on 4 GPUs?" is now a standard infra interview question. This page gives the mechanisms (MIG, MPS, time-slicing, green contexts, vGPU), the real isolation properties of each, and the capacity math.
+A small model at moderate traffic may use only a fraction of a large GPU. Sharing can improve aggregate utilization. The design question is which resources are partitioned, which remain shared, and how interference changes tail latency. This chapter compares MIG, MPS, time-slicing, green contexts, and vGPU.
 
 ---
 

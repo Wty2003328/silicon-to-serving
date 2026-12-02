@@ -425,15 +425,11 @@ If the target chooses `1` where the drafter guesses `2`, emit `1` and discard th
 
 **Performance.** Best suited for repetitive and structured workloads (code generation, templated output, document continuation). Acceptance rates of $0.4$--$0.65$ on structured tasks, comparable to or exceeding simple n-gram/lookahead methods.
 
-### 7.3 Adaptive Speculative Decoding V2
+### 7.3 Dynamic speculative decoding by batch size
 
-**vLLM** introduced Adaptive Speculative Decoding V2, which dynamically adjusts draft parameters based on real-time acceptance-rate feedback:
+At low decode concurrency, there may be spare compute to verify several extra tokens per request. At high concurrency, draft and verification work compete with the other requests in the batch. vLLM v0.34.0 documents choosing a draft length from a configured table keyed by batch-size range. Each row specifies the inclusive lower and upper batch sizes and the draft length to use. The selected drafter is configured for the run. [vLLM v0.34.0 dynamic speculative decoding](https://docs.vllm.ai/en/v0.34.0/features/speculative_decoding/dynamic_speculative_decoding/)
 
-- **Dynamic draft length ($\gamma$).** Instead of a fixed draft length, the system adjusts $\gamma$ per step based on a rolling estimate of the acceptance rate $\hat{\alpha}$. When $\hat{\alpha}$ is high, $\gamma$ is increased to capitalize on the alignment; when $\hat{\alpha}$ drops, $\gamma$ is decreased to avoid wasting draft compute on tokens that will be rejected.
-- **Dynamic draft model selection.** When multiple draft models are available (e.g., a small and a medium model from the same family), the system switches between them based on observed acceptance rates and draft latency.
-- **Automatic fallback.** If $\hat{\alpha}$ drops below a threshold for sustained steps, speculative decoding is automatically disabled and the system falls back to vanilla autoregressive decode.
-
-The adaptive mechanism maintains the speedup of speculative decoding across varying workload conditions (different prompt lengths, temperatures, and domain shifts) without manual tuning.
+**Worked scheduler decision.** Suppose a replay leads you to configure `[1, 32, 4]`, `[33, 64, 2]`, and `[65, 128, 0]`. At batch size 24, the engine can draft up to four tokens per eligible request. When the batch grows to 48, use two. At 96, use zero and let the target decode directly. The target's verification rule still controls which proposals can be committed. A production table needs measurements for its model, backend, traffic, and latency constraint.
 
 ### 7.4 Gemma 4 MTP: Shared-KV Assistant
 
@@ -563,7 +559,7 @@ If the draft proposes grammar-illegal tokens, the verifier will reject them, but
 | **DFlash** | Parallel masked-block prediction with target-conditioned KV | One draft pass per block | Workload-dependent | With exact verification | Trained diffusion drafter | See §7.1 | See §7.1 | Drafter training |
 | **Multi-token pred (DeepSeek-V3)** | Co-trained auxiliary heads | Very low | $0.70$--$0.85$ | Approximate | $\sim 8\%$ | $1.6$--$1.9\times$ | $1.8$--$2.2\times$ | During pretraining |
 | **Gemma 4 MTP** | Autoregressive assistant using target KV | Sequential within a round | Workload-dependent | With exact verification | Companion checkpoint | Workload-dependent | Workload-dependent | Use matching assistant |
-| **Adaptive V2** | Dynamic draft params + model selection | Varies (adaptive) | Varies (targeted) | Yes | 0 (uses existing draft models) | Varies (up to $3.0\times$) | Varies (up to $3.5\times$) | None |
+| **Batch-size-based draft length** | Choose a token budget from configured concurrency bands | Depends on selected length | Measure per workload | With exact verification | Reuses the configured drafter | Measure under load | Measure under load | Tune the table |
 
 **Selection guide:**
 
@@ -573,7 +569,7 @@ If the draft proposes grammar-illegal tokens, the verifier will reject them, but
 - **Constrained deployment (one model, no extra weights):** Early exit or Medusa.
 - **Auxiliary prediction trained with the target** — see DeepSeek-V3 MTP. For Gemma 4, load the target's companion assistant.
 - **MLA-based models (DeepSeek, Kimi):** EAGLE-3 w/ MLA adaptation.
-- **Variable workloads, mixed domains:** Adaptive V2 for automatic parameter tuning.
+- **Variable decode concurrency** — test a table of shorter draft lengths at larger batches (§7.3).
 
 ---
 
@@ -641,7 +637,7 @@ Alert if effective TPOT exceeds baseline for more than a few minutes. This indic
 - NVIDIA TensorRT-LLM v1.3.0 release notes — suffix automaton speculative decoding.
 - [Google Gemma 4 Multi-Token Prediction guide](https://gemma.ai/get-started/capabilities/mtp/).
 - [vLLM's Kimi K2.5 speculative decoding results](https://vllm-project.github.io/2026/08/23/speculative-decoding-amd-gpus.html).
-- vLLM documentation --- Adaptive Speculative Decoding V2 (2025).
+- [vLLM v0.34.0 dynamic speculative decoding](https://docs.vllm.ai/en/v0.34.0/features/speculative_decoding/dynamic_speculative_decoding/).
 
 ---
 

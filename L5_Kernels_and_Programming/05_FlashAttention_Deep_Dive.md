@@ -106,79 +106,35 @@ $$\frac{\mathbf{o}^{(T)}}{\ell^{(T)}} = \frac{\sum_k e^{s_k - m^{(T)}} v_k}{\sum
 
 ### 3.1 Algorithm
 
-FlashAttention v1 (Dao et al., 2022) partitions $Q$ into blocks of $B_r$ rows and $K, V$ into blocks of $B_c$ rows. Each query block iterates over all key/value blocks, accumulating output in SRAM.
-
-```mermaid
-%%{init: {"flowchart": {"defaultRenderer": "elk", "nodeSpacing": 60, "rankSpacing": 60, "htmlLabels": false}}}%%
-flowchart TD
-    subgraph Outer["Outer Loop: iterate over Q blocks"]
-        direction TB
-        Init["Initialize o=0, m=-inf, l=0 in SRAM"]
-        subgraph Inner["Inner Loop: iterate over K,V blocks"]
-            QK["Load Q_i, K_j from HBM<br/>S_ij = Q_i K_j^T in SRAM"]
-            Softmax["Online softmax update m, l, o"]
-            PV["O_i += P_ij * V_j in SRAM"]
-        end
-        Write["Write O_i / l_i to HBM"]
-        Init --> Inner --> Write
-    end
-```
+FlashAttention v1 Algorithm 1 puts **KV tiles in the outer loop**. Keep one $K_j,V_j$ tile on chip and visit each query tile. For each visit, load $Q_i$ and that row's output and softmax statistics, merge the new scores and values, then write back the updated output and statistics. No full score or probability matrix is written to HBM. The query-first schedule in §4 makes a different reuse choice. [Original paper §3.1, Algorithm 1](https://arxiv.org/html/2205.14135v2#S3.SS1)
 
 ### 3.2 Pseudocode
 
-```python
-def flash_attention_v1_forward(Q, K, V, B_r, B_c):
-    N, d = Q.shape
-    O = zeros(N, d)
-    for i in range(0, N, B_r):
-        q = Q[i:i+B_r]
-        o_acc = zeros(B_r, d)
-        m_acc, l_acc = full(B_r, -inf), zeros(B_r)
-        for j in range(0, N, B_c):
-            k, v = K[j:j+B_c], V[j:j+B_c]
-            S = q @ k.T / sqrt(d)
-            m_new = maximum(m_acc, rowmax(S))
-            l_new = exp(m_acc - m_new) * l_acc + rowsum(exp(S - m_new[:, None]))
-            o_acc = exp(m_acc - m_new)[:, None] * o_acc + exp(S - m_new[:, None]) @ v
-            m_acc, l_acc = m_new, l_new
-        O[i:i+B_r] = o_acc / l_acc[:, None]
-    return O
+The saved row state contains the row max $m$, the denominator $\ell$ in that basis, and the **normalized** output $o$. Multiply $o$ by $\ell$ to recover the old numerator before changing the basis. This is a dense, unmasked forward pass. Each slice can contain a partial tile.
+
+```text
+Initialize m = -∞, l = 0 and o = 0 for every query row in HBM
+for each KV tile j:
+    load K[j], V[j] into SRAM
+    for each Q tile i:
+        load Q[i], m[i], l[i], o[i]
+        S = Q[i] @ transpose(K[j]) / sqrt(head_dim)
+        m_new = max(m[i], rowmax(S))
+        r = exp(m[i] - m_new)              # per query row
+        W = exp(S - m_new)                 # broadcast across keys
+        l_new = r * l[i] + rowsum(W)
+        o_new = (r * l[i] * o[i] + W @ V[j]) / l_new
+        write m_new, l_new and o_new back to HBM
+return o
 ```
+
+**Worked row.** The first tile has score $0$ and value $2$. The saved state is $(m,\ell,o)=(0,1,2)$. The second tile has score $\ln 2$ and value $8$. The new maximum is $\ln 2$, so the old weight is multiplied by $1/2$. The new denominator is $1/2+1=1.5$ and the numerator is $1/2\cdot2+8=9$. The output is $9/1.5=6$, which matches the direct calculation $(2+2\cdot8)/(1+2)$.
 
 ### 3.3 HBM Traffic and Arithmetic Intensity
 
-The naive kernel transfers $\Theta(N^2 + Nd)$ data (dominated by the $S$ and $P$ round-trips). FlashAttention avoids materializing $S$ and $P$, instead re-reading $K$ and $V$ tiles from HBM for each $Q$-block:
+With fast memory capacity $M$ expressed in scalar elements, the paper models $\Theta(N^2d^2/M)$ HBM accesses for its tiled schedule. The outer count is proportional to $Nd/M$. Each outer iteration visits $\Theta(Nd)$ elements from the query and state arrays. The full score and probability matrices in the materialized baseline cost $\Theta(N^2)$ additional accesses. [Original paper §3.2](https://arxiv.org/html/2205.14135v2#S3.SS2)
 
-$$\text{HBM}_{\text{FA1}} = \Theta\!\left(\frac{N^2 d^2}{M}\right) \;\text{bytes}$$
-
-where $M$ is SRAM per thread block. This asymptotic formula hides a constant factor that depends on tile sizing. Deriving the concrete traffic from the tiling with $B_r = B_c = 128$ (fits in 192 KB SRAM; see [Section 8](#8-tile-sizing-math)), $T_r = N/B_r = 32$:
-
-| Transfer | Size (FP16) |
-|----------|------------|
-| Q reads ($T_r$ blocks $\times B_r d$) | 1.0 MB |
-| K reads ($T_r \times T_c$ blocks $\times B_c d$) | 32.0 MB |
-| V reads ($T_r \times T_c$ blocks $\times B_c d$) | 32.0 MB |
-| O writes ($T_r$ blocks $\times B_r d$) | 1.0 MB |
-| **Total** | **~66 MB** |
-
-Naive traffic: $8N^2 + 8Nd \approx 132$ MB. Raw HBM reduction: $132/66 \approx$ **2x**. The savings come from eliminating the $N^2$-element $S$ and $P$ round-trips; FlashAttention instead re-reads $K, V$ tiles $T_r$ times, trading $4N^2$ bytes of $S$/$P$ traffic for $4N^2 d / B_r$ bytes of $K$/$V$ re-reads. Since $B_r \approx d = 128$ for these parameters, the two terms are comparable.
-
-In practice, $K$ and $V$ for a single head ($2Nd = 1$ MB) fit in L2 cache (40--50 MB on A100/H100), so they are read from HBM only once across all $Q$-blocks. **Effective** HBM traffic drops to $\approx 4Nd \approx 4$ MB, yielding a **~33x** reduction vs. naive. FLOPs remain $4N^2 d$, giving an effective arithmetic intensity:
-
-$$AI_{\text{FA1}} = \frac{4N^2 d}{\Theta(N^2 d^2 / M)} = \Theta\!\left(\frac{M}{d}\right) \approx \frac{192 \times 1024}{128} \approx 1536 \;\text{FLOPs/byte}$$
-
-This far exceeds the ridge point of 295, placing FlashAttention firmly in the **compute-bound regime**.
-
-```mermaid
-%%{init: {"flowchart": {"defaultRenderer": "elk", "nodeSpacing": 60, "rankSpacing": 60, "htmlLabels": false}}}%%
-graph TD
-    A["FA1 tiled kernel"] --> B["No S/P materialization; K/V in L2 cache"]
-    B --> C["Effective HBM ≈ 4Nd ≈ 4 MB"]
-    C --> D["AI = Theta M/d ≈ 1536"]
-    D --> E["AI >> ridge 295"]
-    E --> F["Compute-bound: approaches peak"]
-    style F fill:#6f6,stroke:#333
-```
+**Worked traffic estimate.** Use $N=4096$, $d=128$, $B_c=128$, 16-bit Q/K/V/O and 32-bit row statistics. With 32 KV tiles and no assumed cache hits, K and V together are read once (2 MiB), while Q is streamed 32 times (32 MiB). Charging one read and write of O and both row statistics on each outer iteration adds 64 MiB and 2 MiB, respectively. The resulting 100 MiB is a toy traffic estimate for this loop arrangement. The same assumptions give about 82 FLOPs per byte for the two matmuls. On hardware, staging precision, L2 hit rates, and tile scheduling change actual HBM traffic. Measure those bytes before using a roofline to predict the bottleneck.
 
 ---
 
@@ -188,7 +144,7 @@ FlashAttention v2 (Dao, 2023) targets Ampere/Hopper GPUs with three key improvem
 
 ### 4.1 Loop Swap and Work Partitioning
 
-v1 parallelizes over Q-blocks. v2 swaps the loops so each thread block iterates over Q-blocks within a fixed K-block range, improving K/V reuse locality. For causal attention, the inner Q-loop skips K/V blocks that are entirely masked.
+FlashAttention-2's forward pass parallelizes over query tiles as well as batch and heads. A thread block holds one query tile and loops over key/value tiles. Keeping the query’s running output on chip lets the block normalize it once at the end. A causal query tile skips key tiles that are entirely in its future. [FlashAttention-2 §§3.1–3.2](https://arxiv.org/html/2307.08691v1#S3)
 
 ### 4.2 Warp-Level Tiling: Split-Q vs. Split-K
 
@@ -219,16 +175,9 @@ For causal attention, a Q-block at row index $i$ only interacts with K-blocks at
 
 v1 requires separate kernel launches for $\partial V$, $\partial Q$, $\partial K$. v2 fuses into a single kernel: $\partial V$ parallelizes over K/V blocks, $\partial Q$/$\partial K$ over Q blocks, with warp-level splitting within each thread block.
 
-### 4.5 Speedup Breakdown (A100, $N$=2048, $d$=128, FP16)
+### 4.5 Read the benchmark
 
-| Optimization | Speedup Factor | Cumulative |
-|-------------|---------------|------------|
-| Loop swap + split-Q | ~1.3x | 1.3x |
-| Causal skip | ~1.2x (causal) | 1.56x |
-| Fused backward | ~1.3x | ~2.0x |
-| Better register usage | ~1.1x | ~2.2x |
-
-Net: **~2x faster** than v1 end-to-end.
+The v2 paper reports about twice the speed of v1 on A100 in its evaluation. Forward attention, backward attention, and end-to-end training are separate measurements. Compare one curve at the same head dimension, sequence length, mask, and precision before interpreting a speedup. [FlashAttention-2 §4](https://arxiv.org/html/2307.08691v1#S4)
 
 ---
 
@@ -239,8 +188,8 @@ FlashAttention v3 (Dao & Shah, 2024) exploits three Hopper-exclusive features.
 ### 5.1 Hardware Primitives
 
 - **Tensor Memory Accelerator (TMA):** Asynchronous HBM-to-SMEM copy without CUDA core involvement. Handles swizzling, bounds checking, and completion signals.
-- **`wgmma` (Warp-Group MMA):** 4 warps (128 threads) cooperatively compute $D = A \times B + C$ with $A$ in registers, $B$ in SMEM. Up to 128x128x128 FP16 MMA per warp group per clock.
-- **Warp Specialization:** The scheduler assigns distinct roles: producer warps issue TMA loads; consumer warps execute `wgmma`. Pipelining without explicit per-stage barriers.
+- **`wgmma` (Warp-Group MMA):** Four warps execute asynchronous matrix multiply-accumulate together. The instruction is issued with an operand layout supported by the selected shape and precision.
+- **Warp Specialization:** Producer warps issue TMA loads and consumer warps execute matrix multiplies. Pipeline synchronization keeps a shared-memory tile alive until its consumers finish.
 
 ### 5.2 Producer-Consumer Pipeline
 
@@ -287,67 +236,29 @@ def flash_attention_v3_forward_fp8(Q, K, V, B_r=128, B_c=128):
 
 ### 5.5 Performance Numbers
 
-| Configuration | v2 A100 | v2 H100 | v3 H100 | v3 FP8 H100 |
-|--------------|---------|---------|---------|------------|
-| FP16, $N$=2048 | 0.50 ms | 0.30 ms | 0.19 ms | 0.14 ms |
-| FP16, $N$=8192 | 7.8 ms | 4.7 ms | 2.8 ms | 1.9 ms |
-| % of H100 peak | 51% | 54% | **75%** FP16 | **75%** FP8 |
-
-v3 achieves **1.5-2x** over v2 on Hopper.
+In the paper's FP16 attention benchmarks on H100 SXM5, FA3 runs about 1.5–2.0× faster than FA2 in the forward pass and reaches up to 740 TFLOP/s. The benchmark varies sequence length and adjusts batch size to keep the total at 16K tokens. These are attention-kernel measurements. [FlashAttention-3 §4.1](https://arxiv.org/html/2407.08608#S4.SS1)
 
 ---
 
 ## 6. FlashAttention v4 (Beta) — Blackwell and Beyond
 
-FlashAttention 4 (Tri Dao lab, 2026) is the next major version of the canonical training attention kernel, currently in beta (fa4-v4.0.0.beta13, released May 13, 2026). FA4 extends support to NVIDIA Blackwell (SM100/SM120) and AMD GPUs via ROCm, while adding several features previously only available in inference-oriented libraries like FlashInfer (surveyed in [Cutting_Edge_Kernels](06_Cutting_Edge_Kernels.md) §5).
+The FA4 paper targets Blackwell B200. Its Tensor Cores process matmul work much faster than the earlier Hopper generation, while exponential throughput and shared-memory bandwidth scale more slowly. The bottleneck can move to the softmax or to feeding operands even though the attention formula stays the same. [Zadouri et al., FlashAttention-4 §§2–3](https://arxiv.org/html/2603.05451v1#S3)
 
-### 6.1 Key new features vs FA3
+### 6.1 Follow a forward tile
 
-| Feature | FA3 | FA4 | Impact |
-|---|---|---|---|
-| Architecture support | Hopper (SM90) | Hopper + **Blackwell SM100/SM120** | Next-gen GPU support |
-| ROCm (AMD GPU) support | No | **Yes** | Multi-vendor GPU training |
-| head_dim=256 | Limited/special handling | **Native** | Required for large-head models (e.g., Gemma) |
-| FP8 attention | Partial | **Full** | 2x throughput on Blackwell FP8 tensor cores |
-| Paged KV cache | No | **Yes** | Unified training + inference kernel |
-| MLA (Multi-head Latent Attention) | No | **Yes** | DeepSeek-V3/R1 compressed attention |
-| CuTe DSL integration | CUTLASS C++ only | **CuTe DSL** | Cleaner kernel codebase, easier maintenance |
-| Block sparsity | No | **Yes** | Sparse attention patterns for long context |
-| 2CTA optimization | No | **Yes** | Cross-CTA cooperation for larger tiles |
-| Throughput (Hopper) | ~75% FP16 peak | **Improved** | Better utilization on existing hardware |
-| Throughput (Blackwell) | N/A | **Higher** | Leverages 5th-gen tensor cores and TMEM |
+1. Load query and KV tiles. Launch $QK^\top$ with Blackwell's asynchronous `tcgen05.mma` and hold the score tile in tensor memory (TMEM).
+2. Softmax warps consume a ready score tile while the Tensor Cores work on another query tile. The two query tiles give the scheduler independent work while a softmax is in flight.
+3. Compute the exponential using both the hardware path and a polynomial path on otherwise available FMA units. Convert probabilities to the operand precision, then submit the weighted-value matmul $PV$. Rescale the running numerator and denominator only when their common exponent reference needs to move. [FA4 §§3.1.2–3.1.4 and Figure 1](https://arxiv.org/html/2603.05451v1#S3.SS1)
 
-### 6.2 Architecture: 2CTA and block sparsity
+**Worked rescaling.** Use base-2 scores and an illustrative threshold of 2. With current reference $m=0$, numerator $O=2$ and denominator $\ell=1$, a score of $1$ with value $8$ gives weight $2^{1-0}=2$. Keep $m=0$ and update $(O,\ell)$ to $(18,3)$. A later score of $4$ with value $4$ moves the reference to $4$. Scale the old state by $2^{0-4}=1/16$, then add the new contribution with weight 1. The final output is $(18/16+4)/(3/16+1)=82/19$. Direct evaluation in the original basis gives $(2+2\cdot8+16\cdot4)/(1+2+16)=82/19$. Referencing both sums to the same exponent is the invariant. A finite-precision kernel bounds the slack to keep the computation stable.
 
-FA4 introduces a **2CTA (2 Cooperative Thread Array)** optimization where two CTAs collaborate on a single attention tile, effectively doubling the per-tile compute budget. This is critical on Blackwell where TMEM and larger shared memory allow bigger working sets:
+### 6.2 What the two CTAs share in the backward pass
 
-```mermaid
-%%{init: {"flowchart": {"defaultRenderer": "elk", "nodeSpacing": 60, "rankSpacing": 60, "htmlLabels": false}}}%%
-flowchart TB
-    subgraph FA4["FlashAttention 4 Pipeline"]
-        CTA0["CTA 0<br/>TMA load Q/K/V tile<br/>wgmma QK^T"]
-        CTA1["CTA 1<br/>TMA load K/V tile<br/>wgmma PV"]
-        SYNC["Cross-CTA Barrier<br/>distributed shared memory"]
-        OUT["Output tile<br/>TMA store"]
-    end
+One gradient is $dQ=dS\,K$. If adjacent KV partitions contain $K_0,K_1$, each query row needs contributions from **both**. Blackwell's paired MMA divides the output rows between two thread blocks. Each CTA exchanges the needed part of its $dS$ tile through distributed shared memory, so both have the pieces needed to reduce across both KV partitions for their own rows. The resulting wider reduction combines contributions before global accumulation. The paper's model for the selected tile drops from 3,328 to 2,688 shared-memory cycles with the paired kernel, while the modeled MMA time stays at 2,560 cycles. [FA4 §3.2.3, Figure 3 and Table 3](https://arxiv.org/html/2603.05451v1#S3.SS2)
 
-    CTA0 --> SYNC --> OUT
-    CTA1 --> SYNC
-```
+### 6.3 Read the benchmark in context
 
-Block sparsity allows the attention kernel to skip entire blocks of the QK matrix based on a sparsity mask, reducing compute from $O(S^2)$ to $O(S \cdot \text{active\_blocks})$ for sparse patterns.
-
-### 6.3 MLA support
-
-Multi-head Latent Attention (MLA), introduced by DeepSeek-V3, compresses the KV cache into a low-rank latent representation. FA4 integrates MLA directly into the attention kernel:
-
-$$\text{MLA: } Q \in \mathbb{R}^{B \times H \times S \times D}, \quad K_c, V_c \in \mathbb{R}^{B \times 1 \times S \times D_c}$$
-
-where $D_c \ll D \times H$ is the compressed latent dimension. FA4 fuses the latent-to-full projection with the attention computation, avoiding materialization of the full KV cache.
-
-### 6.4 FA4 in the ecosystem
-
-FA4's paged KV support blurs the traditional training/inference split: the same kernel can serve both bulk prefill (training-style) and paged decode (inference-style), simplifying deployment in frameworks that previously needed both FA and FlashInfer. However, FlashInfer remains superior for pure decode serving with complex batching and speculative verification trees.
+In §5, the authors benchmark BF16 on B200 with 32K total batch tokens and a range of sequence lengths. For the forward and head-width-128 comparison in Figure 4, they report up to 1.3× over cuDNN 9.13 and 2.7× over the tested Triton implementation. To reproduce the comparison, fix head layout, sequence lengths, mask, and forward or backward mode. Time warmed kernels and compare outputs and gradients with a reference. Use the engine's versioned compatibility matrix for paged cache layouts, specialized attention variants, and GPU support. [FA4 §5, Figure 4 and Appendix A](https://arxiv.org/html/2603.05451v1#S5) · [CuTe implementation](https://github.com/Dao-AILab/flash-attention/tree/main/flash_attn/cute)
 
 ---
 
@@ -466,15 +377,17 @@ Each thread block computes partial $(o_{\text{partial}}, m_{\text{partial}}, \el
 2. $\ell_t' = e^{m_t - m_{\text{global}}} \ell_t$, $o_t' = e^{m_t - m_{\text{global}}} o_t$
 3. $O = \sum_t o_t' / \sum_t \ell_t'$
 
-Parallelism proportional to $N_{kv}/B_c$ (128-512 thread blocks at batch=1).
+For each head or head group handled by the kernel, more KV splits provide more independent work. The split count trades GPU occupancy against partial-result storage and merge work.
 
-### 10.3 Performance (H100, $N_{kv}$=32K, $d$=128, batch=1)
+### 10.3 Worked reduction across two KV splits
 
-| Method | Latency | GPU Util |
-|--------|---------|----------|
-| Naive | 420 us | ~3% |
-| FA v2 | 180 us | ~8% |
-| FlashDecoding (128 splits) | 38 us | ~65% |
+For one query, split A has scores $(0,0)$ and scalar values $(2,4)$. It returns $(m,\ell,o)=(0,2,6)$. Split B has score $\log 2$ and value 9, so it returns $(\log 2,1,9)$.
+
+1. The global maximum is $\log 2$.
+2. Rescale A by $e^{0-\log 2}=1/2$. B's scale is 1.
+3. The merged output is $(6/2+9)/(2/2+1)=6$. Direct softmax gives weights $(1/4,1/4,1/2)$ and the same result.
+
+The authors' CodeLlama-34B generation benchmark sweeps context lengths from 512 to 64K at batch size one. It shows the largest gains at long context, where ordinary query-side tiling exposes little parallel work for one new token. [Flash-Decoding experiments](https://pytorch.org/blog/flash-decoding/)
 
 ---
 
@@ -497,7 +410,7 @@ FlashDecoding aligns split boundaries with page boundaries ($B_c$ is a multiple 
 | HBM traffic | $\Theta(N^2)$ | $\Theta(N^2 d^2\!/M)$ | $\Theta(N^2 d^2\!/M)$ | $\Theta(N^2 d^2\!/M)$ | $\Theta(N_{kv} d)$ |
 | Arithmetic intensity | $O(d)$ | $O(M/d)$ | $O(M/d)$ | $O(M/d)$ | $O(d)$ per block |
 | SRAM required | None | ~100 KB | ~100 KB | ~160 KB | ~100 KB |
-| Parallelism axis | Batch | Q-blocks | Q-blocks | Q-blocks+warp-spec | KV-splits |
+| Parallelism axis | Batch | Batch and heads in the original implementation | Q-blocks | Q-blocks+warp-spec | KV-splits |
 | Target hardware | Any GPU | Ampere+ | Ampere+ | Hopper | Ampere+ |
 | Forward vs. naive | 1x | 2-4x | 4-8x | 6-12x | ~10x decode |
 | Backward vs. naive | 1x | 2-4x | 4-8x | 6-10x | N/A |
@@ -550,8 +463,8 @@ flowchart TD
 | H100 SXM HBM bandwidth | 3.35 | TB/s |
 | H100 shared memory per SM | 228 | KB |
 | A100 shared memory per SM | 164 | KB |
-| FA v1 AI ($M$=192KB, $d$=128) | ~1,536 | FLOPs/byte |
-| FA HBM reduction factor | ~2x raw, ~33x w/ L2 | vs naive, $N$=4096 |
+| FA v1 teaching traffic model | ~82 FLOPs/B | $N=4096$, $d=128$, 100 MiB traffic under the explicit no-cache assumptions in §3.3 |
+| FA v1 state placement | KV tile reused across query tiles | Query-row statistics and normalized output are read and written in Algorithm 1 |
 | FA v2 speedup over v1 | ~2x | A100 end-to-end |
 | FA v3 speedup over v2 | ~1.5x | H100 end-to-end |
 | v3 FP8 vs. v2 FP16 | ~2x | H100 |
@@ -559,7 +472,7 @@ flowchart TD
 | Default tile ($d$=128, H100) | $B_r$=64, $B_c$=128 | rows |
 | Online softmax correction | $e^{m^{old} - m^{new}}$ | dimensionless |
 | dS identity | $P \odot (dP - D)$ | $D = \text{rowsum}(dO \odot O)$ |
-| FlashDecoding speedup | ~10x | vs FA2, bs=1 |
+| Flash-Decoding split reduction | local maxima and weighted sums | see the worked example in §10.3 |
 | FLOPs for attention | $4N^2 d$ | per head |
 | Memory for naive attn matrix | $2N^2$ | bytes FP16 |
 | Forward stored intermediates | $O_i, m_i, \ell_i$ | ~$Nd + 2N$ per head |
@@ -572,10 +485,10 @@ flowchart TD
 2. Dao, T. (2023). "FlashAttention-2: Faster Attention with Better Parallelism and Work Partitioning." [arXiv:2307.08691](https://arxiv.org/abs/2307.08691)
 3. Dao, T. & Shah, G. (2024). "FlashAttention-3: Fast and Accurate Attention with Asynchrony and Low-Precision." [arXiv:2407.08608](https://arxiv.org/abs/2407.08608)
 4. Milakov, M. & Gimelshein, N. (2018). "Online normalizer calculation for softmax." [arXiv:1805.02867](https://arxiv.org/abs/1805.02867)
-5. Dao, T. et al. (2023). "FlashDecoding: Fast Attention on Long Sequences for Inference."
+5. Dao, Haziza, Massa and Sizov (2023). [Flash-Decoding for long-context inference](https://pytorch.org/blog/flash-decoding/).
 6. NVIDIA (2024). "Hopper Tuning Guide." *CUDA Toolkit Documentation*.
 7. Kwon, W. et al. (2023). "Efficient Memory Management for Large Language Model Serving with PagedAttention." *SOSP*.
-8. Dao, T. et al. (2026). "FlashAttention-4 (beta): Blackwell, ROCm, paged KV, MLA." *flash-attention repository*, fa4-v4.0.0.beta13.
+8. [Zadouri et al., *FlashAttention-4: Algorithm and Kernel Pipelining Co-Design for Asymmetric Hardware Scaling*](https://arxiv.org/html/2603.05451v1).
 
 ---
 

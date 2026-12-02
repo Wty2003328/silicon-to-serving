@@ -68,7 +68,7 @@ A: Each sequence in a spec-step produces 1--$K+1$ accepted tokens, creating a ra
 
 **Q: Compare vLLM and TensorRT-LLM. When would you pick each?**
 
-A: vLLM is open-source Python+CUDA with the broadest model coverage, fast community-driven feature uptake, and simple deployment. TRT-LLM is NVIDIA's compiled C++ engine with the best peak latency and throughput on NVIDIA GPUs but requires per-configuration build pipelines and lags on new architectures. Pick vLLM for general-purpose serving and rapid iteration; TRT-LLM for latency-critical NVIDIA-only deployments where you can amortize the build cost.
+A: Both engines use PyTorch-backed execution in the versions covered here. Compare their selected kernels, cache behavior, and measured goodput for your model and trace. Explain how the deployment artifact changed between legacy TensorRT engines and TensorRT-LLM 1.3. [Framework walkthrough](../L8_Inference_and_Serving/08_Inference_Frameworks.md#6-tensorrt-llm)
 
 **Q: What is RadixAttention and why does it matter?**
 

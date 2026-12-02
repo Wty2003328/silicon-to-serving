@@ -184,7 +184,7 @@ For a 1024 × 1024 × 1024 GEMM tiled into 8 × 8 = 64 tiles per output, weight 
 A GPU SM with 4096 BF16 FMA units running at 1.6 GHz → 13 TFLOPS BF16 — comparable raw throughput to a 128×128 MXU. But the GPU's MAC operands come from the register file (general-purpose, ~100 TB/s/SM). The GPU pays:
 
 - High operand fetch energy (~10× the systolic version).
-- Software-managed tiling via `wgmma` and TMEM.
+- Software-managed tiling via Hopper `wgmma` or Blackwell `tcgen05.mma` and TMEM.
 - Lower utilization on perfectly dense ops (~70% vs 95% systolic).
 
 But it gains:
@@ -290,34 +290,9 @@ Dataflow: trained neural networks are mapped to the spatial mesh; data streams t
 
 ---
 
-## 6. NVIDIA hybrid: warp + TMA + wgmma
+## 6. NVIDIA tensor-core dataflow
 
-NVIDIA's GPU is *not* a pure systolic array but blends approaches:
-
-- **Within an SM:** wgmma instructions execute on a tensor-core sub-array that is *internally* systolic for the duration of the instruction (MMA tile), but the array is small (32×8 or 16×16, not 128×128).
-- **Operand fetch:** TMA (Tensor Memory Accelerator) does async DMA between HBM/L2 and SMEM/TMEM, decoupling memory latency from compute.
-- **Cross-SM:** no spatial mesh; SMs communicate via L2 cache and global memory.
-
-```mermaid
-%%{init: {"flowchart": {"defaultRenderer": "elk", "nodeSpacing": 60, "rankSpacing": 60, "htmlLabels": false}}}%%
-flowchart TD
-    subgraph SM["NVIDIA SM (Hopper / Blackwell)"]
-        direction TB
-        TMA[TMA async copy engine<br/>HBM ↔ SMEM/TMEM]:::tma
-        TMEM[TMEM<br/>tensor-operand staging]:::mem
-        WGMMA["wgmma tensor core<br/>(internally systolic 32×8 etc.)"]:::tc
-        RF[Register file<br/>operand collector]:::mem
-        TMA --> TMEM --> WGMMA
-        RF <--> WGMMA
-    end
-    classDef tma fill:#bae6fd,stroke:#0369a1,color:#000
-    classDef mem fill:#fde68a,stroke:#b45309,color:#000
-    classDef tc fill:#bbf7d0,stroke:#15803d,color:#000
-```
-
-Dataflow result: each `wgmma` is itself a small weight-stationary operation; software tiling chains them across the K-dim to amortize weight loads. Because the systolic dimension is small (32×8 ≈ 256 MACs per `wgmma`), latency of fill/drain is low, but the per-`wgmma` operand-fetch demand is non-trivial — hence TMEM (L2 page §5).
-
-This hybrid is the right answer when you need both GEMM efficiency (tensor cores) and general-purpose programmability (warp-style threads). It's the structural reason GPUs *beat* TPUs on training despite having lower theoretical GEMM efficiency.
+Programmed MMA tile dimensions describe the instruction's operands and result. Hopper's `wgmma.mma_async` can read shared-memory operands and accumulate into registers. On Blackwell SM100, `tcgen05.mma` can read A and B from shared memory and keep the accumulator in tensor memory. The visible difference is where the kernel allocates the accumulator and how it reads the result. See the [Blackwell accumulator trace](../L3_Microarchitecture/04_Blackwell_Architecture.md#4-tmem--tightly-coupled-memory-for-tensor-cores). [NVIDIA PTX ISA](https://docs.nvidia.com/cuda/parallel-thread-execution/index.html#tensor-memory)
 
 ---
 
@@ -358,7 +333,9 @@ Covered in [FP_Unit_Design §7](02_FP_Unit_Design.md). Each PE doubles as a 2-of
 
 ### 8.2 Unstructured sparsity → dynamic mesh routing
 
-For random sparsity (e.g., LLM activations after ReLU/GELU, ~50% zeros), dense systolic arrays waste cycles. **Sparse cores** (e.g., NVIDIA Sparsity Cores in research, Cerebras structured sparsity, Tenstorrent's NoC-based sparse routing) skip zero MACs by *not feeding* them. Throughput gain ≈ density⁻¹ in the limit, but routing overhead means real-world gains are 1.3–1.6× rather than 2× at 50% sparsity.
+Eyeriss v2 is an example of a design that carries sparse activations and weights in compressed form to the processing elements. Its hierarchical mesh routes tensors according to each layer's reuse and traffic needs. The PEs use encoded positions to skip work on zero operands. Control and routing overhead and load imbalance still determine how many cycles the skips save. [Chen et al., Eyeriss v2](https://arxiv.org/abs/1807.07928)
+
+**Worked dot product.** For a toy matching-position stream, let one operand have nonzeros at positions 1, 4, and 7 with values 2, 3, and 5. The other has values 6 and 4 at positions 4 and 7. Only positions 4 and 7 contribute, so the dot product is $3\cdot6+5\cdot4=38$. If two processing elements are assigned four nonzero matches and zero matches respectively, a barrier still waits for the four-match element. That explains why average sparsity is insufficient to predict utilization.
 
 ---
 

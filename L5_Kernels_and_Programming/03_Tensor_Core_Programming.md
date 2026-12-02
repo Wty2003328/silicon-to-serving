@@ -8,9 +8,9 @@
 
 ## 0. Scope — the top rungs of the optimization ladder
 
-[CUDA_Optimization](02_CUDA_Optimization.md) climbs the generic rungs of the kernel-optimization ladder: coalescing, shared-memory tiling, bank conflicts, occupancy. Past those rungs, throughput on modern NVIDIA GPUs is decided by a different discipline — feeding the tensor cores. Matrix instructions (`wmma`, `mma.sync`, `wgmma`) do the arithmetic; asynchronous data movement (`cp.async`, TMA) keeps operands flowing without spending warp issue slots; double buffering and warp-specialized producer-consumer pipelines overlap the two; clusters extend the pipeline across SMs. The Hopper architecture (SM90) made this a fundamentally different kernel execution model — warp groups take on specialized producer and consumer roles, coordinated by hardware-accelerated barrier objects — and CUTLASS 3.x kernels use this pattern exclusively. Blackwell (SM100) extends it again with TMEM, a dedicated operand-staging tier. Understanding this pipeline is essential for reasoning about Hopper- and Blackwell-era tensor-core performance.
+[CUDA_Optimization](02_CUDA_Optimization.md) climbs the generic rungs of the kernel-optimization ladder: coalescing, shared-memory tiling, bank conflicts, occupancy. Past those rungs, throughput on modern NVIDIA GPUs is decided by a different discipline — feeding the tensor cores. Matrix instructions (`wmma`, `mma.sync`, `wgmma`) do the arithmetic; asynchronous data movement (`cp.async`, TMA) keeps operands flowing without spending warp issue slots; double buffering and warp-specialized producer-consumer pipelines overlap the two; clusters extend the pipeline across SMs. The Hopper architecture (SM90) made this a fundamentally different kernel execution model — warp groups take on specialized producer and consumer roles, coordinated by hardware-accelerated barrier objects — and CUTLASS 3.x kernels use this pattern exclusively. Blackwell (SM100) extends it again with TMEM for live accumulator tiles and selected operands. Understanding this pipeline is essential for reasoning about Hopper- and Blackwell-era tensor-core performance.
 
-This page covers the pipeline end to end: the instruction hierarchy from WMMA to WGMMA, FP8 and 2:4 sparsity, TMEM, `cp.async`/TMA, `mbarrier` synchronization, double buffering, warp specialization, cluster-level cooperation, and CUDA-graph techniques for replaying the resulting kernels at production batch sizes.
+This page covers the pipeline end to end: the instruction hierarchy from WMMA to Hopper WGMMA and Blackwell tcgen05 MMA, FP8 and 2:4 sparsity, TMEM, `cp.async`/TMA, `mbarrier` synchronization, double buffering, warp specialization, cluster-level cooperation, and CUDA-graph techniques for replaying the resulting kernels at production batch sizes.
 
 ---
 
@@ -78,7 +78,7 @@ wgmma.mma_async.sync.aligned.m64n128k32.f32.f16.f16
 
 Key properties:
 - **Asynchronous.** `wgmma` is fire-and-forget: the warp group issues it and the tensor-core pipeline executes independently. `wgmma_commit_group` + `wgmma_wait_group` provide ordering.
-- **SMEM-direct.** Unlike `wmma` (Ampere), `wgmma` reads operands directly from shared memory — no explicit register loading step. (On Blackwell, operands stage through the new TMEM tier instead — see §2.)
+- **Shared-memory operands.** Hopper `wgmma` can use shared-memory descriptors and accumulate in registers. See §2 for the Blackwell instruction family and accumulator layout.
 - **Large tiles.** A single `wgmma.mma_async.m64n128k32` computes $64 \times 128 \times 32 = 262\,144$ FMA operations per invocation, amortizing instruction overhead.
 - **Mixed precision.** Operands can be FP16, BF16, FP8 (E4M3/E5M2), or INT8. Accumulators are always FP32 (or FP32 with FP8 via `wgmma.mma_async` with scale factors).
 
@@ -225,62 +225,19 @@ output = torch.nn.functional.linear(input, weight_sparse)
 
 ---
 
-## 2. Blackwell TMEM (Tensor Memory) Programming
+## 2. Blackwell tensor memory
 
-### 2.1 Why TMEM exists
+### 2.1 From Hopper to Blackwell
 
-Blackwell's 5th-generation tensor cores introduce a new memory tier called **TMEM (Tensor Memory)** that sits between shared memory and registers in the on-chip hierarchy. The motivation is bandwidth: FP4 tensor cores on Blackwell demand approximately ~50 TB/s/SM of operand bandwidth, far exceeding what SMEM can deliver at ~19 TB/s per SM. TMEM bridges this gap by providing a dedicated staging buffer for tensor-core operands, physically closer to the tensor-core datapath than SMEM.
+Hopper `wgmma` keeps its accumulated result in registers. On SM100, the Blackwell `tcgen05.mma` family can accumulate into TMEM. This changes accumulator placement and lifetimes for large tiles. Use a Hopper or Blackwell-specific kernel path selected for the target device.
 
-### 2.2 Memory hierarchy with TMEM
+### 2.2 Trace a GEMM tile
 
-The Blackwell on-chip memory hierarchy becomes:
+1. Use TMA or a suitable loader to stage the A and B tiles in shared memory. Wait until the producer marks the tile ready.
+2. Launch `tcgen05.mma` using the shared-memory operands and a TMEM accumulator. Keep that accumulator allocated across multiple $K$ tiles. Advance or recycle the shared-memory buffers only after the consumer has finished with them.
+3. Wait for the last MMA and load the result from TMEM to registers with `tcgen05.ld`; perform the required load wait before consuming it. Apply the epilogue and write the output. Check the relevant CTA-group and asynchronous ordering rules for your instruction variant. [NVIDIA PTX ISA](https://docs.nvidia.com/cuda/parallel-thread-execution/index.html#tensor-memory)
 
-$$\text{HBM} \xrightarrow{\sim 8 \text{ TB/s}} \text{L2} \xrightarrow{\sim 60 \text{ TB/s}} \text{SMEM} \xrightarrow{\sim 19 \text{ TB/s}} \text{TMEM} \xrightarrow{\sim 100+ \text{ TB/s}} \text{Tensor Cores}$$
-
-Each tier is roughly 5-10x faster than the previous one. TMEM capacity is estimated at ~256 KB per SM (not officially confirmed by NVIDIA). Latency is approximately ~5 cycles, compared to ~20-30 cycles for SMEM and ~2-3 cycles for the register file.
-
-### 2.3 Programming model
-
-TMEM is managed by hardware, not directly by the programmer. The `wgmma` instruction on Blackwell implicitly reads its A and B operands from TMEM rather than from SMEM (as on Hopper). The programmer's responsibility is to **stage data into TMEM** before issuing `wgmma`. The data flow for a Blackwell GEMM kernel is:
-
-$$\text{TMA async copy} \rightarrow \text{SMEM} \rightarrow \text{TMEM} \rightarrow \text{wgmma} \rightarrow \text{accumulate in RF}$$
-
-This contrasts with Hopper, where `wgmma` reads directly from SMEM. The extra TMEM staging step is the key architectural difference.
-
-### 2.4 TMEM load operations
-
-The TMA (Tensor Memory Accelerator) hardware on Blackwell can load tiles directly into TMEM via new `tmem::load` operations. The CUDA PTX API exposes this through:
-
-```c
-// Load a tile from SMEM into TMEM (partitioned per warp group)
-cuda::ptx::tmem::load_partition(smem_tile, tmem_tile, partition_id);
-
-// Cross-warp reduction within TMEM (e.g., partial sum accumulation)
-cuda::ptx::tmem::reduce_add(tmem_dst, tmem_src_a, tmem_src_b);
-```
-
-Key API elements:
-
-| Operation | Description |
-|---|---|
-| `tmem::load_partition` | Loads a tile from SMEM into a TMEM partition owned by a specific warp group |
-| `tmem::reduce_add` | Performs an addition reduction across warp groups within TMEM, without writing to registers |
-| `wgmma.mma_async` | Implicitly reads A/B operands from TMEM (no explicit TMEM address in the instruction) |
-
-The `tmem::reduce_add` operation is particularly important for cross-warp reduction within TMEM, enabling efficient partial-sum accumulation without involving the register file or shared memory.
-
-### 2.5 Impact on kernel design
-
-The TMEM staging step changes the optimal pipeline structure for Blackwell GEMM kernels:
-
-```ascii-graph
-Hopper:  TMA → SMEM → wgmma(SMEM) → RF accumulate
-Blackwell: TMA → SMEM → TMEM → wgmma(TMEM) → RF accumulate
-```
-
-The extra stage means Blackwell kernels benefit from triple or quad buffering (vs. double buffering on Hopper) to keep the pipeline full. CUTLASS 3.x's Blackwell collective builders handle this automatically, but hand-written kernels must account for the additional latency of the SMEM → TMEM transfer.
-
-**Occupancy impact**: TMEM is a shared resource within the SM, competing with SMEM for the on-chip memory budget. A kernel using 256 KB of TMEM per SM has less SMEM available for tiling, which may require smaller tile sizes or fewer concurrent blocks per SM.
+**Worked accumulator sizing.** A 128×128 FP32 accumulator occupies 128 columns of a 128-lane TMEM region, or 64 KiB. Four would consume all 512 columns in the documented layout before accounting for alignment, additional tiles, or scheduling constraints. If throughput drops when you increase tile count, inspect TMEM, registers, and shared memory separately. See the [architecture walkthrough](../L3_Microarchitecture/04_Blackwell_Architecture.md#4-tmem--tightly-coupled-memory-for-tensor-cores).
 
 ---
 
@@ -800,7 +757,7 @@ vLLM uses this technique for its decode runner: the graph is captured once with 
 | B200 dense FP8 throughput | ~4 500 TFLOPS | Blackwell 5th gen tensor core |
 | B200 sparse FP8 throughput | ~9 000 TFLOPS | 2x dense via 2:4 structured sparsity |
 | Warp-group size | 128 threads (4 warps) | Unit of `wgmma` issue and warp specialization |
-| TMEM capacity per SM (Blackwell) | ~256 KB (estimated) | Operand staging tier between SMEM and tensor cores |
+| SM100 tensor memory | 256 KiB | 512 columns × 128 lanes × 32 bits |
 | `cp.async` copy size per thread | 4, 8, or 16 bytes | Register bypass |
 | TMA max descriptor dimensionality | 5D | Multi-dimensional tile DMA |
 | DSMEM bandwidth (cross-SM within cluster) | ~50 GB/s | SM90+ cluster feature, bypasses L2 |

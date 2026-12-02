@@ -180,25 +180,9 @@ $$T_{replicate} = \frac{576 \times 6.94}{1{,}600} = \frac{3{,}997}{1{,}600} = 2.
 
 This overlaps with training, so the effective impact is zero if training continues during replication.
 
-**Q2.** *A 70B model in BF16 generates KV cache at 4 MB per token. An inference server has 8 × B300 GPUs (192 GB HBM each, 1,536 GB total). The model weights occupy 140 GB, leaving 1,396 GB for KV cache. What is the maximum batch size × sequence length product that fits in HBM? If 50% of KV is offloaded to host DDR5, what does the effective capacity become?*
+**Q2.** *A hypothetical deployment has 1,300 GB available for KV in HBM and 1,000 GB in host memory. Its state uses 4 MB per sequence position. What fits in HBM, and what fits if exactly half of the KV must remain in HBM?*
 
-Available HBM for KV: 1,396 GB = 1,396,000 MB.
-
-KV per (batch × seq_len): 4 MB.
-
-$$batch \times seq\_len = \frac{1{,}396{,}000}{4} = 349{,}000$$
-
-For example: batch=256, seq_len=1,363 tokens. Or batch=128, seq_len=2,727 tokens.
-
-With 50% offload to DDR5: 698 GB stays in HBM, 698 GB in DDR5. HBM holds:
-
-$$batch \times seq\_len = \frac{698{,}000}{4} = 174{,}500$$
-
-But the **effective** batch×seq_len doubles because the offloaded KV is still accessible (with higher latency). Total capacity: 1,396 GB (HBM) + host DDR5 capacity. If the host has 1 TB DDR5:
-
-$$batch \times seq\_len = \frac{1{,}396{,}000 + 1{,}000{,}000}{4} = 599{,}000$$
-
-This is 1.7× the HBM-only capacity, at the cost of ~100 ns latency per offloaded KV access.
+The HBM-only budget fits $1{,}300{,}000/4=325{,}000$ positions across all sequences. The 50/50 layout supports at most $2\min(1300,1000)=2000$ GB total, or 500,000 positions. It uses 1,000 GB in each tier, so the host tier is the binding constraint. This is a capacity result. Estimate the extra latency from bytes accessed or moved per decode step divided by effective link throughput, and include queueing and any overlap.
 
 **Q3.** *Using Young's formula, calculate the optimal checkpoint interval for a 100,000-GPU cluster. Assume MTBF = 1.5 hours and checkpoint save time = 15 s (network-bottlenecked).*
 

@@ -95,12 +95,12 @@ flowchart TB
 
         SMEM["unified L1 / texture / shared-memory path<br/>hardware cache + software scratchpad"]:::mem
         TMA["Tensor Memory Accelerator (TMA)<br/>(Async Copy Engine)"]:::tma
-        TMEM["tensor-memory / operand storage<br/>(Blackwell-class, product-specific)"]:::tmem
+        TMEM["tensor memory / tile storage<br/>(Blackwell-class, product-specific)"]:::tmem
 
         PBs <--> SMEM
         PBs <-.-> TMEM
         TMA --> SMEM
-        TMA --> TMEM
+        SMEM -. tcgen05.cp .-> TMEM
     end
 
     subgraph L2MC["L2 / Memory Controller Layer"]

@@ -81,7 +81,7 @@ Three layers of preparation are interwoven:
 
 21. [CUDA Programming](L5_Kernels_and_Programming/01_CUDA_Programming.md) — thread/block/warp hierarchy, memory model, streams, synchronization, Hopper Threadblock Clusters, DSMEM, end-to-end examples.
 22. [CUDA Optimization](L5_Kernels_and_Programming/02_CUDA_Optimization.md) — the generic optimization ladder: coalescing, shared-memory tiling, bank conflicts, occupancy, vectorization/ILP, launch overhead, Nsight profiling, reduction case study.
-23. [Tensor Core Programming](L5_Kernels_and_Programming/03_Tensor_Core_Programming.md) — WMMA→WGMMA instruction hierarchy, FP8 tensor-core programming, 2:4 structured sparsity, TMEM (Blackwell), cp.async/TMA, mbarrier, double buffering, warp specialization, cluster optimizations.
+23. [Tensor Core Programming](L5_Kernels_and_Programming/03_Tensor_Core_Programming.md) — WMMA, Hopper WGMMA and Blackwell tcgen05 MMA, FP8 tensor-core programming, 2:4 structured sparsity, TMEM (Blackwell), cp.async/TMA, mbarrier, double buffering, warp specialization, cluster optimizations.
 24. [Triton and Kernels](L5_Kernels_and_Programming/04_Triton_and_Kernels.md) — OpenAI Triton 3.6.0 DSL, tiling, autotuning, writing a matmul, writing FlashAttention, CUTLASS/CuTe overview.
 25. [FlashAttention Deep Dive](L5_Kernels_and_Programming/05_FlashAttention_Deep_Dive.md) — v1/v2/v3/v4 algorithm walkthrough with tile math and pseudocode; FlashAttention-4 beta for Blackwell and MLA.
 26. [Cutting-Edge Kernels](L5_Kernels_and_Programming/06_Cutting_Edge_Kernels.md) — CUTLASS 3.x, CuTe, FlashInfer, DeepEP, TileLang, ThunderKittens, Liger Kernel v0.7.0, BitNet/bitnet.cpp 1-bit kernels; Hopper/Blackwell tile programming.
@@ -94,7 +94,7 @@ Three layers of preparation are interwoven:
 30. [Modern MoE](L6_Algorithms_and_Models/03_Modern_MoE.md) — DeepSeekMoE, fine-grained / shared experts, aux-loss-free balancing, top-k routing, expert choice routing, DeepEP, MoE quantization, MoE inference optimizations.
 31. [State Space Models and Hybrids](L6_Algorithms_and_Models/04_State_Space_Models_and_Hybrids.md) — Mamba-2, RWKV-7, Jamba, Zamba, hybrid SSM-Transformer stacks; serving engineering.
 32. [Quantization](L6_Algorithms_and_Models/05_Quantization.md) — FP16/BF16/FP8/FP4/INT8/INT4, GPTQ, AWQ, SmoothQuant, KV cache quantization, error bounds.
-33. [Modern Quantization Frontier](L6_Algorithms_and_Models/06_Modern_Quantization_Frontier.md) — MXFP4, NVFP4, NVFP4 KV cache, FP6, FP4 inference and training, TurboQuant vector quantization, online MXFP8, SpinQuant, Arcquant/2FP4, Transformer Engine v2.
+33. [Modern Quantization Frontier](L6_Algorithms_and_Models/06_Modern_Quantization_Frontier.md) — MXFP4, NVFP4, NVFP4 KV cache, FP6, FP4 inference and training, TurboQuant vector quantization, online MXFP8, SpinQuant, ARCQuant and 2FP4, Transformer Engine v2.
 34. [Frontier Models 2025–2026](L6_Algorithms_and_Models/07_Frontier_Models_2025_2026.md) — DeepSeek V4 Pro, Llama-4 (Scout/Maverick/Muse Spark), Qwen 3/3.5/3.6, Gemma-4, GPT-5/5.5, Claude Opus 4.7, Gemini 3/3.1 Pro, Mistral Medium 3.5/Small 4/Magistral, Kimi K2.6/K3/K3.1 Pro, GLM-5.1; MLA, MTP, MoE as standard.
 
 ## L7 — Training Stack
@@ -116,7 +116,7 @@ Three layers of preparation are interwoven:
 46. [Long Context Engineering](L8_Inference_and_Serving/06_Long_Context_Engineering.md) — YaRN, LongRoPE, iRoPE, NSA, MoBA, ring attention (production), 1M–10M context.
 47. [Multimodal Inference](L8_Inference_and_Serving/07_Multimodal_Inference.md) — VLMs (Qwen-VL, InternVL, Llama-4 early-fusion), audio, video gen, unified models, multimodal E/P/D disaggregation.
 48. [Inference Frameworks](L8_Inference_and_Serving/08_Inference_Frameworks.md) — vLLM v0.21.0, SGLang v0.5.12, TensorRT-LLM v1.3.0, NVIDIA Dynamo 1.0 (replaced Triton Inference Server), llm-d CNCF Sandbox, TGI archived (March 2026), BitNet/bitnet.cpp — feature-by-feature comparison.
-49. [vLLM Internals](L8_Inference_and_Serving/09_vLLM_Internals.md) — V1 engine architecture, compiler-style IR layer, scheduler, V2 ModelRunner, block manager, APC, TurboQuant packed KV presets, FlashAttention-4 for MLA, bi-directional disaggregated KV transfers, NIXL/MooncakeStoreConnector, thinking budgets, adaptive speculative decoding V2.
+49. [vLLM Internals](L8_Inference_and_Serving/09_vLLM_Internals.md) — V1 engine architecture, compiler-style IR layer, scheduler, V2 ModelRunner, block manager, APC, TurboQuant packed KV presets, bi-directional disaggregated KV transfers, NIXL/MooncakeStoreConnector, thinking budgets, attention backend selection.
 50. [Disaggregated Serving 2025](L8_Inference_and_Serving/10_Disaggregated_Serving_2025.md) — Mooncake, DistServe, Splitwise, Sarathi-Serve; NVIDIA Dynamo 1.0 disaggregation, llm-d; multimodal E/P/D disaggregation, bi-directional KV transfer, MooncakeStoreConnector, NIXL, attention-FFN disaggregation, quantized KV handoff, and cluster KV pools.
 51. [Agentic Inference](L8_Inference_and_Serving/11_Agentic_Inference.md) — serving tool-calling/multi-turn workloads, prefix-cache economics, cache-aware routing, KV offload tiers, compressed-FSM structured output, session scheduling, task-level SLOs, TPU 8i / Rubin CPX rationale.
 52. [GPU Multi-Tenancy](L8_Inference_and_Serving/12_GPU_Multitenancy.md) — MIG/MPS/time-slicing/green contexts, isolation properties, interference math, K8s DRA and fractional GPUs, multi-model packing economics, confidential computing.
@@ -221,9 +221,9 @@ These numbers come up constantly. Burn them into memory before an interview.
 | H100 SXM HBM bandwidth | 3.35 TB/s | Decode bottleneck |
 | H100 FP16 tensor TFLOPS | ~990 | Prefill ceiling |
 | H100 FP8 tensor TFLOPS | ~1980 | Post-quant prefill |
-| B200 SM count | 128 (confirmed) | Dual-die, 2× 64-SM |
+| B200 exposed SMs | 148 per GPU | [NVIDIA comparison table](https://developer.nvidia.com/blog/scaling-autonomous-ai-agents-and-workloads-with-nvidia-dgx-spark/) |
 | B200 HBM bandwidth | 8 TB/s | Next-gen decode |
-| B200 HBM capacity | 192 GB | Fits 70B BF16 + KV |
+| DGX B200 HBM capacity | 180 GB per GPU | eight GPUs provide [1,440 GB total](https://docs.nvidia.com/dgx/dgxb200-user-guide/introduction-to-dgxb200.html) |
 | B200 FP8 tensor TFLOPS | ~4500 | Blackwell prefill ceiling |
 | B200 FP4 tensor TFLOPS | ~9000 | NVFP4 production target |
 | B300 / Blackwell Ultra HBM | 288 GB @ 12 TB/s | 2026 sweet spot |
@@ -235,7 +235,7 @@ These numbers come up constantly. Burn them into memory before an interview.
 | NVLink 5 per-GPU | 1.8 TB/s | Intra-node collectives |
 | NVLink 6 per-GPU (Rubin) | ~3.6 TB/s (announced) | Next-gen intra-node |
 | Vera Rubin NVL72 | 72 GPUs in one NVLink domain | scale-out links connect separate standard racks |
-| NVL72 HBM total (B200) | 13.5 TB | Cluster KV pool size |
+| GB200 NVL72 GPU memory | 13.4 TB HBM3e | [NVIDIA rack specification](https://www.nvidia.com/en-us/data-center/gb200-nvl72/) |
 | InfiniBand NDR | 400 Gbps (50 GB/s) | Inter-node |
 | InfiniBand XDR | 800 Gbps (100 GB/s) | Quantum-X800 era |
 | PCIe Gen5 x16 | 64 GB/s | Host ↔ GPU |

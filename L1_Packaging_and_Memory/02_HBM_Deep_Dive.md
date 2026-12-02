@@ -132,19 +132,13 @@ $$
 
 ### 2.2 The HBM4 doubling
 
-HBM4 holds $R_{\text{pin}} \approx 10$ Gbps but doubles the bus to 2 048 bits. So $B_{\text{stack}} \approx 2.5$ TB/s and 8-stack packages reach ~20 TB/s peak.
+Compute peak stack bandwidth from the interface width and data rate **per pin**. Divide by eight to turn bits into bytes. The number of stacks scales that interface peak when the controller can use all stacks in parallel.
 
-Why double the *width* instead of the *frequency*? Energy. Power per bit on a frequency-pushed PHY scales worse than linearly:
+**Worked bandwidth.** A 1,024-bit interface at 9.6 Gb/s per pin delivers $1024\cdot9.6/8=1228.8$ GB/s. A 2,048-bit interface at the same pin rate delivers 2,457.6 GB/s. Meanwhile a 2,048-bit interface at 11 Gb/s gives 2,816 GB/s, consistent with Micron's HBM4 product figures. Treat these as signaling ceilings. Refresh, bank conflicts, read/write turnaround, and access imbalance determine how much of the ceiling an accelerator sustains. [Micron HBM4 product page](https://www.micron.com/products/memory/hbm/hbm4)
 
-$$
-P_{\text{PHY}} \;\sim\; \alpha \cdot C \cdot V^2 \cdot f \;+\; P_{\text{eq}}(f)
-$$
+### 2.3 Width and per-pin rate
 
-The $P_{\text{eq}}(f)$ term — equalizers, CDR loops, training circuits — grows superlinearly above ~12 Gbps single-ended on USR signaling. Doubling width at constant frequency stays in the linear-energy regime; doubling frequency would push the PHY into a regime where $P/B$ rises ~2.5×. The width-doubling is *cheaper in pJ/bit* even though it requires hybrid bonding to fit the 2× pin count.
-
-### 2.3 Why per-pin frequency caps near ~10 Gbps
-
-Single-ended USR signaling over a TSV-stack bus has a Nyquist frequency at $f/2$. At $f = 10$ Gbps, Nyquist = 5 GHz. Skin-effect loss in a Cu TSV bus + bond-wire assembly compounds with reflections from impedance discontinuities at every die boundary. The eye opening derivation (cf. [Advanced_Packaging §3.4](01_Advanced_Packaging.md)) closes below 30% above ~12 Gbps without expensive on-die equalization, which would burn the pJ/bit budget.
+A wider interface at the same data rate carries more bits concurrently. It needs more routed signals and I/O circuitry. A faster per-pin rate uses the existing wires more often, raising demands on timing margin and signal integrity. The implementation decides the energy tradeoff, including drivers, termination, channel loss, and package routing. To estimate throughput on a specific GPU, start with its shipping pin rate and stack count, then measure bytes per second for the application's mix of accesses.
 
 ---
 

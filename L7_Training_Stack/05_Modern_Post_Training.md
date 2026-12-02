@@ -440,19 +440,17 @@ Liger Kernel (a collection of Triton-based fused kernels for LLM training) added
 - **Memory efficiency:** Fused computation eliminates the need to materialize the full advantage tensor or the per-token probability ratios in GPU memory. Peak memory is reduced by ~40% compared to a naive PyTorch implementation.
 - **Integration:** Drop-in replacement for the GRPO loss in TRL, OpenRLHF, and custom training loops. Compatible with FSDP, DeepSpeed, and Megatron-Core.
 
-### 9.3 CISPO and SAPO loss types
+### 9.3 CISPO and SAPO policy updates
 
-Liger Kernel v0.7.0 also introduced two new preference optimization loss functions:
+Both methods operate on sampled rollouts. For a token $a$ in prefix $s$, record the rollout policy's probability and the current policy's probability. Form their ratio $r=\pi_\theta(a\mid s)/\pi_{\rm old}(a\mid s)$ and attach the sampled response's group-relative advantage $A$. Consider the token's coefficient on $\nabla\log\pi_\theta(a\mid s)$ before averaging.
 
-**CISPO (Clipped Importance Sampling Preference Optimization):**
-- Extends DPO with importance sampling corrections for off-policy data. When the training data was collected from a different policy than the current reference, standard DPO's implicit reward is biased.
-- CISPO clips the importance weight $\pi_\theta(y \mid x) / \pi_{\text{data}}(y \mid x)$ to a range $[1 - \epsilon_{\text{IS}}, 1 + \epsilon_{\text{IS}}]$, analogous to PPO's clipping but applied to the data-policy correction.
-- Enables training on mixed-quality preference data (e.g., combining human annotations with AI-generated preferences) without the bias from distribution shift.
+**CISPO clips a detached weight.** Clip $r$ between the configured bounds and stop gradients through the result. Use the clipped ratio as a multiplier on $A\log\pi_\theta(a\mid s)$. The log-probability still supplies a gradient for that sampled token, even when the ratio is above the cap. The MiniMax-M1 report tuned the upper bound and used token-level averaging across the group. Clipping trades some bias for control over large importance weights. [MiniMax-M1 §3.1, equations 4–5](https://arxiv.org/html/2506.13585v1#S3.SS1)
 
-**SAPO (Self-Adaptive Preference Optimization):**
-- Adapts the DPO margin $\beta$ per-example based on the confidence of the preference signal. Examples where the preferred response is only marginally better get a smaller $\beta$ (softer optimization); examples with clear preference get larger $\beta$.
-- The adaptation is based on the implicit reward margin: $\beta_{\text{adapt}} = \beta_{\text{base}} \cdot \sigma(|\hat{r}(y_w) - \hat{r}(y_l)|)$, where $\sigma$ is a monotonic scaling function.
-- Reduces overfitting on noisy preference data while maintaining strong signal from clear preferences.
+**SAPO changes the surrogate.** Put $4\sigma(\tau(r-1))/\tau$ in place of the linear ratio in the token objective and differentiate through it. Here $\sigma$ is the sigmoid and $\tau$ can differ for positive and negative advantages. With $p=\sigma(\tau(r-1))$, the resulting coefficient is $4p(1-p)rA$. It is $A$ at $r=1$, and deviations attenuate the derivative through the gate. The temperature controls how quickly that attenuation happens. [SAPO §3, equations 5–8](https://arxiv.org/html/2511.20347v2#S3)
+
+**Worked update.** Let $r=1.5$, $A=2$, and use illustrative clipping bounds of 0.8 and 1.2. For a positive advantage beyond the upper bound, the PPO-style clipped objective is flat, so its token coefficient is 0. CISPO uses $1.2\cdot2=2.4$. With SAPO and $\tau=4$, the sigmoid argument is $4(1.5-1)=2$. Thus $p\approx0.881$ and the token coefficient is about $4\cdot0.881\cdot0.119\cdot1.5\cdot2=1.26$. At $r=1$, all three coefficients are 2 for that advantage. These are local gradients for one token and exclude averaging, optimizer dynamics and any regularization.
+
+To compare the methods experimentally, keep the model, reward function, rollout budget, and update-to-rollout ratio fixed. Record task accuracy and the fraction of tokens outside the reference PPO clipping band alongside ratio distributions for positive and negative advantages. MiniMax-M1 Figure 2 studies AIME 2024 accuracy for a Qwen2.5-32B-base run under its own training setup. SAPO §5 reports controlled training and ablations for its own model and settings. [CISPO evaluation](https://arxiv.org/html/2506.13585v1#S3.SS1) · [SAPO evaluation](https://arxiv.org/html/2511.20347v2#S5)
 
 ### 9.4 Synthetic data for reasoning model distillation at scale
 
@@ -515,8 +513,8 @@ flowchart TD
 | SimPO | 1 | Pairwise prefs | Offline | Length-norm log-prob | No reference model | Memory-constrained |
 | ORPO | 1 | Pairwise prefs | Offline | Odds ratio | Unified SFT + alignment | Single-pass training |
 | GRPO | 2 | Prompts only | Online | Verifiable or RM | Group advantage, no critic | Reasoning RL |
-| CISPO | 2 | Pairwise prefs (mixed) | Offline | Implicit (IS-corrected) | Clipped importance sampling for off-policy data | Mixed-quality preference data |
-| SAPO | 2 | Pairwise prefs | Offline | Implicit (adaptive) | Per-example margin adaptation | Noisy preference data |
+| CISPO | G rollouts | Prompt + sampled outputs + rewards | Online RL with rollout reuse | Group-relative reward | Cap the detached token importance weight | Stabilize updates on reused rollouts |
+| SAPO | G rollouts | Prompt + sampled outputs + rewards | Online RL | Group-relative reward | Smoothly gate token updates in the policy ratio | Reduce sensitivity to hard clipping |
 
 ### 10.2 Performance comparison (AlpacaEval 2.0, 70B models)
 

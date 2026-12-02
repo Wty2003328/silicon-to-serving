@@ -48,7 +48,7 @@ MoE expert-parallel all-to-all. For a 16-expert MoE with 16 GPUs, each GPU sends
 
 **Q4.** *How does NVLink-C2C change long-context decode economics?*
 
-KV cache for 1M tokens at 70 B FP16 model with GQA = ~140 GB → exceeds B200's 192 GB HBM (after weights). Without C2C, swapping to host PCIe (64 GB/s) means each KV read costs 100× HBM time → decode collapses. With C2C (900 GB/s), KV bytes from Grace LPDDR cost ~10× HBM time but stays workable. Effective context length per GB200 superchip rises from ~512 K to ~4 M tokens.
+For 80 layers, eight KV heads, head dimension 128, and two-byte K and V, 1M tokens require about 328 GB of KV alone. A single 180 GB DGX B200 GPU holding 140 GB of BF16 weights has 40 GB left before runtime reserves. Host offload can add capacity, while the exposed transfer or remote-read bandwidth governs decode latency. Compute bytes on the critical path for the chosen platform and measured access pattern.
 
 **Q5.** *Why does Blackwell's FP4 throughput reach only ~70% in real benchmarks despite the 2× theoretical advantage?*
 
@@ -199,7 +199,7 @@ PTX is the forward-compatible interface contract — published so third-party to
 
 Achieved P = 2 TF; π = 4.5 PF. Way below peak ⇒ **suspected memory-bound**. To confirm, measure $Q$ (bytes moved). If $Q$ corresponds to ~0.25 TB/s of HBM (2 TF / 8 ridge ≈), and $\beta_{\text{HBM}} = 8$ TB/s, then BW utilization is only 3% → **neither bound** — kernel has issue/scheduling overhead. If $Q$ shows 7+ TB/s of HBM traffic → bw-bound, peak in this regime. Use Nsight Compute to get $Q$.
 
-**Q2.** *Compute decode tokens/sec for a 405B FP8 model on B200 with 192 GB HBM.*
+**Q2.** *Compute decode tokens/sec for a 405B FP8 model on a DGX B200 GPU with 180 GB HBM.*
 
 Weights = 405 GB → doesn't fit on one B200. Need 3+ B200 in TP. Tokens/sec per replica: $\beta / N\text{bytes} = 8 \text{ TB/s} / 405 \text{ GB} = 19.7$ tok/s. With TP=4 (one B200 holds ~100 GB of weights), each B200 reads ~100 GB/token but bandwidth scales: tokens/sec = 8 / 101 = ~79 tok/s. Per-replica throughput ~79 tok/s; at batch 64: 5 056 tok/s aggregate.
 
@@ -209,7 +209,7 @@ Prefill is compute-bound (AI = 8 192 ≫ ridge 562). Bandwidth is not the bottle
 
 **Q4.** *What's the AI of FlashAttention v2 forward on Hopper for $S = 4096$, $d = 128$?*
 
-FA-2 keeps Q, K, V, O in HBM; everything else in SMEM. Per-block: load $B_r d$ Q + $S d$ K + $S d$ V; compute attention. Across whole sequence: load $S d$ Q (1×), full K and V $S/B_r$ times. Total Q ≈ $3 S d$ bytes loaded, vs $W \approx 4 S^2 d$ FLOPs. AI ≈ $4 S^2 d / (3 S d \cdot 2) = 2 S / 3$ ≈ 2 730. Way above H100 ridge → compute-bound. Hence FA-2 hits 70%+ utilization on H100.
+Use 128 query rows per tile and FP16 Q/K/V/O. With 32 query tiles, charge 64 MiB for repeated K/V reads and 2 MiB for a single Q read and O write, excluding row statistics. The two dense matmuls do $4S^2d$ FLOPs. At $S=4096$ and $d=128$ this gives about 124 FLOPs/B under the no-cache assumption. L2 reuse can change the measured HBM bytes. [Tiling walkthrough](../L5_Kernels_and_Programming/05_FlashAttention_Deep_Dive.md#4-flashattention-v2--better-parallelism-and-work-division)
 
 **Q5.** *On Cerebras WSE-3 with ridge 6, why is utilization still not 100% on every kernel?*
 
