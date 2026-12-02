@@ -1,12 +1,21 @@
 # AI Infrastructure — Master Index
 
-> A senior-level technical notebook for AI infrastructure interviews and practice.
+> A technical notebook for learning how AI infrastructure works, from silicon to production serving.
 > Target roles: LLM inference/serving engineer, GPU kernel/CUDA engineer, distributed training/MLSys engineer.
-> Style: deep theory + proofs + worked examples + production-grade tradeoffs + 2025–2026 frontier coverage.
+> Study the mechanism, work through an example, and use measurements to judge when the technique helps.
 >
 > **66 content pages** organized in 9 layers (L0–L8) plus interview prep. The layers follow a strict bottom-up dependency chain: silicon physics up through inference serving.
 
 ---
+
+## Learn serving by walking through the methods
+
+Begin with [what the KV cache stores](L8_Inference_and_Serving/01_KV_Cache.md) and [how prefill and decode share a GPU](L8_Inference_and_Serving/03_Batching_and_Scheduling.md#1-the-two-phases-prefill-vs-decode). Then work through these examples in order.
+
+1. [CacheSched](L8_Inference_and_Serving/03_Batching_and_Scheduling.md#76-routing-a-prefix-across-gpu-and-host-memory-cachesched-sigops-atc-2026) · Pick a worker, compute how much host KV fits in one batch window, then predict the next batch when bandwidth drops.
+2. [Speculative sampling](L8_Inference_and_Serving/04_Speculative_Decoding.md#2-vanilla-speculative-decoding) · Derive how a large model can verify guesses while preserving its output distribution.
+3. [EAGLE-2](L8_Inference_and_Serving/04_Speculative_Decoding.md#54-eagle-2-dynamic-tree-drafting) and [EAGLE-3](L8_Inference_and_Serving/04_Speculative_Decoding.md#55-eagle-3-multi-layer-feature-fusion) · Rank a draft tree and follow the draft decoder's inputs through a rollout.
+4. [DFlash](L8_Inference_and_Serving/04_Speculative_Decoding.md#71-dflash-speculative-decoding) · Trace a parallel draft block through a rejection and use draft and verify times to predict the block-size tradeoff.
 
 ## November 2026 research updates
 
@@ -21,7 +30,7 @@
 
 ## How to Use This Notebook
 
-Each page is a standalone deep-dive on one topic. Pages are sequenced so that later pages assume the contents of earlier ones, but every page stands on its own for review. The style follows the rest of the notebook: "explain as if the reader is a senior engineer who needs the mechanism, the math, the numbers, and the tradeoffs — not a 101 summary."
+Use the reading paths to learn a stack in order or jump to a chapter when investigating a specific mechanism. Chapters link to prerequisites, worked problems, and production tradeoffs where available.
 
 Three layers of preparation are interwoven:
 
@@ -100,7 +109,7 @@ Three layers of preparation are interwoven:
 41. [KV Cache](L8_Inference_and_Serving/01_KV_Cache.md) — layout, memory math, PagedAttention, prefix caching, radix tree, offloading, KV cache quantization, NIXL/Mooncake transfer.
 42. [Modern KV Compression](L8_Inference_and_Serving/02_Modern_KV_Compression.md) — StreamingLLM, H2O, KIVI, SnapKV, Quest, MLA, NVFP4 KV cache.
 43. [Batching and Scheduling](L8_Inference_and_Serving/03_Batching_and_Scheduling.md) — continuous batching, chunked prefill, admission control, preemption.
-44. [Speculative Decoding](L8_Inference_and_Serving/04_Speculative_Decoding.md) — vanilla, self-speculation, Medusa, EAGLE/EAGLE-3 (with MLA), DFLASH pipelined drafting, suffix automaton decoding, adaptive speculative decoding V2, Gemma-4 MTP (multi-token prediction), acceptance rate math.
+44. [Speculative Decoding](L8_Inference_and_Serving/04_Speculative_Decoding.md) — exact verification, early exit, Medusa, EAGLE through EAGLE-3, DFlash block diffusion, suffix automaton drafting, adaptive speculation, and Gemma 4 assistants.
 45. [Prefill-Decode Disaggregation](L8_Inference_and_Serving/05_Prefill_Decode_Disaggregation.md) — motivation, architecture, transfer mechanics, NIXL transport, attention-FFN disaggregation, real benchmarks.
 46. [Long Context Engineering](L8_Inference_and_Serving/06_Long_Context_Engineering.md) — YaRN, LongRoPE, iRoPE, NSA, MoBA, ring attention (production), 1M–10M context.
 47. [Multimodal Inference](L8_Inference_and_Serving/07_Multimodal_Inference.md) — VLMs (Qwen-VL, InternVL, Llama-4 early-fusion), audio, video gen, unified models, multimodal E/P/D disaggregation.

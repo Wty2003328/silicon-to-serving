@@ -903,7 +903,7 @@ flowchart TB
     SPARSE --> LIGHT["Lightning Attention<br/>linear attention kernels"]
     SPARSE --> SWA["Sliding Window<br/>local attention kernels"]
 
-    SPEC --> DFLASH["DFLASH<br/>speculative decoding attention"]
+    SPEC --> DFLASH["DFlash<br/>parallel block drafter"]
     SPEC --> SUFFIX["Suffix Automaton<br/>TRT-LLM speculative"]
     SPEC --> EAGLE3["EAGLE-3 Dynamic Tree<br/>vLLM/SGLang/TRT-LLM"]
 ```
@@ -922,7 +922,7 @@ flowchart TB
 | Sliding window attn | Triton/CUTLASS | Multiple | Local window, ignore distant tokens |
 | MLA attention | CUTLASS custom | DeepSeek | Compressed KV with low-rank projection |
 | FlexAttention | PyTorch native | Meta | Flexible score-mod/mask-mod, compile-based |
-| DFLASH | CUDA | Research | Speculative decoding with draft-then-verify |
+| [DFlash](../L8_Inference_and_Serving/04_Speculative_Decoding.md#71-dflash-speculative-decoding) | Engine-dependent | Chen et al. | Block diffusion drafter with target-conditioned KV |
 | Suffix automaton spec | CUDA | TRT-LLM | Suffix-automaton-based draft token generation |
 | EAGLE-3 dynamic tree | CUDA/Triton | EAGLE team | Dynamic tree speculative decoding, production in vLLM/SGLang/TRT-LLM |
 
@@ -932,7 +932,7 @@ Speculative decoding has emerged as a critical inference acceleration technique,
 
 | Technique | Mechanism | Production status | Speedup |
 |---|---|---|---|
-| **DFLASH** | Speculative decoding with draft-then-verify attention; verifies multiple draft tokens in a single merged attention pass | Research / early adoption | 1.5-2.5x latency reduction |
+| [**DFlash**](../L8_Inference_and_Serving/04_Speculative_Decoding.md#71-dflash-speculative-decoding) | Predicts a masked block in one draft pass, then verifies the proposed sequence causally | Evaluated in SGLang and vLLM | See the worked comparison in §7.1 |
 | **Suffix automaton (TRT-LLM)** | Builds a suffix automaton from the prompt to generate high-quality draft tokens without a separate draft model | Production in TensorRT-LLM | 1.3-2.0x latency reduction |
 | **EAGLE-3 dynamic tree** | Learns a dynamic tree structure for draft tokens, verifying multiple tree paths in one attention pass | Production in vLLM, SGLang, TRT-LLM | 2.0-3.5x latency reduction |
 

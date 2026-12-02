@@ -8,7 +8,7 @@
 
 Decode-phase inference for large language models is memory-bandwidth-bound: every step reads the full weight matrix from HBM whether the model emits one token or scores ten. Speculative decoding exploits this slack by guessing several future tokens cheaply, then verifying them in a single target-model forward pass that costs essentially the same as a normal decode step. Every accepted token is pure throughput gain. The method delivers $1.5$--$4\times$ wall-clock speedup with no retraining, no hardware changes, and --- when implemented correctly --- no change to the output distribution.
 
-This page derives the algorithm from scratch, proves distributional equivalence, works through the acceptance-rate and speedup math, and covers every major variant in production use as of 2025--2026: vanilla speculative decoding, self-speculation via early exit, Medusa multi-token heads, EAGLE feature-level drafting, n-gram/lookahead methods, DFLASH pipelined drafting, suffix automaton decoding, native MTP heads (Gemma 4), EAGLE-3 with MLA adaptation, and adaptive speculative decoding. A comparison table at the end summarizes the tradeoffs.
+This page derives speculative sampling and its speedup model. Follow the verification rule first, then work through the EAGLE and DFlash drafters to see where they get their proposals, what the target verifies, and when the extra work pays off.
 
 ---
 
@@ -57,7 +57,7 @@ flowchart TD
     CAND --> VERIFY["Target model p<br/>single forward pass<br/>scores all γ+1 positions"]
     VERIFY --> ACCEPT{"Rejection sampling<br/>for each position"}
     ACCEPT -->|Accept all + bonus| EMIT_ALL["Emit γ+1 tokens"]
-    ACCEPT -->|Reject at position i| EMIT_PARTIAL["Emit i tokens +<br/>residual correction token"]
+    ACCEPT -->|Reject at position i| EMIT_PARTIAL["Emit i-1 accepted tokens<br/>plus one correction"]
 ```
 
 **Pseudocode:**
@@ -67,7 +67,8 @@ Input: context, draft model q, target model p, draft length γ
 
 # Phase 1: Draft
 for i = 1 to γ:
-    x_i ~ q(· | context, x_1, ..., x_{i-1})
+    q_i = q(· | context, x_1, ..., x_{i-1})
+    x_i ~ q_i
 
 # Phase 2: Verify (single target forward pass)
 p_1, ..., p_γ, p_{γ+1} = target_forward(context, x_1, ..., x_γ)
@@ -75,11 +76,11 @@ p_1, ..., p_γ, p_{γ+1} = target_forward(context, x_1, ..., x_γ)
 # p_{γ+1} is the distribution conditioned on all γ candidates
 
 # Phase 3: Rejection sampling
-n = 0
+# Sample from the residual at the first rejection.
 for i = 1 to γ:
     r ~ Uniform(0, 1)
     if r < min(1, p_i(x_i) / q_i(x_i)):
-        accept x_i; n = i
+        accept x_i
     else:
         # Rejection: sample correction from residual distribution
         x' ~ Normalize(max(0, p_i - q_i))
@@ -101,7 +102,7 @@ Key invariant: the output is always at least 1 token (the correction or bonus) a
 
 **Acceptance branch.** The probability of outputting $x$ via acceptance:
 
-$$\Pr[\text{output } x \mid \text{accept}] = q(x) \cdot \min\!\left(1,\; \frac{p(x)}{q(x)}\right) = \min\bigl(q(x),\; p(x)\bigr)$$
+$$\Pr[X=x,\ \text{accept}] = q(x) \cdot \min\!\left(1,\; \frac{p(x)}{q(x)}\right) = \min\bigl(q(x),\; p(x)\bigr)$$
 
 **Total acceptance rate.** Summing over all tokens:
 
@@ -115,7 +116,9 @@ $$r(x) = \frac{(p(x) - q(x))_{+}}{\sum_{v}(p(v) - q(v))_{+}} = \frac{(p(x) - q(x
 
 $$\Pr[\text{output } x] = \min(q(x), p(x)) + (p(x) - q(x))_{+} = p(x) \quad\checkmark$$
 
-The output distribution is exactly $p$. Distributional equivalence is preserved position-by-position, hence across the full sequence. $\square$
+The output distribution is exactly $p$. Apply this argument conditional on the verified prefix at each position to recover the target's joint sequence distribution. $\square$
+
+**Trace a draw.** Let the vocabulary be `{A, B}`, with $q=(0.8,0.2)$ and $p=(0.5,0.5)$. A proposed `A` is accepted with probability $0.5/0.8$. A proposed `B` is always accepted. The acceptance branch contributes $0.5$ to `A` and $0.2$ to `B`. The residual assigns all its mass to `B`, so the remaining $0.3$ of the outcomes are corrections to `B`. The verifier emits each token with probability $0.5$.
 
 ### 2.3 Acceptance Rate Derivation
 
@@ -127,13 +130,15 @@ For a draft of length $\gamma$, the expected number of tokens emitted per step i
 
 $$\mathbb{E}[\text{tokens}] = \sum_{i=0}^{\gamma} \Pr[\text{first } i \text{ tokens accepted}] = \sum_{i=0}^{\gamma} \prod_{j=1}^{i} \alpha_j$$
 
-When all positions share a common acceptance rate $\alpha$ (identical draft quality at every position):
+Let $\alpha_j$ be the acceptance probability at position $j$ conditional on the preceding guesses being accepted. When those conditional rates all equal $\alpha$ and the output has room for all $\gamma+1$ tokens, the sum becomes:
 
 $$\boxed{\mathbb{E}[\text{tokens}] = \frac{1 - \alpha^{\gamma+1}}{1 - \alpha}}$$
 
+At $\alpha=1$, the limiting value is $\gamma+1$.
+
 **Worked examples:**
 
-| $\alpha$ | $\gamma$ | $\mathbb{E}[\text{tokens}]$ | Effective speedup (ignoring draft cost) |
+| $\alpha$ | $\gamma$ | $\mathbb{E}[\text{tokens}]$ | Speedup if one cycle costs one baseline step |
 |----------|----------|------------------------------|----------------------------------------|
 | 0.90 | 4 | $\frac{1 - 0.9^5}{0.1} = 4.10$ | $4.10\times$ |
 | 0.80 | 5 | $\frac{1 - 0.8^6}{0.2} = 3.69$ | $3.69\times$ |
@@ -291,88 +296,43 @@ The fundamental limitation is that independent heads cannot model inter-token de
 
 ---
 
-## 5. EAGLE: Feature-Level Drafting
+## 5. EAGLE: From Feature Prediction to Token Prediction
 
-EAGLE (Extrapolation Algorithm for Greater Language-model Efficiency) drafts at the **feature level** rather than the token level. Instead of predicting tokens directly, it predicts the target model's hidden states autoregressively, then decodes them into tokens using the shared LM head.
+EAGLE starts from intermediate state that the target model has already computed. Its variants change two separate decisions: what the drafter learns to predict and how it spends its candidate budget. The target still determines which tokens become output.
 
 ### 5.1 Architecture
 
-```mermaid
-%%{init: {"flowchart": {"defaultRenderer": "elk", "nodeSpacing": 60, "rankSpacing": 60, "htmlLabels": false}}}%%
-flowchart TD
-    HT["h_t = target hidden state<br/>at position t"] --> FC["Feature-level<br/>context <br/>(h_{t-1}, h_t, emb_t)"]
-    FC --> D0["Draft layer 0:<br/>f(h_t) → ĥ_{t+1}"]
-    D0 --> DEC0["LM head(ĥ_{t+1}) → x̂_{t+1}"]
-    DEC0 --> EMB0["Embed(x̂_{t+1})"]
-    EMB0 --> D1["Draft layer 1:<br/>f(ĥ_{t+1}, emb) → ĥ_{t+2}"]
-    D1 --> DEC1["LM head(ĥ_{t+2}) → x̂_{t+2}"]
-    DEC1 --> EMB1["Embed(x̂_{t+2})"]
-    EMB1 --> D2["Draft layer 2:<br/>f(ĥ_{t+2}, emb) → ĥ_{t+3}"]
+Let $h_t$ be the target feature just before the final vocabulary projection at position $t$. The target LM head uses $h_t$ to produce a distribution and samples $x_{t+1}$. EAGLE feeds the feature history through position $t$ and the token history shifted one position forward, including $x_{t+1}$, to a small draft decoder. It predicts the next feature $\hat h_{t+1}$. Running the target's LM head on $\hat h_{t+1}$ gives a draft distribution for $x_{t+2}$. Feed the predicted feature and sampled token back into the drafter to continue. [EAGLE §3.1 and Figure 5](https://arxiv.org/html/2401.15077#S3.SS1)
 
-    D0 -.->|Autoregressive| D1
-    D1 -.->|Autoregressive| D2
+```text
+target feature at t + embedding of sampled token at t+1
+    → draft decoder → estimated feature at t+1
+    → target LM head → draft distribution for token at t+2
 ```
 
-The draft head is a lightweight transformer block (1--2 layers, hidden dimension $D$) that takes as input:
+### 5.2 Why feed the sampled token?
 
-1. The target model's last-layer hidden state $h_t$.
-2. The token embedding of the most recent draft token.
-3. (EAGLE-2/3) Confidence scores or multi-layer features.
-
-It autoregressively predicts hidden states $\hat{h}_{t+1}, \hat{h}_{t+2}, \ldots$, each decoded into a token via the target's existing unembedding matrix $W_{\text{emb}}^T$. Sharing the LM head is critical: the draft and target use the same final projection, so draft logits are naturally calibrated.
-
-### 5.2 Why Feature-Level Drafting Is Better
-
-Token-level drafters (including Medusa) suffer from **cascading error**: a wrong draft token feeds into the next step, compounding the mistake. Feature-level drafting mitigates this because:
-
-1. **Hidden states carry richer information** than discrete tokens. Two different tokens can have similar hidden states if they are semantically close; the draft head can exploit this continuity. A hidden state $\hat{h}_{t+1}$ that is "close" to the true $h_{t+1}$ in $L_2$ distance can still produce a correct or near-correct token via the shared LM head.
-2. **The autoregressive draft head conditions on features, not tokens.** Even if token $\hat{x}_{t+1}$ is wrong, $\hat{h}_{t+1}$ may still be close to the true hidden state, so subsequent predictions stay on track. The error does not compound as severely because the feature space is continuous -- a small perturbation in $\hat{h}$ produces a small perturbation in the output distribution, unlike a wrong discrete token which completely misroutes the next step.
-3. **Shared LM head provides exact calibration.** The draft logits come from the same projection the target uses, reducing the $p/q$ distribution gap. The KL divergence $D_{\text{KL}}(p \| q)$ is inherently lower when both distributions are produced by the same unembedding matrix.
-4. **Error recovery in feature space.** The draft head is trained to predict $\hat{h}_{t+1}$ given $(\hat{h}_t, \text{embed}(\hat{x}_{t+1}))$. If $\hat{x}_{t+1}$ is wrong, the embedding $\text{embed}(\hat{x}_{t+1})$ is still a valid input to the draft head (it is a real token embedding), and the draft head has been trained on noisy inputs during training. This makes the draft head robust to occasional token-level mistakes.
-
-**Quantitative advantage.** The acceptance rate for EAGLE is typically $0.85$--$0.92$ vs. $0.70$--$0.85$ for Medusa, because the feature-level draft distribution $q$ is closer to the target $p$ in total variation distance. The reduction in $\|p - q\|_1$ directly translates to higher acceptance per position:
-
-$$\alpha_{\text{EAGLE}} - \alpha_{\text{Medusa}} \approx 0.10\text{--}0.15$$
-
-Over $\gamma = 5$ draft tokens, this yields $\mathbb{E}[\text{tokens}]_{\text{EAGLE}} \approx 4.5$ vs. $\mathbb{E}[\text{tokens}]_{\text{Medusa}} \approx 3.5$, a $28\%$ improvement in tokens per step.
+Imagine the prefix `return` leads the target to sample either `true` or `false`. The feature at `return` is identical before either draw. The next feature depends on the result. Giving the drafter the actual draw lets it learn the continuation for that branch. Sharing the LM head still leaves a gap between draft and target logits whenever their input features differ. The acceptance relation in §2.3 connects that gap to performance, while §2.2 explains the verifier's guarantee.
 
 ### 5.3 EAGLE training
 
-The draft head is a lightweight transformer (1--2 layers, hidden dimension $D$) trained jointly with the base model:
-
-1. **Input features**: at each training step, collect $(h_t, \text{embed}(x_{t+1}))$ from the target model's forward pass. The draft head takes the concatenation $[h_t; \text{embed}(x_{t+1})]$ as input.
-2. **Target**: the target model's hidden state at position $t+1$: $h_{t+1}$.
-3. **Loss**: MSE loss on the predicted hidden state: $\mathcal{L} = \|f(h_t, \text{embed}(x_{t+1})) - h_{t+1}\|_2^2$.
-4. **Autoregressive rollout during training**: to simulate inference conditions, the draft head's own predictions are used as input during a fraction of training steps (scheduled sampling). This trains the head to be robust to its own prediction errors.
-5. **Training cost**: 1K--3K steps on representative data, using the base model as a frozen feature extractor. The draft head has $\sim 2\%$ additional parameters.
+Run a frozen target over training sequences and collect its tokens and pre-head features. Supervise the draft decoder with Smooth L1 on the next feature and cross-entropy against the target's token distribution after that feature. The paper perturbs training features to make the decoder more robust to using its own estimated features at inference. [EAGLE §3.2](https://arxiv.org/html/2401.15077#S3.SS2)
 
 ### 5.4 EAGLE-2: Dynamic Tree Drafting
 
-EAGLE-2 adds **adaptive tree expansion**. Instead of drafting a fixed-length sequence, the draft head produces a tree whose shape depends on per-position confidence:
+EAGLE-2 changes which paths to draft and verify. Reaching a candidate requires accepting every token on the path from the root. Estimate its path score by multiplying its draft probability by its parent's score, starting at 1. At each depth, expand the top-$k$ nodes of the newest level, then rerank candidates across all depths and keep the top $m$ for verification. Prefer shallower nodes on ties so parents stay in the selected tree. The target uses a tree mask so a candidate can see its ancestry and shared prefix. [EAGLE-2 §4 and Figure 7](https://arxiv.org/html/2406.16858v2#S4)
 
-1. Score each draft token's confidence: $c_i = \max_{x} q_i(x)$.
-2. High-confidence branches ($c_i > \tau_{\text{high}}$) are expanded further.
-3. Low-confidence branches ($c_i < \tau_{\text{low}}$) are pruned.
-4. The resulting tree is verified in one forward pass using tree attention.
-
-The dynamic tree hedges against uncertainty: it allocates verification budget where the draft is confident (likely to accept long prefixes) and avoids wasting compute on unlikely paths. The tree-building strategy uses a priority queue: start with the top-$k$ candidates at position $t+1$, expand the highest-confidence leaf node, repeat until the tree reaches a maximum size $T$ (typically 40--80 nodes). This is a best-first search in confidence space.
+**Trace the budget.** A root child with confidence 0.70 has a child with confidence 0.50. A sibling of the root child has confidence 0.30 and a child with confidence 0.99. The two leaf scores are $0.70\cdot0.50=0.35$ and $0.30\cdot0.99=0.297$. If both branches have been expanded and the verifier can take three nodes, it keeps the two root children and the 0.35 leaf. The 0.99 edge is locally strong, but its parent is less likely to survive verification. These scores rank candidates. Actual acceptance still depends on the target.
 
 ### 5.5 EAGLE-3: Multi-Layer Feature Fusion
 
-EAGLE-3 fuses hidden states from multiple target model layers via a cross-layer attention mechanism. The intuition is that lower layers capture syntactic patterns while higher layers capture semantic content; combining them produces richer draft features. Reported acceptance rates: $0.88$--$0.95$.
+EAGLE-3 drops the loss that forces the draft vector to resemble the next target feature. It trains for token prediction and uses the draft vector as recurrent state. For a verified position, concatenate hidden states from low, middle and high target layers and project from width $3d$ to $d$. Combine that fused feature with the embedding of the next sampled token, project again and run one draft decoder layer. The target LM head turns the resulting vector into draft logits.
 
-**Production status (2025).** EAGLE-3 is now production-ready across all three major inference frameworks: **vLLM**, **SGLang**, and **TensorRT-LLM (TRT-LLM)**. All three frameworks expose EAGLE-3 as a configurable speculative decoding backend, with the draft head loaded alongside the target model and tree verification handled natively. This makes EAGLE-3 the most widely deployed feature-level drafting method in production serving as of 2025.
+The next draft step reaches a position the target has yet to process. Feed back the previous draft vector instead of a target feature for that position. During training, unroll this feedback too. Each simulated continuation can attend to its own ancestors and original prefix. Training on those inputs lets the decoder learn to use its own states. [EAGLE-3 §3, Figures 5–6](https://arxiv.org/html/2503.01840v1#S3)
 
-### 5.6 Properties
+### 5.6 What to measure
 
-| Property | Value |
-|----------|-------|
-| Extra parameters | $\sim 2\%$ of base model (1--2 layer draft transformer) |
-| Draft cost | Low (1--2 layer forward pass, autoregressive for $\gamma$ steps) |
-| Acceptance rate | $0.85$--$0.95$ (feature-level + shared LM head) |
-| Distributional exactness | Yes, when combined with rejection sampling |
-| Training overhead | Fine-tuning draft head for 1K--3K steps |
-| Typical speedup | $3.0$--$4.0\times$ on chat benchmarks |
+At the same target and candidate budget, record how many draft tokens survive at each position, how many new tokens the target commits per verification, and how much time the drafter and verifier each spend. Compare at the same sampling settings and sweep batch size. EAGLE-3 Table 1 reports a mean 4.44× speedup over autoregressive decoding for Llama-3.1-8B at temperature 0 across five tasks. The corresponding EAGLE-2 value is 3.23× on that setup. Section 4.3 measures throughput separately across batch sizes. [EAGLE-3 §4 and Table 1](https://arxiv.org/html/2503.01840v1#S4)
 
 ---
 
@@ -399,18 +359,53 @@ Lookahead decoding generalizes PLD by maintaining a pool of candidate $n$-gram c
 
 ---
 
-## 7. Newer Methods (2025)
+## 7. Additional Drafting Methods
 
-### 7.1 DFLASH Speculative Decoding
+### 7.1 DFlash Speculative Decoding
 
-DFLASH is a speculative decoding method that appeared simultaneously in **SGLang v0.5.12** and **TRT-LLM v1.3.0** (2025). The core idea is to decouple the draft model's flash-attention computation from the target model's verification pass, allowing the draft to run asynchronously with overlapping memory accesses.
+An autoregressive drafter must run again to produce each successive draft position. DFlash replaces those serial draft passes with a small diffusion-style decoder trained to fill a masked block in one pass. The target model still verifies the proposed sequence. [Chen et al., DFlash §§3–4](https://arxiv.org/html/2602.06036v2#S3)
 
-Key characteristics:
-- **Asynchronous draft generation.** The draft model begins generating candidates for step $t+1$ while the target model is still verifying candidates for step $t$. This pipelining hides most of the draft latency.
-- **Flash-attention integration.** The draft model uses a specialized flash-attention kernel that is optimized for single-token (decode-phase) inputs, reducing the fixed overhead of launching attention for each draft step.
-- **Framework support.** Available in SGLang v0.5.12+ and TRT-LLM v1.3.0+, with similar API surface to vanilla speculative decoding.
+#### One drafting and verification cycle
 
-DFLASH targets the regime where a draft model from the same family is available (e.g., Llama-3.1-8B drafting for Llama-3.1-70B). Reported speedups: $2.0$--$3.0\times$ on chat benchmarks with acceptance rates of $0.65$--$0.80$.
+1. **Build conditioning from the target.** During prefill and verification, collect hidden states from selected target layers for the retained context. Concatenate and project them. Each draft layer projects those features to its own keys and values. Store those projections in the drafter's KV cache and extend them with verified context.
+2. **Fill a block.** The input is a target-produced anchor followed by $b-1$ mask tokens. The masked positions attend to the prefix's injected KV and to each other within the block. One forward pass produces a candidate for each masked position. Every candidate sees the other masked positions as inputs before any proposed token is filled in.
+3. **Verify causally and commit.** The target scores the anchor and proposed sequence in a causal forward pass. A greedy verifier keeps the matching prefix until the first disagreement, then emits its own token there. If all guesses match, it emits one bonus token. Retain target KV through the accepted prefix and discard KV computed after the divergence. The target's correction or bonus is the next anchor. [DFlash §4.1, Figure 2 and Appendix A.3](https://arxiv.org/html/2602.06036v2#S4.SS1) · [Reference implementation](https://github.com/z-lab/DFlash)
+
+**Trace a block.** Suppose the target already emitted the anchor `=`. The drafter fills `[=, MASK, MASK, MASK]` as `[=, 2, +, 3]`. Starting from the verified prefix ending in `=`, the target chooses `2`, then `×` after `2`. The cycle emits `2 ×`. The proposal `3` was scored under a different prefix containing `+`, so its score and computed KV are discarded. The next draft starts at `×`. The anchor `=` was counted in the previous cycle.
+
+```python
+def commit_greedy_block(draft, target_next):
+    """Use target argmaxes for each draft prefix, including the full draft."""
+    if len(target_next) != len(draft) + 1:
+        raise ValueError("expected one target token per prefix")
+    for index, token in enumerate(draft):
+        if token != target_next[index]:
+            return target_next[: index + 1]
+    return target_next
+
+
+assert commit_greedy_block(["2", "+", "3"], ["2", "×", "4", "."]) == ["2", "×"]
+assert commit_greedy_block(["2", "+", "3"], ["2", "+", "3", "."]) == ["2", "+", "3", "."]
+```
+
+This trace assumes greedy decoding without an end-of-sequence token. Stochastic decoding requires a verifier that preserves the target sampling distribution. The rejection rule in §2.1 applies when supplied with the actual conditional proposal probabilities. The target's causal visibility is essential in both cases.
+
+#### Train for the prefix that will survive
+
+Run a frozen target over a clean prompt and response. Sample anchor positions in the response, mask the positions after each anchor and train the drafter on the missing response tokens. The training mask lets each block see target features for its earlier context and positions within its own block. It hides later ground truth and other draft blocks. Weight the cross-entropy toward early draft positions, since an early rejection discards the entire remainder. [DFlash §4.2, Figure 4 and Equation 4](https://arxiv.org/html/2602.06036v2#S4.SS2)
+
+#### When a larger block pays off
+
+Away from end-of-sequence, a cycle with average committed length $\tau$ takes approximately $(T_{\mathrm{draft}}+T_{\mathrm{verify}})/\tau$ time per output token. An illustrative 5 ms cycle committing four tokens on average costs 1.25 ms/token. A wider block with a 7 ms cycle and five committed tokens costs 1.4 ms/token. The larger block increases accepted work and still slows generation.
+
+In the authors' SGLang benchmark on a single B200 with the FA4 backend and Spec-v2 scheduling overlap enabled, Qwen3-8B on MATH-500 gains 5.1× output throughput over autoregressive decoding at concurrency 1 and 2.8× at concurrency 32. The serving configuration matters when interpreting these results. To evaluate a different workload, hold target, backend and sampling settings fixed, then sweep block size and concurrency. Record committed length, draft time, verification time, throughput and latency together. [DFlash §5.3 and Table 3](https://arxiv.org/html/2602.06036v2#S5.SS3)
+
+<details>
+<summary>Exercise · Predict the output when the first guess already disagrees</summary>
+
+If the target chooses `1` where the drafter guesses `2`, emit `1` and discard the rest of the proposal. KV for the old anchor remains available. The next cycle starts at `1` and has no accepted draft tokens from this block.
+
+</details>
 
 ### 7.2 Suffix Automaton Speculative Decoding
 
@@ -440,30 +435,15 @@ DFLASH targets the regime where a draft model from the same family is available 
 
 The adaptive mechanism maintains the speedup of speculative decoding across varying workload conditions (different prompt lengths, temperatures, and domain shifts) without manual tuning.
 
-### 7.4 Gemma 4 MTP: Native Multi-Token Prediction
+### 7.4 Gemma 4 MTP: Shared-KV Assistant
 
-**Gemma 4** (Google DeepMind, 2025) introduces **native multi-token prediction (MTP) heads** built into the model architecture during pretraining. Unlike Medusa or EAGLE (which are post-hoc additions), Gemma 4's MTP heads are co-trained from the start:
-
-- The model has $N$ auxiliary prediction heads (typically $N = 4$--$6$) that predict tokens at positions $t+2, t+3, \ldots, t+N+1$ in parallel with the main LM head predicting $t+1$.
-- The heads share the transformer backbone but have separate output projections with learned positional offsets.
-- During pretraining, all heads are trained jointly with a combined loss.
-
-**Inference usage.** The MTP heads provide "free" draft tokens at every decode step --- no separate draft model or additional forward pass needed. The candidates are verified using standard rejection sampling.
-
-**Quality benefit.** Because the heads are trained jointly, the inter-token dependencies are better modeled than in post-hoc approaches. Google reports that MTP pretraining also improves the main head's quality (the auxiliary loss acts as a regularizer), a beneficial side effect also observed in DeepSeek-V3.
+Load a Gemma 4 target and the matching `-assistant` checkpoint. The assistant projects the last token's embedding and hidden activation into its smaller hidden space. It uses cross-attention over the target's existing KV cache, which lets it skip its own prompt prefill. Within a draft round it uses the last candidate as input to predict the next one autoregressively. The target scores the candidate sequence together in one causal pass. Each round therefore saves target passes only when enough guesses survive to pay for the assistant and verification. [Google's Gemma 4 MTP guide](https://gemma.ai/get-started/capabilities/mtp/) · [Transformers assistant architecture](https://huggingface.co/docs/transformers/v5.9.0/model_doc/gemma4_assistant)
 
 ### 7.5 Kimi K2.5 EAGLE-3 with MLA
 
-**Kimi K2.5** (Moonshot AI, 2025) combines EAGLE-3 speculative decoding with **Multi-head Latent Attention (MLA)**, the attention mechanism introduced by DeepSeek that compresses key-value projections into a low-rank latent space.
+When pairing an EAGLE-3 drafter with an MLA target, track two representations. The target layer exposes hidden activations for feature conditioning. Its attention kernel separately stores a compressed KV representation for future reads. The attention cache layout and the drafter's feature interface are distinct choices.
 
-The challenge of adapting EAGLE-3 to MLA models is that EAGLE-3's feature-level drafting relies on the target model's hidden states as input to the draft head. In MLA models, the hidden states are projected into a low-rank latent space before attention, and the draft head must operate in this latent representation rather than the full hidden state.
-
-**Adaptations:**
-1. The draft head operates on the **latent representation** $c_t$ (the compressed KV projection) rather than the full hidden state $h_t$.
-2. A lightweight projection layer maps the latent representation back to the draft head's input space.
-3. The shared LM head remains unchanged --- only the draft head's feature extraction pathway is modified.
-
-Reported speedups for Kimi K2.5 (a large MoE model with MLA): $2.5$--$3.5\times$ on chat benchmarks, demonstrating that feature-level drafting remains effective even in the compressed-attention regime.
+For a concrete deployment, vLLM tested `moonshotai/Kimi-K2.5` with the companion `lightseekorg/kimi-k2.5-eagle3-mla` checkpoint. Its GSM8K run goes from 324 tok/s without speculation to 677 tok/s at three draft tokens, with a mean accepted length of 3.40 tokens per cycle under that experiment's definition. Consult the published setup before comparing this run to a different backend or workload. [vLLM's Kimi K2.5 experiment](https://vllm-project.github.io/2026/08/23/speculative-decoding-amd-gpus.html#moonshotaikimi-k25--eagle-3--gsm8k) · [Companion checkpoint](https://huggingface.co/lightseekorg/kimi-k2.5-eagle3-mla)
 
 ---
 
@@ -575,23 +555,23 @@ If the draft proposes grammar-illegal tokens, the verifier will reject them, but
 | **Vanilla (separate draft)** | Smaller model from same family | Low ($T_q \approx 0.1 T_p$) | $0.60$--$0.80$ | Yes | 0 (separate weights) | $1.8$--$2.5\times$ | $2.0$--$2.8\times$ | None |
 | **Early exit** | Intermediate target layers | Medium ($\sim L_{\text{exit}}/L$ of $T_p$) | $0.50$--$0.70$ | Yes | Tiny (exit classifier) | $1.3$--$1.8\times$ | $1.4$--$2.0\times$ | Exit head calibration |
 | **Medusa** | Parallel prediction heads | Very low | $0.70$--$0.85$ | Approximate | $\sim 5\%$ | $2.0$--$2.8\times$ | $2.2$--$3.0\times$ | 1K--5K steps |
-| **EAGLE / EAGLE-2** | Feature-level autoregressive draft | Low (1--2 layers) | $0.85$--$0.92$ | Yes (w/ rejection) | $\sim 2\%$ | $2.8$--$3.5\times$ | $3.0$--$3.8\times$ | 1K--3K steps |
-| **EAGLE-3** | Multi-layer feature fusion | Low--medium | $0.88$--$0.95$ | Yes (w/ rejection) | $\sim 3\%$ | $3.2$--$4.0\times$ | $3.5$--$4.2\times$ | 2K--5K steps |
-| **EAGLE-3 w/ MLA** | Feature-level draft in latent space | Low--medium | $0.82$--$0.90$ | Yes (w/ rejection) | $\sim 3\%$ | $2.5$--$3.5\times$ | $2.8$--$3.5\times$ | 2K--5K steps + MLA adaptation |
+| **EAGLE / EAGLE-2** | Feature prediction with draft trees | Sequential by tree depth | Workload-dependent | With exact verification | Trained drafter | See §5 | See §5 | Drafter training |
+| **EAGLE-3** | Token prediction using fused target features and draft state | Sequential by tree depth | Workload-dependent | With exact verification | Trained drafter | See §5.6 | See §5.6 | Drafter training with rollouts |
+| **EAGLE-3 w/ MLA** | EAGLE-3 with a compatible MLA target and drafter | Implementation-dependent | See §7.5 | With exact verification | Companion checkpoint | Workload-dependent | Workload-dependent | Compatible drafter |
 | **N-gram / Lookahead** | Hash-table lookup | $\approx 0$ | $0.30$--$0.60$ | Yes | 0 | $1.3$--$2.0\times$ | $1.8$--$2.8\times$ | None |
 | **Suffix automaton** | Suffix automaton DAWG lookup | $\approx 0$ | $0.40$--$0.65$ | Yes | 0 | $1.4$--$2.2\times$ | $2.0$--$3.0\times$ | None |
-| **DFLASH** | Async draft model + flash-attn | Low ($T_q \approx 0.1 T_p$, pipelined) | $0.65$--$0.80$ | Yes | 0 (separate weights) | $2.0$--$3.0\times$ | $2.2$--$3.2\times$ | None |
+| **DFlash** | Parallel masked-block prediction with target-conditioned KV | One draft pass per block | Workload-dependent | With exact verification | Trained diffusion drafter | See §7.1 | See §7.1 | Drafter training |
 | **Multi-token pred (DeepSeek-V3)** | Co-trained auxiliary heads | Very low | $0.70$--$0.85$ | Approximate | $\sim 8\%$ | $1.6$--$1.9\times$ | $1.8$--$2.2\times$ | During pretraining |
-| **Gemma 4 MTP** | Co-trained native MTP heads | Very low | $0.70$--$0.85$ | Approximate | $\sim 5\%$ | $1.6$--$2.0\times$ | $1.8$--$2.3\times$ | During pretraining |
+| **Gemma 4 MTP** | Autoregressive assistant using target KV | Sequential within a round | Workload-dependent | With exact verification | Companion checkpoint | Workload-dependent | Workload-dependent | Use matching assistant |
 | **Adaptive V2** | Dynamic draft params + model selection | Varies (adaptive) | Varies (targeted) | Yes | 0 (uses existing draft models) | Varies (up to $3.0\times$) | Varies (up to $3.5\times$) | None |
 
 **Selection guide:**
 
-- **Maximum speedup, willing to fine-tune:** EAGLE-2 or EAGLE-3 (now production in vLLM, SGLang, TRT-LLM).
-- **No fine-tuning, same-family model available:** Vanilla with a smaller sibling, or DFLASH for pipelined draft generation.
+- **Compatible trained drafter available** — compare EAGLE-3 and DFlash at the same target, backend, output budget and concurrency.
+- **Smaller compatible model already available** — use it as a separate-model drafter and measure draft time as well as acceptance.
 - **Repetitive workloads (code, templated output):** N-gram / Lookahead decoding, or suffix automaton for variable-length pattern matching.
 - **Constrained deployment (one model, no extra weights):** Early exit or Medusa.
-- **Training from scratch:** Multi-token prediction heads baked into the model (DeepSeek-V3 style), or native MTP heads (Gemma 4 style).
+- **Auxiliary prediction trained with the target** — see DeepSeek-V3 MTP. For Gemma 4, load the target's companion assistant.
 - **MLA-based models (DeepSeek, Kimi):** EAGLE-3 w/ MLA adaptation.
 - **Variable workloads, mixed domains:** Adaptive V2 for automatic parameter tuning.
 
@@ -639,7 +619,7 @@ Alert if effective TPOT exceeds baseline for more than a few minutes. This indic
 | Output per verify step | **1 … γ+1** tokens (≥1 guaranteed by bonus/correction) | never slower than baseline in tokens |
 | Typical draft length γ | 4–5 | longer γ helps only if α is high |
 | Medusa | ~5% extra params, 1K–5K steps, α 0.70–0.85 → 2.0–2.8× | cheap heads, approximate |
-| EAGLE | ~2% extra params, 1K–3K steps, feature-level draft | higher α than Medusa |
+| EAGLE-2 | Candidate score = product of draft probabilities along its path | A late token can be committed only if its ancestors survive |
 | Same-family draft model | α 0.65–0.80 → **2.0–3.0×** on chat | needs a small sibling model |
 | Acceptance-rate floor to win | α high enough that accepted > draft+verify overhead | low α can be *slower* than baseline |
 | Where it fails | structured/grammar tasks if draft ignores the FSM → α≈0 | share the grammar between draft & verify |
@@ -651,15 +631,16 @@ Alert if effective TPOT exceeds baseline for more than a few minutes. This indic
 - Leviathan et al., "Fast Inference from Transformers via Speculative Decoding" (ICML 2023).
 - Chen et al., "Accelerating Large Language Model Decoding with Speculative Sampling" (arXiv 2023).
 - Cai et al., "Medusa: Simple LLM Inference Acceleration Framework with Multiple Decoding Heads" (ICML 2024).
-- Li et al., "EAGLE: Speculative Sampling Requires Rethinking Feature Uncertainty" (ICML 2024).
-- Li et al., "EAGLE-2: Faster Inference of Language Models with Dynamic Draft Trees" (arXiv 2024).
+- [Li et al., EAGLE](https://arxiv.org/abs/2401.15077) (ICML 2024).
+- [Li et al., EAGLE-2](https://arxiv.org/abs/2406.16858) (2024).
 - Fu et al., "Break the Sequential Dependency of LLM Inference Using Lookahead Decoding" (arXiv 2024).
 - DeepSeek-AI, "DeepSeek-V3 Technical Report" (arXiv 2024) --- multi-token prediction.
 - Spectral et al., "Prompt Lookup Decoding" (blog, 2024).
-- SGLang v0.5.12 release notes --- DFLASH speculative decoding (2025).
-- NVIDIA TensorRT-LLM v1.3.0 release notes --- DFLASH and suffix automaton speculative decoding (2025).
-- Google DeepMind, "Gemma 4 Technical Report" (2025) --- native multi-token prediction heads.
-- Moonshot AI, "Kimi K2.5 Technical Report" (2025) --- EAGLE-3 with Multi-head Latent Attention.
+- [Li et al., EAGLE-3](https://arxiv.org/abs/2503.01840) (2025).
+- [Chen et al., DFlash](https://arxiv.org/abs/2602.06036) (2026).
+- NVIDIA TensorRT-LLM v1.3.0 release notes — suffix automaton speculative decoding.
+- [Google Gemma 4 Multi-Token Prediction guide](https://gemma.ai/get-started/capabilities/mtp/).
+- [vLLM's Kimi K2.5 speculative decoding results](https://vllm-project.github.io/2026/08/23/speculative-decoding-amd-gpus.html).
 - vLLM documentation --- Adaptive Speculative Decoding V2 (2025).
 
 ---

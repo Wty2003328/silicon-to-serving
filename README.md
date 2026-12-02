@@ -4,7 +4,7 @@
 
 A comprehensive, bottom-up technical reference covering the full AI infrastructure stack — from silicon fabrication through GPU microarchitecture, CUDA kernels and ML compilers, transformer algorithms, distributed training, and production inference serving.
 
-Built for senior-level interview preparation and professional reference. Target roles: LLM inference/serving engineer, GPU kernel/CUDA engineer, distributed training/MLSys engineer.
+Built for engineers who want to understand, implement, and evaluate AI infrastructure. Interview preparation is also available for LLM inference, GPU kernels, and distributed training.
 
 This notebook covers the AI-infrastructure half of the original combined project. The digital IC design / hardware half now lives in its own sibling notebook: **Silicon Design Notebook** (RISC-V CPU microarchitecture, RTL/verification, synthesis, physical design, signoff, fabrication).
 
@@ -18,7 +18,7 @@ git clone https://github.com/Wty2003328/silicon-to-serving.git
 - **GitHub:** every page renders directly in the GitHub preview (Mermaid + LaTeX supported).
 - **Any markdown viewer:** standard markdown with relative links throughout.
 
-Start at [Index.md](Index.md), or jump into a reading path below.
+Start with the [serving walkthroughs](Index.md#learn-serving-by-walking-through-the-methods) or use the [master index](Index.md) to choose a layer.
 
 ## Dependencies & Setup
 
@@ -84,19 +84,11 @@ See [Index.md](Index.md) for the full page index and reading paths.
 
 **Serving platform / multi-tenant fleet interview:** Batching → KV Cache → GPU Multi-Tenancy → Agentic Inference → Kubernetes → Production Architecture
 
-## Content Style
+## How to study a technique
 
-Every page follows the same structure:
+Start with the baseline and identify where time, memory, or compute goes. Follow the method through a small example, then change one input and predict what happens. Use the paper's evaluation to check when that prediction applies. The [serving walkthroughs](Index.md#learn-serving-by-walking-through-the-methods) show this sequence with request traces and worked exercises.
 
-- **Section 0: Why this page exists** — one-paragraph framing of what problem this page solves
-- **Numbered sections** — deep technical content with derivations, not summaries
-- **Mermaid diagrams** — architecture, dataflow, cause-effect chains
-- **LaTeX math** — all formulas fully derived, not just stated
-- **Numbers to memorize** — tables of constants that come up in interviews
-- **Worked problems** — interview-style problems with full solutions
-- **Cross-references** — links to prerequisite and downstream pages
-
-The tone is declarative: "here is the mechanism, the math, the numbers, and the tradeoffs" — written for a senior engineer, not a beginner tutorial.
+When adding a paper to the notebook, explain the inputs and state, walk through the algorithm or system design, and give the reader an example they can recompute. State the invariant or quality tradeoff, cite the paper section for the mechanism, and record the baseline, workload, hardware, and metric when reporting a result. Use implementation links for engine-specific behavior and version claims. Link shorter survey entries to the chapter that teaches the method.
 
 ## Currency
 
