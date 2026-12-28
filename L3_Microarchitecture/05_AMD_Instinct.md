@@ -23,8 +23,8 @@ This page covers CDNA 3 (MI300X), CDNA 4 (MI355X), and the rack-scale Helios arc
 | CDNA 3 | MI300X | 2023 | TSMC N5 (XCD) + N6 (IOD) | 192 GB HBM3 | 750 W | First widely-deployed AMD AI GPU; 8 XCDs + 4 IODs |
 | CDNA 3 | MI300A | 2023 | N5 + N6 | 128 GB HBM3 | 760 W | APU: GPU + Zen 4 cores in one package |
 | CDNA 3 | MI325X | 2024 | N5 + N6 | 256 GB HBM3e | 1 000 W | Memory-capacity refresh |
-| CDNA 4 | MI350X | 2025 | TSMC N3 (XCD) + N6 base | 288 GB HBM3e | 750 W (air) | Matrix-core overhaul; FP4/FP6 support |
-| CDNA 4 | MI355X | 2025 | N3 + N6 | 288 GB HBM3e | 1 000 W (liquid) | Liquid-cooled, full FP4/FP6 throughput |
+| CDNA 4 | MI350X | 2025 | TSMC N3 (XCD) + N6 base | 288 GB HBM3e | [1,000 W TBP](https://www.amd.com/en/products/accelerators/instinct/mi350/mi350x.html) | Matrix-core overhaul; FP4/FP6 support |
+| CDNA 4 | MI355X | 2025 | N3 + N6 | 288 GB HBM3e | 1,400 W TBP | Liquid-cooled, full FP4/FP6 throughput |
 | CDNA 5 | MI455X | 2026 | chiplets | 432 GB HBM4, 23.3 TB/s | — | 40.3 PF MXFP4 and 20.1 PF MXFP8 peak |
 | CDNA 5 | MI450X | announced Nov 2026 | chiplets | 288 GB HBM4, 23.3 TB/s | — | same peak compute and connectivity as MI455X |
 | CDNA 5 | MI430X | announced | chiplets | 432 GB HBM4, 23.3 TB/s | — | FP64-oriented HPC variant |
@@ -41,8 +41,8 @@ flowchart TB
         direction TB
         subgraph X["8 XCDs (compute, TSMC N5)"]
             direction LR
-            X0[XCD 0<br/>40 CUs]:::xcd
-            X1[XCD 1<br/>40 CUs]:::xcd
+            X0[XCD 0<br/>38 active CUs]:::xcd
+            X1[XCD 1<br/>38 active CUs]:::xcd
             X2[XCD 2]:::xcd
             X3[XCD 3]:::xcd
             X4[XCD 4]:::xcd
@@ -103,13 +103,14 @@ A memory access from XCD 0 to HBM controlled by IOD 3:
 
 ## 3. CDNA Compute Unit (CU)
 
-Per XCD: 40 CUs. Per CU:
+Count **active** compute units (CUs) before converting a per-CU rate into a package estimate. The [ROCm hardware table](https://rocm.docs.amd.com/en/docs-7.1.1/reference/gpu-arch-specs.html) gives eight compute dies (XCDs) in each example.
 
-- **4 SIMD32 vector ALUs** (wave64 native; wave32 supported in CDNA-3+).
-- **1 Matrix Core** (MFMA — Matrix Fused Multiply-Add).
-- **64 KB LDS** (Local Data Share — equivalent to NVIDIA SMEM).
-- **128 KB Vector Register File** + scalar registers.
-- **L1 cache + scheduler + AGUs.**
+| Device | Active CUs per XCD | Active CUs | Matrix cores | Wavefront |
+|---|---:|---:|---:|---:|
+| [MI300X](https://www.amd.com/en/products/accelerators/instinct/mi300/mi300x.html) | 38 | 304 | 1,216 | 64 lanes |
+| [MI355X](https://www.amd.com/en/products/accelerators/instinct/mi350/mi355x.html) | 32 | 256 | 1,024 | 64 lanes |
+
+In both cases the published matrix-core count divided by the active CU count gives four. The instruction types and throughput per CU also changed between these generations. CU count alone does not predict matrix throughput.
 
 ### 3.1 The Matrix Core (MFMA)
 
@@ -120,14 +121,14 @@ AMD's tensor-core equivalent. CDNA 3 supports FP16/BF16/INT8/FP8. CDNA 4 adds FP
 flowchart TD
     subgraph CU["CDNA-4 Compute Unit"]
         direction TB
-        WS[Wavefront scheduler<br/>up to 10 wavefronts]:::sch
-        VRF[VRF<br/>128 KB]:::rf
+        WS[Wavefront scheduling]:::sch
+        VRF[VGPR file<br/>512 KiB per CU]:::rf
         SIMD0[SIMD0]:::simd
         SIMD1[SIMD1]:::simd
         SIMD2[SIMD2]:::simd
         SIMD3[SIMD3]:::simd
-        MFMA[Matrix Core<br/>16×16×16 FP4 / 32×32×8 FP8]:::tc
-        LDS[LDS 64 KB<br/>32 banks]:::lds
+        MFMA[Matrix cores<br/>MFMA]:::tc
+        LDS[LDS 160 KiB]:::lds
         WS --> SIMD0 & SIMD1 & SIMD2 & SIMD3
         WS --> MFMA
         VRF --- SIMD0 & SIMD1 & SIMD2 & SIMD3 & MFMA
@@ -142,38 +143,28 @@ flowchart TD
 
 ### 3.2 MFMA throughput
 
-CDNA-4 MFMA per CU: ~1 TFLOPS BF16, ~2 TFLOPS FP8, ~4 TFLOPS FP4.
+[AMD’s MI355X table](https://www.amd.com/en/products/accelerators/instinct/mi350/mi355x.html) lists 2.5 PFLOP/s for dense BF16 matrix work, 5 PFLOP/s for dense FP8 and 10.1 PFLOP/s for MXFP4. The separate 10.1 PFLOP/s **FP8** entry assumes structured sparsity. Check both the format and the sparsity column.
 
-Per package (MI355X, 8 XCDs × 40 CUs = 320 CUs):
+At 8 TB/s, a dense FP8 kernel needs about `5,000 / 8 = 625 FLOP/byte` to reach the compute ridge. A kernel doing 400 FLOP/byte has a bandwidth ceiling of `400 × 8 = 3,200 TFLOP/s`. Quoting the sparse ceiling for this dense workload would change the predicted utilization without moving a single byte.
 
-- BF16: ~5 050 TFLOPS (MI355X spec)
-- FP8: ~10 100 TFLOPS
-- FP4: ~20 100 TFLOPS
+### 3.3 Porting a workgroup
 
-These are **higher** than B200's 9 000 FP4 TFLOPS. AMD wins on raw FLOPS per package at FP4. NVIDIA wins on:
-
-- Software stack maturity (CUDA vs ROCm)
-- Coherent NVLink at NVL72 scale
-- TMEM-style operand-fetch optimization
-
-### 3.3 VGPR forwarding (CDNA 4)
-
-CDNA 4 introduced VGPR-to-MFMA forwarding: vector register file outputs feed directly into MFMA inputs without writing back to RF. Saves ~1 cycle per MFMA issue. Important for short-K matmuls where the win is large (~15% throughput).
+A 256-thread block forms four wavefronts on each chip. Suppose the kernel needs 40 KiB of local data share (LDS) per block. The LDS budget alone permits one such block on a 64 KiB CU and four on a 160 KiB CU. The scheduler may admit fewer once VGPR allocation, workgroup limits and wavefront slots are accounted for.
 
 ---
 
 ## 4. Memory hierarchy
 
-| Tier | Capacity | Bandwidth | Latency |
-|---|---|---|---|
-| VRF (per CU) | 128 KB | ~50 TB/s | 1 cycle |
-| LDS (per CU) | 64 KB | ~10 TB/s | ~10 cycles |
-| L1 cache (per CU) | 16 KB | ~1 TB/s | ~30 cycles |
-| L2 cache (per XCD) | 4 MB | ~5 TB/s aggregate | ~50 cycles |
-| Infinity Cache (chip-wide) | 256 MB | ~10 TB/s | ~100 cycles |
-| HBM | 192–288 GB | 5.3–8 TB/s | ~400 cycles |
+| Resource | MI300X | MI355X |
+|---|---:|---:|
+| VGPR file per CU | 512 KiB | 512 KiB |
+| LDS per CU | 64 KiB | 160 KiB |
+| L2 per XCD | 4 MiB | 4 MiB |
+| Last-level cache per package | 256 MiB | 256 MiB |
+| HBM | 192 GB | 288 GB |
+| HBM peak | 5.3 TB/s | 8 TB/s |
 
-Note: AMD MI300X has *more* on-die SRAM (Infinity Cache) than B200's L2 (256 MB vs 50 MB). Effective for L2-resident reductions but mostly irrelevant at LLM scale (working set ≫ Infinity Cache).
+Use the per-CU figures to bound workgroup residency and the package figures for model capacity. LDS on an idle CU cannot enlarge the workgroup allocation on another. [ROCm GPU specifications](https://rocm.docs.amd.com/en/docs-7.1.1/reference/gpu-arch-specs.html)
 
 ---
 
@@ -242,13 +233,12 @@ Understanding these differences is essential when porting high-performance kerne
 
 | Feature | AMD (CDNA-3/4) | NVIDIA (Hopper/Blackwell) |
 |---|---|---|
-| Wavefront / warp size | 64 on CDNA-3; CDNA-4 supports both wave32 and wave64 | 32 |
+| Wavefront / warp size | 64 on MI300X and MI355X | 32 |
 | Tensor memory accessor (TMA) | No TMA equivalent; AMD uses async_copy intrinsics but not descriptor-based TMA | TMA hardware unit for async global→shared transfers with descriptor-based addressing |
 | Threadblock clusters | No threadblock clusters; cross-CU sharing goes through L2 cache | Threadblock clusters enable cooperative SM groups with distributed shared memory |
-| VGPR count | 256 per thread on CDNA-3, 512 on CDNA-4 | 255 per thread on Hopper, 256 on Blackwell |
-| Register file | Vector Register File (VRF) per CU: 128 KB | Register file per SM: 256 KB (Hopper), 256 KB (Blackwell) |
+| Register file | 512 KiB VGPR file per CU on these two devices | 256 KiB of registers per SM on Hopper |
 
-The wavefront-size difference (64 vs 32) has subtler implications than it appears: a wave64 executing an MFMA instruction covers twice the output tile per scheduling slot, which can improve throughput on compute-bound kernels but worsens occupancy on register-heavy kernels.
+A port from 32 to 64 lanes changes reduction masks and lane ownership. It does not automatically double the output tile. Check the matrix instruction’s mapping and the registers allocated per wave.
 
 ### Kernel Authoring
 
@@ -329,17 +319,17 @@ flowchart TD
 
 | Quantity | Value | Why |
 |---|---|---|
-| MI300X XCDs | 8 (each 40 CUs = 320 total) | Chiplet count |
+| MI300X XCDs | 8 × 38 active CUs = 304 | Chiplet count |
 | MI300X IODs | 4 (memory controllers) | I/O die count |
 | MI300X HBM | 192 GB HBM3 | spec |
 | MI300X BW | 5.3 TB/s | HBM3 peak |
-| MI355X CUs | 320 (8 XCDs × 40) | Same as MI300X |
+| MI355X CUs | 256 (8 XCDs × 32) | Active units |
 | MI355X HBM | 288 GB HBM3e | spec |
 | MI355X BW | 8 TB/s | HBM3e peak |
-| MI355X BF16 | 5 050 TFLOPS | spec |
-| MI355X FP8 | 10 100 TFLOPS | spec |
-| MI355X FP4 | 20 100 TFLOPS | spec |
-| MI355X TDP | 1 000 W (liquid) | spec |
+| MI355X BF16 | 2,500 TFLOPS | dense |
+| MI355X FP8 | 5,000 TFLOPS | dense |
+| MI355X FP4 | 10,100 TFLOPS | MXFP4 |
+| MI355X TBP | 1,400 W | spec |
 | MI455X HBM | 432 GB HBM4 | product specification |
 | MI455X BW | 23.3 TB/s | peak local HBM bandwidth |
 | MI455X MXFP4 / MXFP8 | 40.3 / 20.1 PFLOPS | product peak |

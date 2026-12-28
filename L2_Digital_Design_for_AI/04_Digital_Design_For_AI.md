@@ -873,7 +873,7 @@ Lane fallback changes serialization latency, bandwidth-delay product, and timeou
 
 | Family | Boundary/use | Main operations | Coherence model |
 |---|---|---|---|
-| UCIe-class D2D | chiplets in one package | mapped PCIe/CXL or streaming/raw protocol | whatever mapped protocol defines |
+| UCIe-class D2D | chiplets in one package | PCIe/CXL, streaming, or standardized memory connectivity in 4.0 | semantics of the selected mapping |
 | PCIe | host/device I/O | configuration, DMA, messages, atomics where supported | ordinarily noncoherent DMA |
 | CXL | host/device memory/cache | `.io`, `.cache`, `.mem` | explicit host/home coherent roles |
 | proprietary accelerator scale-up | GPU/accelerator peers and switches | peer loads/stores, atomics, DMA, collectives | vendor/version-specific |
@@ -1290,7 +1290,7 @@ flowchart TD
 - NVIDIA, [Parallel Thread Execution ISA](https://docs.nvidia.com/cuda/parallel-thread-execution/) — bulk/tensor async instructions, `mbarrier`, scoped fences/atomics, and proxy ordering.
 - PCI-SIG, [PCI Express Base Specification Revision 7.0](https://pcisig.com/PCIExpress/Spec/Base/_7.0).
 - Compute Express Link Consortium, [CXL Specification 4.0](https://computeexpresslink.org/).
-- UCIe Consortium, [UCIe Specification 3.0](https://www.uciexpress.org/specifications).
+- UCIe Consortium, [specifications through 4.0](https://www.uciexpress.org/specifications) and the [on-package memory example](../L1_Packaging_and_Memory/01_Advanced_Packaging.md#71-ucie-universal-chiplet-interconnect-express).
 - UALink Consortium, [UALink specifications](https://ualinkconsortium.org/specification/).
 - Wang et al., *NV-HBI Cross-Die Bridge for Blackwell*, Hot Chips 2024.
 - Foundry-DTCO disclosures from TSMC / Intel — pipelining-friendly cell libraries.

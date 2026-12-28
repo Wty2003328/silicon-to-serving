@@ -1,6 +1,6 @@
 # L6 — Algorithms and Models: Interview Questions
 
-Consolidated interview Q&A and worked problems from every page in `L6_Algorithms_and_Models/`, moved here to keep topic pages focused on concepts. Each section links back to its source page for full context.
+Use these worked problems to practice parameter counts, KV capacity, attention layouts, and the difference between arithmetic cost and measured throughput.
 
 ---
 
@@ -22,11 +22,13 @@ $$= 2 \times 6 \times 128 \times 2 = 3\,072 \text{ bytes/token/layer}$$
 
 Over all layers and context:
 
-$$\text{KV}_{\text{FP16}} = 3\,072 \times 64 \times 32\,768 = 6.44 \times 10^9 \text{ bytes} \approx 6.0 \text{ GB}$$
+$$\text{KV}_{\text{FP16}} = 3\,072 \times 64 \times 32\,768 = 6{,}442{,}450{,}944\ \text{bytes}=6\ \text{GiB}$$
 
 In FP8 (1 byte):
 
-$$\text{KV}_{\text{FP8}} = 2 \times 6 \times 128 \times 1 \times 64 \times 32\,768 = 3.22 \times 10^9 \text{ bytes} \approx 3.0 \text{ GB}$$
+$$\text{KV}_{\text{FP8}} = 2 \times 6 \times 128 \times 1 \times 64 \times 32\,768 = 3{,}221{,}225{,}472\ \text{bytes}=3\ \text{GiB}$$
+
+**Follow-up.** Each KV head serves $48/6=8$ query heads. Counting query heads instead would overstate this GQA payload eightfold. In [MLA](../L6_Algorithms_and_Models/02_Attention_Mechanisms.md#57-worked-mla-derivation--compression-ratio-calculation), count the stored vectors directly. A 512-element latent and 64-element positional key at two bytes each use $576\cdot2=1{,}152$ bytes per layer per token. Keeping this question's layer and token counts for comparison gives 2.25 GiB. These are payloads before scales, page rounding and any replication.
 
 ---
 
@@ -51,95 +53,66 @@ $$\text{KV}_{\text{FP8}} = 2 \times 6 \times 128 \times 1 \times 64 \times 32\,7
 
 - Per-block total: $41.94\text{M} + 176.16\text{M} + 0.008\text{M} = 218.1\text{M}$
 
-All 32 blocks: $32 \times 218.1\text{M} = 6.979\text{B}$
+Use unrounded counts for the final sum. Each block has 41,943,040 attention parameters, 176,160,768 FFN parameters and 8,192 normalization gains. Across 32 blocks this gives $32\cdot218{,}112{,}000=6{,}979{,}584{,}000$.
 
-Embedding: $V \times D = 128256 \times 4096 = 525.3\text{M}$
+The input embedding and the untied output head each contain $128256\cdot4096=525{,}336{,}576$ parameters. The final RMSNorm adds 4,096 more.
 
-Final RMSNorm: $D = 0.004\text{M}$
+$$6{,}979{,}584{,}000+2\cdot525{,}336{,}576+4096=8{,}030{,}261{,}248.$$
 
-**Total: $6.979\text{B} + 0.525\text{B} + 0.004\text{B} \approx 7.51\text{B}$**
-
-The actual Llama-3-8B reports 8.03B. The discrepancy ($\sim$520M) comes from vocabulary scaling factors, possible untied output head, and rounding in published $d_{\text{ff}}$. If $W_{\text{out}}$ is not tied, add another 525M, giving $\approx 8.04\text{B}$ — matching the published count. Llama-3 does use an untied output projection.
+A tied head would remove one vocabulary matrix. Check the checkpoint's `tie_word_embeddings` setting before counting it twice.
 
 ---
 
 ### Problem 3: Decode Throughput on H100
 
-**Question.** Estimate the maximum decode throughput (tokens/s) for Llama-3-70B on a single H100 SXM with FP8 weights, batch size 64, and average context length 4096.
+**Question.** Can one 80 GB H100 SXM serve a 70.6B model with FP8 weights and FP8 KV, 64 active sequences and 4,096 cached tokens per sequence? Estimate a bandwidth ceiling for a smaller batch. Use 80 layers, eight KV heads and head width 128.
 
-**Solution.** Step 1: Memory-bound decode. Each decode step reads all weights once:
+**Solution.** First check residency. Weights alone take 70.6 GB at one byte per parameter. One sequence uses $2\cdot80\cdot8\cdot128\cdot4096=671{,}088{,}640$ bytes. Use decimal GB throughout this problem.
 
-$$Q_{\text{weights}} = 70.6\text{B} \times 1 \text{ byte (FP8)} = 70.6 \text{ GB}$$
+At batch 64 the cache adds 42.95 GB. The total is 113.55 GB before scales, activations and runtime buffers. This exceeds the [H100 SXM capacity](https://www.nvidia.com/en-us/data-center/h100/), so a single-device resident throughput estimate for that batch would be misleading.
 
-Step 2: KV cache read per step. Per request:
-
-$$Q_{\text{KV, per-req}} = 2 \times 80 \times 8 \times 128 \times 4096 \times 1 \text{ byte (FP8)} = 0.64 \text{ GB}$$
-
-For 64 requests: $Q_{\text{KV, batch}} = 64 \times 0.64 = 41.0$ GB.
-
-Step 3: Total bytes per step:
-
-$$Q_{\text{total}} = Q_{\text{weights}} + Q_{\text{KV, batch}} = 70.6 + 41.0 = 111.6 \text{ GB}$$
-
-Step 4: Time per step at $\beta = 3.35$ TB/s:
-
-$$t_{\text{step}} = \frac{Q_{\text{total}}}{\beta} = \frac{111.6 \text{ GB}}{3350 \text{ GB/s}} \approx 33.3 \text{ ms}$$
-
-Step 5: Throughput:
-
-$$\text{throughput} = \frac{64 \text{ tokens}}{33.3 \text{ ms}} \approx 1\,920 \text{ tokens/s aggregate}$$
-
-$$\text{per-request} = \frac{1920}{64} = 30 \text{ tokens/s}$$
-
-Reality check: with kernel overhead, attention compute, and sampling, expect 60–80% efficiency. Practical result: $\approx 1\,150$–$1\,540$ tok/s aggregate, 18–24 tok/s per request. This matches published H100 benchmarks for 70B FP8 decode at batch 64.
+At batch eight the same calculation gives $70.6+8\cdot0.67109=75.97$ GB. Check whether the remaining 4.03 GB covers runtime needs and future growth. Assuming it does, reading the weights once per step and all eight histories at 3.35 TB/s takes at least $75.97/3350=0.02268$ seconds in this model. Eight output tokens per step imply roughly 353 tokens/s aggregate or 44 tokens/s per request. Measure actual bandwidth, computation and sampling to estimate sustained rates.
 
 ---
 
 ### Problem 4: RoPE Rotation Dimension Analysis
 
-**Question.** For a model with $d_h = 128$ and RoPE base 10000, derive the rotation angles for positions $m = 0, 100, 10000$ at dimension pair $i = 0$ (highest frequency) and $i = 63$ (lowest frequency). Explain why high-frequency dimensions cause problems for length extrapolation.
+**Question.** For a model with $d_h = 128$ and RoPE base 10000, derive the rotation angles for positions $m = 0, 100, 10000$ at dimension pair $i = 0$ (highest frequency) and $i = 63$ (lowest frequency). Which frequencies change when the RoPE base increases?
 
 **Solution.** Base angles:
 
 $$\theta_0 = 10000^{-0/128} = 10000^{0} = 1.0$$
 
-$$\theta_{63} = 10000^{-126/128} = 10000^{-0.984375} \approx 1.037 \times 10^{-4}$$
+$$\theta_{63} = 10000^{-126/128} = 10000^{-0.984375} \approx 1.15478 \times 10^{-4}$$
 
 Rotation angles in radians:
 
 | Position | $\angle_{i=0} = m \cdot \theta_0$ | $\angle_{i=63} = m \cdot \theta_{63}$ |
 |---|---|---|
 | $m=0$ | 0 | 0 |
-| $m=100$ | 100 rad (15.9 full rotations) | 0.01037 rad (0.59 deg) |
-| $m=10000$ | 10000 rad (1591 rotations) | 1.037 rad (59.4 deg) |
+| $m=100$ | 100 rad (15.9 full rotations) | 0.01155 rad (0.66 deg) |
+| $m=10000$ | 10000 rad (1591 rotations) | 1.15478 rad (66.2 deg) |
 
-**Extrapolation problem.** At $i=0$, the rotation completes a full cycle every $2\pi \approx 6.28$ positions. The model has seen positions 0–8191 during training, meaning dimension pair $i=0$ has completed $\approx 1303$ full rotations. At test position 13000, it produces angle 13000 rad — the same as position $13000 \mod 2\pi$, which the model may have seen but at a different absolute position. The periodic aliasing means the model cannot distinguish positions that are $2\pi$ apart in the highest-frequency dimensions, creating ambiguity for out-of-distribution positions.
+**Extrapolation.** Pair zero rotates at one radian per position for every base because its exponent is zero. Pair 63 has wavelength $2\pi/\theta_{63}\approx54{,}410$ positions. In an 8,192-position training window its maximum relative angle was about 0.946 radians. At relative distance 10,000 that angle reaches 1.155 radians, outside the training range for that pair. Increasing the base slows pairs with $i>0$, especially those with large $i$. Judge the combined set of frequencies when reasoning about relative positions.
 
-At $i=63$, the wavelength is $2\pi / \theta_{63} \approx 60\,560$ positions — well beyond the training context. These low-frequency dimensions generalize smoothly. NTK-aware scaling addresses this by slowing down the high-frequency rotation rate: replacing base 10000 with a larger base reduces $\theta_0$, stretching the wavelength of all dimensions.
+**Follow-up on Llama 4 iRoPE.** In the [Transformers default configuration](https://github.com/huggingface/transformers/blob/main/src/transformers/models/llama4/configuration_llama4.py#L158-L178), three chunked RoPE layers precede one global NoPE layer. Over eight layers, numbers 4 and 8 use full causal attention. With 8,192-position chunks, zero-based position 8,192 starts a new chunk. Within a chunked layer it can attend only to itself at that point. In layer 4 it can attend to all 8,193 positions through itself. Check explicit layer maps and masks in the deployed checkpoint.
 
 ---
 
 ### Problem 5: FLOP Comparison — Dense vs. MoE
 
-**Question.** DeepSeek-V3 has 671B total parameters, 37B active per token, with 61 layers. For a batch of $B=4$, $S=2048$: (a) compute total prefill FLOPs, (b) compare with a hypothetical 671B dense model, (c) estimate prefill time on 8xH100.
+**Question.** [DeepSeek-V3](../L6_Algorithms_and_Models/07_Frontier_Models_2025_2026.md#11-architecture-specification) has 671B total and 37B active parameters per token. For four prompts of 2,048 tokens, compare the parameter-multiply work with a hypothetical 671B dense model. Can eight 80 GB H100s hold either model in FP8? Estimate the time assuming a sufficiently large fleet sustains 3,960 TFLOP/s on both workloads.
 
 **Solution.** (a) Active FLOPs for MoE:
 
-$$\text{FLOPs}_{\text{MoE}} = 2 \times P_{\text{active}} \times B \times S = 2 \times 37\text{B} \times 4 \times 2048 = 606 \text{ TFLOPs}$$
+$$\text{FLOPs}_{\text{MoE}} = 2 \times P_{\text{active}} \times B \times S = 2 \times 37\text{B} \times 4 \times 2048 = 606.208 \text{ TFLOPs}$$
 
 (b) Hypothetical 671B dense:
 
-$$\text{FLOPs}_{\text{dense}} = 2 \times 671\text{B} \times 4 \times 2048 = 10\,983 \text{ TFLOPs}$$
+$$\text{FLOPs}_{\text{dense}} = 2 \times 671\text{B} \times 4 \times 2048 = 10\,993.664\ \text{TFLOPs}$$
 
-The MoE uses $606 / 10\,983 = 5.5\%$ of the dense FLOPs — an **18x compute savings** for the same total parameter count.
+The active-weight estimate gives $606.208/10993.664\approx5.51\%$ of the dense arithmetic. It excludes attention over the prompt and communication.
 
-(c) On 8xH100 at 50% MFU:
+(c) Eight devices offer $8\cdot80=640$ GB. The FP8 weight payload alone is about 671 GB for either model. The smaller active count reduces arithmetic per token, but the router can eventually select any expert. For an evenly sharded deployment on 16 devices, the raw weight budget becomes $671/16=41.94$ GB per rank.
 
-$$\text{available} = 8 \times 990 \times 0.5 = 3\,960 \text{ TFLOPS}$$
-
-$$t_{\text{MoE}} = \frac{606}{3\,960} \approx 153 \text{ ms}$$
-
-$$t_{\text{dense}} = \frac{10\,983}{3\,960} \approx 2.77 \text{ s}$$
-
-Note: the MoE calculation ignores the all-to-all communication overhead from expert parallelism, which adds $\sim$10–30% wall time depending on network topology. Even with this overhead, the MoE is $\sim$12–15x faster than the equivalent-sized dense model.
-
+At the assumed sustained aggregate rate the arithmetic takes $606.208/3960=0.153$ s for the MoE and $10993.664/3960=2.78$ s for the dense model. Compare actual kernel utilization, routing skew and exposed [dispatch and combine time](../L6_Algorithms_and_Models/03_Modern_MoE.md#73-deepep-dispatch-and-combine) before predicting wall-clock speedup.

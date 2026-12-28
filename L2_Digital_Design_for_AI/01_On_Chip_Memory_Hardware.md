@@ -383,7 +383,7 @@ None of these technologies is a drop-in SRAM replacement; each requires architec
 L2 owns the PHY blocks that drive off-chip. Brief touch:
 
 - **HBM PHY** (covered fully at L1): per-pin write leveling, sub-50 ps eye centering, single-ended ground-referenced 9.6 Gbps.
-- **NVLink/UALink PHY**: PAM4 differential, 224 Gbps/lane in NVLink-5/6 era. RTL implements DSP-style equalizers (CTLE in analog front-end; FFE/DFE in digital baseband). Each lane PHY consumes ~50 mW at 224 Gbps — at 18 lanes per NVLink port, that's ~1 W per port just for PHY.
+- **Scale-up PHY.** Distinguish a logical link from a physical lane. Data rate and energy per bit depend on the electrical profile, encoding and channel. Multiplying active lanes by per-lane power estimates that part of the PHY. See the [Blackwell link budget](../L3_Microarchitecture/04_Blackwell_Architecture.md#61-nvlink-5-signaling-and-lane-architecture).
 - **PCIe Gen6 PHY**: PAM4 64 GT/s. Uses similar architecture to NVLink, lower bandwidth per lane.
 
 Full coverage at [L4 — Networking & Interconnects](../L4_Systems_and_Interconnects/00_Index.md).

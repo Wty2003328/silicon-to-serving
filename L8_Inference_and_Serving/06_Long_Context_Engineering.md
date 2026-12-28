@@ -6,7 +6,7 @@
 
 ## 0. Why This Page Exists
 
-Every mainstream frontier model in 2025--2026 ships with a context window between 128K and 10M tokens. Gemini 1.5 Pro demonstrated 1M-token inference in early 2024; Gemini 2 pushed to 2M; Llama-4 Scout targets 10M. But a model's *training* context window and its *serving* context window are fundamentally different problems. Training at 1M tokens demands distributed attention across hundreds of GPUs with sequence parallelism; serving at 1M tokens demands fitting an enormous KV cache into finite HBM and maintaining acceptable decode latency. Both demand principled positional encoding extrapolation, because RoPE-based models trained at 8K--128K cannot naively attend to position indices an order of magnitude larger.
+An advertised context limit answers only one question. Can the model assign positions that far out? Serving also requires memory for the retained state, a feasible prefill schedule and acceptable time between output tokens. This chapter treats a million-token request as a sizing exercise. Test recall at the relevant distances before accepting a longer context in production.
 
 This page covers the full engineering stack that bridges 8K pretraining to 1M+ production inference:
 
@@ -90,57 +90,21 @@ This is strictly better than uniform PI, but for very large $s$ it still distort
 
 ## 2. YaRN: Unified Scaling with Attention Temperature
 
-### 2.1 Three Frequency Regimes
+### 2.1 Count rotations before stretching the window
 
-YaRN (Yet another RoPE extensioN method, Peng et al. 2023) observes that RoPE dimensions naturally partition into three regimes based on wavelength $\lambda_i = 2\pi / \theta_i$ relative to the training context:
+Imagine two pairs of RoPE coordinates. The first completes thousands of rotations in training and distinguishes nearby tokens. Dividing its angular frequency by 16 would weaken that local signal. The second has seen only part of a turn. Letting it spin through many unseen angles risks extrapolation. [YaRN, equations 11–13](https://arxiv.org/pdf/2309.00071#page=5) treats the pairs differently.
 
-| Regime | Condition | Behavior |
-|--------|-----------|----------|
-| Low-frequency | $\lambda_i \ge L_{\text{train}}$ | Never completes one cycle during training; safe to interpolate |
-| High-frequency | $\lambda_i \ll L_{\text{train}}$ | Many cycles; extrapolation causes aliasing |
-| Middle-frequency | In between | Both effects present |
+1. Compute the wavelength $\lambda_i = 2\pi / \theta_i$ and rotations in training $r_i = L_{\rm train}/\lambda_i$.
+2. With the paper’s Llama thresholds, set $\gamma_i = \min(1,\max(0,(r_i-1)/31))$. One turn or fewer gives zero. At least 32 turns gives one.
+3. For extension factor $s$, rotate at $\theta'_i = \theta_i((1-\gamma_i)/s + \gamma_i)$. Slow pairs interpolate by $1/s$, fast pairs keep their original frequency and intermediate pairs blend the two.
 
-YaRN applies a *mixed* strategy: NTK-aware frequency scaling for high-frequency dimensions, PI for low-frequency dimensions, and a smooth blend for the middle band. The per-dimension scale factor is:
+### 2.2 Temperature correction
 
-$$\gamma_i = \begin{cases} 1 & \text{if } \lambda_i \ge L_{\text{train}} \quad \text{(low freq, interpolate)} \\ \frac{1}{s} + \left(1 - \frac{1}{s}\right) \cdot \frac{2i}{d_h} & \text{otherwise} \quad \text{(NTK blend)} \end{cases}$$
+Adding more keys changes the softmax competition. For LLaMA and Llama 2 the paper fits a query and key multiplier $m = 1 + 0.1\ln(s)$ (equation 15). At $s=16$, $m\approx1.277$. Applying that factor to both vectors multiplies their dot product by $m^2\approx1.631$ before softmax. Check whether the rotary implementation already includes it.
 
-The position encoding for dimension $i$ at position $m$ becomes:
+### 2.3 How to check an extension
 
-$$f_{\text{YaRN}}(q, m, i) = q \cdot e^{i \, m \, \gamma_i \, \theta_i}$$
-
-**Derivation of the blend formula.** Consider the RoPE rotation angle at dimension $i$ and position $m$:
-
-$$\phi_i(m) = m \cdot \theta_i = m \cdot 10000^{-2i/d_h}$$
-
-The wavelength $\lambda_i = 2\pi / \theta_i$ measures how many positions elapse before the angle completes a full $2\pi$ cycle. For $\lambda_i \ge L_{\text{train}}$, the dimension never completes one cycle in the training context, so linearly compressing position (PI) introduces no aliasing -- the model has never "seen" a full rotation. For $\lambda_i \ll L_{\text{train}}$, the dimension wraps many times, and PI would compress the angular separation between adjacent positions, degrading local discrimination. NTK-aware scaling modifies the frequency instead of the position, preserving high-frequency resolution. YaRN blends between these two extremes using the dimension index $2i/d_h$ as a smooth interpolation knob.
-
-### 2.2 Attention Temperature Correction
-
-YaRN identifies a subtle but critical issue: scaling the frequencies changes the magnitude distribution of the dot-product attention scores. When the frequency spectrum shifts, the variance of $q^T k$ changes, which effectively alters the softmax temperature. Without correction, attention distributions become either too sharp or too flat.
-
-The variance analysis proceeds as follows. Under standard RoPE, the dot product between a rotated query $q$ and rotated key $k$ at relative distance $d$ is:
-
-$$q^T R_d \, k = \sum_{j} (q_{2j} k_{2j} + q_{2j+1} k_{2j+1}) \cos(d \theta_j) + (q_{2j} k_{2j+1} - q_{2j+1} k_{2j}) \sin(d \theta_j)$$
-
-When YaRN scales frequencies by $\gamma_j \ne 1$, the $\cos$ and $\sin$ terms shift. Some dimensions that previously contributed large positive products now contribute oscillating terms, reducing the expected dot-product magnitude. This is equivalent to raising the softmax temperature.
-
-YaRN adds a temperature correction $\sqrt{t}$ to the attention scaling:
-
-$$\alpha_{ij} = \frac{\exp(q_i^T k_j / (\sqrt{d_h} \cdot \sqrt{t}))}{\sum_k \exp(q_i^T k_k / (\sqrt{d_h} \cdot \sqrt{t}))}$$
-
-Where $t$ is calibrated empirically. For typical 8K-to-128K extensions, $t \approx 0.7$--$1.0$. The correction recovers the expected entropy of the attention distribution. Without it, perplexity at the target length is 5--15% worse even with correct frequency scaling.
-
-### 2.3 Fine-Tuning Budget
-
-YaRN requires only 0.1% of the original pretraining compute for extension fine-tuning:
-
-| Extension | Tokens | Steps | Training length |
-|-----------|--------|-------|-----------------|
-| 8K to 64K | ~400M | ~200 | 64K |
-| 8K to 128K | ~1B | ~400 | 128K |
-| 8K to 256K | ~2B | ~800 | 256K |
-
-This is 10x fewer tokens and 2.5x fewer steps than prior methods (PI + full fine-tuning).
+Record the checkpoint’s original base, rotation dimensions and trained window. Compare perplexity and retrieval on both short documents and extended ones. Move a target fact between the beginning, middle and end. A successful allocation at the new length says nothing about whether the model can recover that fact.
 
 ---
 
@@ -194,112 +158,54 @@ After fine-tuning at 256K, LongRoPE models extrapolate to 2M tokens without any 
 
 ## 4. iRoPE: Interleaved RoPE for Extreme Context (Llama-4)
 
-### 4.1 Design Motivation
+### 4.1 Which layers can reach an old token?
 
-Llama-4 (Meta, 2025) targets 10M-token context. A fundamental obstacle: even with the best RoPE scaling, purely positional attention degrades at extreme distances because the angular representations for positions $m_1$ and $m_2$ become nearly indistinguishable when $|m_1 - m_2| \gg L_{\text{train}}$. The RoPE rotation angles at distant positions are separated by many multiples of $2\pi$, and the model cannot reliably discriminate between positions that differ by the same high-frequency rotation modulo $2\pi$.
+The [Llama 4 reference configuration in Transformers](https://github.com/huggingface/transformers/blob/main/src/transformers/models/llama4/configuration_llama4.py) defaults to a NoPE layer every fourth layer and an 8,192-token attention chunk. Check the checkpoint’s explicit layer list when present.
 
-iRoPE (interleaved RoPE) addresses this by alternating between RoPE-applied and RoPE-free attention layers:
+| Layer, counting from 1 | Positional rotation | Causal visibility |
+|---|---|---|
+| 1, 2, 3 | RoPE | Current chunk through the query |
+| 4 | No RoPE | Entire prefix through the query |
+| 5, 6, 7 | RoPE | Current chunk through the query |
+| 8 | No RoPE | Entire prefix through the query |
 
-$$\text{Layer } l = \begin{cases} \text{RoPE attention} & \text{if } l \bmod k = 0 \\ \text{No positional encoding} & \text{otherwise} \end{cases}$$
+### 4.2 Trace a boundary
 
-Typically $k = 3$--$6$, meaning only 1 in 3--6 layers uses RoPE.
+Shrink the chunk to four tokens. Token 5 can directly read only token 5 in layers 1–3 because it starts a new chunk. At layer 4 it can read token 2 as well. Layer 5 receives the result of that global computation through the residual stream, even though it again attends locally.
 
-### 4.2 Why Interleaving Works
+### 4.3 Count the cache separately
 
-The key insight: not all layers need explicit positional encoding. Lower layers capture local patterns (adjacent token co-occurrence) where positional information is implicit in the token order. Higher layers need global positional awareness for tasks like "retrieve the value from position 500K."
-
-By removing RoPE from most layers:
-
-1. **No extrapolation limit** in RoPE-free layers. These layers perform purely content-based attention, which generalizes to any length without positional distortion.
-
-2. **Reduced positional confusion.** The interleaved RoPE layers provide sparse but sufficient positional anchors. Since only 1 in $k$ layers encodes position, the frequency budget per RoPE layer can be more aggressively scaled without exceeding the total positional encoding capacity.
-
-3. **Implicit positional propagation.** Even RoPE-free layers receive hidden states that already contain positional information from the preceding RoPE layer. The positional signal propagates through residual connections and layer normalization, so removing explicit RoPE does not remove all positional awareness.
-
-### 4.3 Practical Configuration
-
-| Component | Value |
-|-----------|-------|
-| Total layers | 48--128 |
-| RoPE period $k$ | 4--6 |
-| RoPE layers | 12--21 |
-| RoPE base $\theta$ | 500,000 -- 10,000,000 |
-| Training length | 256K -- 512K |
-| Target inference | 10M |
-
-The elevated RoPE base ($\theta$ up to 10M, compared to the standard 10000) ensures that even the highest-frequency dimensions complete fewer than one cycle within the training window, reducing aliasing. Combined with interleaving, this allows the model to maintain positional discrimination at distances 20--40x beyond the training length.
+At token 5, an implementation that releases completed local chunks needs three local entries plus five global entries across the first four layers. Full attention everywhere would need 20. The saving depends on the runtime actually releasing old local entries. Global layers continue to grow with sequence length.
 
 ---
 
 ## 5. NSA: Native Sparse Attention (DeepSeek)
 
-### 5.1 The Sparse Attention Landscape
+### 5.1 One query, three views of the past
 
-Full attention over $S$ tokens costs $O(S^2)$ per layer. At $S = 1\text{M}$, this is $10^{12}$ attention scores per head per layer -- infeasible for both training and inference. NSA (Yuan et al. 2025, DeepSeek) proposes a *natively trainable* sparse attention mechanism that combines three attention patterns per layer:
+[Native Sparse Attention, §3](https://arxiv.org/html/2502.11089v1#S3) uses learned compression to get a coarse view, reuses attention to those summaries to select detailed blocks, and runs a separate recent window. The three attention outputs have learned gates.
 
-1. **Token-level sparse selection.** A lightweight gating network scores each token for relevance; only the top-$k$ tokens receive full-resolution attention.
-2. **Block-level compression.** The sequence is divided into blocks of size $B_c$ (typically 32--64). Each block's KV pairs are compressed into a single representative via mean pooling or learned projection. The compressed sequence provides global context.
-3. **Sliding window.** A local window of the most recent $W$ tokens (typically 256--512) always receives full attention, preserving local coherence.
+### 5.2 Select blocks with a shared KV head
 
-```mermaid
-%%{init: {"flowchart": {"defaultRenderer": "elk", "nodeSpacing": 60, "rankSpacing": 60, "htmlLabels": false}}}%%
-flowchart TD
-    subgraph Input["Input Sequence (S tokens)"]
-        T["Token stream"]
-    end
-    T --> SW["Sliding Window<br/>W=512 tokens<br/>Full attention"]
-    T --> TS["Token Selection<br/>Top-k=512 tokens<br/>Gated sparse"]
-    T --> BC["Block Compression<br/>Block size B_c=64<br/>Mean-pool representatives"]
-    SW --> CAT["Concatenate<br/>attention outputs"]
-    TS --> CAT
-    BC --> CAT
-    CAT --> PROJ["Output Projection<br/>(learned)"]
-    PROJ --> OUT["Layer output"]
-    style SW fill:#bbf7d0,stroke:#15803d,color:#000
-    style TS fill:#fca5a5,stroke:#991b1b,color:#000
-    style BC fill:#bae6fd,stroke:#0369a1,color:#000
-```
+Take 12 earlier tokens grouped into three four-token blocks A, B and C. Use non-overlapping compression blocks identical to the selection blocks for this example. Each summary corresponds to exactly one candidate block.
 
-### 5.2 Arithmetic Intensity Balancing
+1. Two query heads share KV. Their attention weights on the summaries are `[0.6, 0.3, 0.1]` and `[0.1, 0.6, 0.3]`.
+2. Sum across this group. The result is `[0.7, 0.9, 0.4]`. With a one-block budget both heads fetch all four original rows of B. Independent choices would have required A and B.
+3. Also compute attention over the three summaries and a separate recent window, say tokens 11–12. The branches can overlap. They have separate normalizations.
 
-A naive combination of these patterns would create a kernel with irregular memory access and poor GPU utilization. NSA's key engineering contribution is *arithmetic intensity balancing*: designing the sparsity pattern so that the memory-bound and compute-bound phases have matched execution time, achieving high SM utilization.
+For overlapping compression blocks the paper aggregates scores based on the overlap before combining heads (equations 9–10).
 
-The three paths produce attention outputs that are concatenated and projected:
+### 5.3 Combine the branches
 
-$$O = \text{Proj}\left(\left[O_{\text{sparse}};\; O_{\text{compressed}};\; O_{\text{window}}\right]\right)$$
+For one output coordinate suppose the summary, selected-block and window results are 2, 5 and −1. With sigmoid gates 0.3, 0.8 and 0.4 the coordinate becomes `0.3 × 2 + 0.8 × 5 − 0.4 = 4.2`. These gates need not sum to one. They weight branch outputs, while the compressed attention scores decide which blocks to load.
 
-The compute costs for each path over a sequence of length $S$ with block size $B_c$ and top-$k$ selected tokens:
+### 5.4 Why training matters
 
-| Path | Compute | Memory (KV read) |
-|------|---------|-------------------|
-| Sparse selection | $O(k \cdot S \cdot d_h)$ | $O(k \cdot d_h)$ per query |
-| Block compression | $O(S \cdot (S / B_c) \cdot d_h)$ | $O((S / B_c) \cdot d_h)$ per query |
-| Sliding window | $O(S \cdot W \cdot d_h)$ | $O(W)$ per query |
+The discrete top-k indices do not provide an ordinary differentiable path. The summary branch contributes directly to the final output and receives a learning signal there. The learned compressor and gates are trained with the sparse computation in place.
 
-With $k = 512$, $B_c = 64$, $W = 512$, and $S = 64\text{K}$: the total compute is approximately $O(S \cdot (k + S/B_c + W) \cdot d_h) = O(S \cdot 2048 \cdot d_h)$, compared to $O(S^2 \cdot d_h)$ for full attention -- a 32x reduction.
+### 5.5 What would a speedup mean?
 
-### 5.3 Gating Network
-
-The token selection gating network computes a relevance score for each KV token given the current query. For query $q \in \mathbb{R}^{d_h}$ and block $j$ with compressed key $\bar{k}_j$:
-
-$$s_j = \frac{q^T \bar{k}_j}{\sqrt{d_h}}$$
-
-The top-$k$ blocks with the highest $s_j$ are selected for full-resolution attention. This gating adds negligible overhead: the compressed keys are precomputed once during the forward pass, and the scoring is a single matrix multiply against the compressed sequence of length $S/B_c$.
-
-### 5.4 End-to-End Trainability
-
-Unlike post-hoc sparse attention (StreamingLLM, H2O), NSA is trained from scratch. The gating network, compression projection, and output projection are all learned jointly with the rest of the model. This eliminates the distribution shift between training (full attention) and inference (sparse attention) that plagues post-hoc methods. The training FLOPs reduction is proportional to the sparsity ratio: for a 32x sparse attention pattern, the attention layers consume 32x fewer FLOPs during pretraining.
-
-### 5.5 Speedup Results (DeepSeek Report)
-
-| Sequence length | Forward speedup | Decode speedup | Backward speedup |
-|----------------|-----------------|----------------|------------------|
-| 8K | 1.0x | 1.1x | 1.0x |
-| 32K | 2.3x | 2.8x | 2.1x |
-| 64K | 5.2x | 6.1x | 4.8x |
-| 128K | 9.6x | 11.4x | 8.7x |
-
-Speedups grow roughly linearly with sequence length because the sparse budget ($k + S/B_c + W$) grows sublinearly while the full-attention cost grows as $S^2$.
+Each head scores 3 summaries, 4 original rows and 2 local rows instead of 12 full rows. This counts 9 score positions before the cost of compression, ranking and gating. [Section 5 of NSA](https://arxiv.org/html/2502.11089v1#S5) measures decode, forward and backward separately. Compare the matching phase and length before extrapolating to end-to-end throughput.
 
 ---
 
@@ -340,27 +246,17 @@ flowchart TD
     style O fill:#6cf,stroke:#333
 ```
 
-The block size is a tunable hyperparameter. Smaller blocks (256--512) give finer routing granularity but more gating overhead. Larger blocks (2048--4096) reduce overhead but may route to irrelevant tokens within a selected block. Production deployments (Kimi) use block sizes of 2048--4096 with top-3 routing.
+In [MoBA](https://arxiv.org/html/2502.13189v1), keep the query’s own block with a causal mask. Route only among **completed earlier** blocks. If a budget of three includes the current block, choose two earlier ones. Ranking the current block by its complete mean would leak information from future tokens.
 
-### 6.3 Seamless Full-to-Sparse Transition
+### 6.3 Why block outputs cannot simply be added
 
-MoBA's most elegant property: setting top-$k$ equal to the total number of blocks recovers full attention exactly. There is no architectural change, no approximation, and no accuracy loss when switching from sparse to dense. This enables:
+Suppose two selected blocks each have one visible token. Their logits are $0$ and $\ln 3$, and their values are 2 and 6. Within each singleton the weight is one. Adding those outputs gives 8, larger than the largest value.
 
-- **Training with full attention** (top-$k$ = all blocks), then deploying sparse (top-$k$ = 3).
-- **Hybrid serving:** easy tasks get sparse attention (faster); hard tasks get full attention (more accurate).
-- **Progressive sparsification:** gradually reduce top-$k$ during training as the model learns to rely on fewer blocks.
+Use the normalization mass from **all** selected tokens. The blocks contribute masses 1 and 3, so the result is $(1\times2 + 3\times6)/(1+3)=5$. Online softmax tracks a running maximum and rescales each partial numerator and denominator to a common maximum before merging. Selecting every eligible block this way recovers dense causal attention up to rounding.
 
-The mathematical proof of equivalence is straightforward. When every block is selected, the attention output is:
+### 6.4 FlashAttention integration
 
-$$O = \sum_{j} \text{softmax}\left(\frac{q^T K_j}{\sqrt{d_h}}\right) V_j = \text{softmax}\left(\frac{q^T K_{\text{all}}}{\sqrt{d_h}}\right) V_{\text{all}}$$
-
-because the block-wise softmax with all blocks present is numerically identical to the global softmax. The online softmax accumulation in FlashAttention handles this naturally: as each block is processed, the running maximum and sum are updated, and when all blocks are included, the result converges to the global softmax.
-
-### 6.4 FlashAttention Integration
-
-MoBA's efficient kernel implementation builds on FlashAttention's tiling strategy. For each query block, the kernel iterates over only the selected KV blocks, loading them from HBM into SRAM, computing the attention tile, and updating the output in-place. Unselected blocks are never loaded, saving both memory bandwidth and compute.
-
-The production kernel achieves up to 40x speedup over a naive masked-attention implementation, and 6--10x speedup over full FlashAttention at 1M tokens with top-3 routing.
+Group queries that selected the same earlier block so that a kernel can reuse its KV tiles. Compute the causal current-block contribution separately. Merge partial results with the normalization factors from §6.3. A smaller selection saves tile work but the routing, grouping and merge still cost time. Test recall when a rare key has little influence on its block mean.
 
 ---
 
@@ -372,7 +268,7 @@ At $S = 1\text{M}$ tokens, the KV cache for a single layer of a 70B model (GQA, 
 
 $$C_{\text{KV}} = 2 \cdot n_{\text{kv}} \cdot d_h \cdot S \cdot b = 2 \times 8 \times 128 \times 10^6 \times 1 = 2.048 \;\text{GB per layer}$$
 
-Across 80 layers: 163 GB just for one sequence's KV state. This exceeds any single GPU's HBM (H100 has 80 GB). The sequence must be distributed across multiple devices.
+Across 80 layers that is 163.84 GB, before weights and temporary buffers. It exceeds one 80 GB H100. Distributing sequence positions is one way to spread this state.
 
 ### 7.2 Blockwise Attention Over a Ring
 
@@ -405,7 +301,13 @@ flowchart TD
         G2c["GPU 2<br/>Q2 x KV0"]
         G3c["GPU 3<br/>Q3 x KV1"]
     end
-    R0 --> R1 --> R2
+    subgraph R3["Round 3"]
+        G0d["GPU 0<br/>Q0 x KV1"]
+        G1d["GPU 1<br/>Q1 x KV2"]
+        G2d["GPU 2<br/>Q2 x KV3"]
+        G3d["GPU 3<br/>Q3 x KV0"]
+    end
+    R0 --> R1 --> R2 --> R3
 ```
 
 After $P$ rounds, every device has computed attention between its local queries and all KV chunks, yielding the same result as monolithic attention but distributed across devices.
@@ -417,23 +319,15 @@ The critical property: the KV transfer (NCCL send/recv) is fully overlapped with
 - **Compute time per round:** $O\left(\frac{S}{P} \cdot \frac{S}{P} \cdot d_h\right)$ (attention over local chunks).
 - **Communication time per round:** $O\left(\frac{S}{P} \cdot 2 \cdot n_{\text{kv}} \cdot d_h \cdot b / \beta_{\text{NVLink}}\right)$ (sending one KV chunk).
 
-For $S/P = 64\text{K}$, $d_h = 128$, $b = 2$: the KV chunk is $\sim$32 MB. Over NVLink at 400 GB/s, transfer takes $\sim$80 $\mu$s -- negligible compared to the attention compute. The overlap holds as long as the compute per round exceeds the communication, which is true for $S/P \ge$ a few hundred tokens.
+For 65,536 tokens per chunk, eight KV heads, width 128 and two bytes per element, each layer moves `65,536 × 2 × 8 × 128 × 2 = 268,435,456` bytes per hop. At an assumed 400 GB/s one way that is 0.671 ms. Hiding this transfer requires at least that much independent compute and a schedule that starts the copy early enough.
 
-### 7.4 Context-Length Scaling
+### 7.4 Context-length scaling
 
-Ring attention scales context linearly with device count. With $P$ devices, the maximum achievable context is:
-
-$$S_{\max} = P \cdot S_{\text{local}}$$
-
-where $S_{\text{local}}$ is the per-device context that fits in HBM. For 8 H100s (80 GB each, 10 GB reserved for weights and activations per device):
-
-$$S_{\text{local}} \approx \frac{70 \;\text{GB}}{C_{\text{KV}}^{\text{per-token}} \cdot n_l} = \frac{70 \times 10^9}{256 \times 80} \approx 3.4\text{M tokens (FP8)}$$
-
-With $P = 8$: $S_{\max} \approx 27\text{M}$ tokens. In practice, communication overhead and activation memory reduce this to 5--10M.
+Suppose eight workers each have 70 GB left for KV. With the one-byte, 80-layer geometry of §7.1 each can hold `floor(70 × 10⁹ / 163,840) = 427,246` tokens. Even partitioning gives 3,417,968 slots across the group. Double buffering, other requests and uneven partitions eat into the free space. The model’s supported context is a separate constraint.
 
 ### 7.5 Limitations
 
-- **Prefill only.** Ring attention is most useful during prefill (training or long-prompt inference). During decode, only one new token is generated per step; the $O(S)$ cost of reading the KV cache is already manageable with standard tensor parallelism.
+- **Decode differs.** With a single query, circulating all old KV can dominate. An alternative is to keep the KV shards stationary, send the new query to each shard and combine partial softmax results as in §6.3.
 - **Load imbalance.** If the sequence length is not divisible by $P$, some devices hold more tokens than others, causing idle time. Padding to the nearest multiple of $P$ wastes memory.
 - **Causal masking complexity.** For autoregressive models, the attention mask is lower-triangular. When a device receives a KV chunk from an earlier position, it must apply the causal mask correctly. The online softmax in FlashAttention handles this naturally by masking out future positions within each tile.
 
@@ -484,64 +378,32 @@ The chunk size $C$ trades off scheduling granularity against kernel efficiency:
 
 - **Small chunks ($C = 256$--$512$):** fine-grained interleaving with decode batches, but FlashAttention kernel overhead increases because the inner dimension ($C$) is small relative to the outer dimension ($c \cdot C$).
 - **Large chunks ($C = 4096$--$8192$):** FlashAttention runs at high utilization, but each chunk monopolizes the GPU for longer, increasing decode latency tail.
-- **Production sweet spot:** $C = 1024$--$2048$ on H100. This provides a good balance: each chunk takes 50--200 ms (depending on context length), allowing 1--4 decode iterations to be interleaved per chunk.
+- **Find the limit experimentally.** Sweep chunk size with fixed prompt and output traces. Record time to first token and p99 gaps between streamed events. Pick the largest throughput that satisfies both latency targets.
 
 ---
 
-## 9. Memory Math at Extreme Sequence Lengths
+## 9. Memory math at extreme sequence lengths
 
-### 9.1 KV Cache Size Table
+### 9.1 Start with the stored elements
 
-KV cache per sequence (GQA, $n_l$ layers, $n_{\text{kv}}$ KV heads, $d_h$ head dim, $b$ bytes):
+For GQA, multiply two tensors by layers, KV heads, head width and bytes per element. For compressed MLA count the shared latent and the rotary key once per layer. These are aggregate payloads for a single sequence before page rounding, scales, replication, workspace or weights.
 
-$$C_{\text{KV}}(S) = 2 \cdot n_l \cdot n_{\text{kv}} \cdot d_h \cdot S \cdot b$$
+| Layout | Bytes per token | At 131,072 tokens |
+|---|---:|---:|
+| 8B GQA, 16 bits | 2 × 32 × 8 × 128 × 2 = 131,072 | 16 GiB |
+| 70B GQA, 16 bits | 2 × 80 × 8 × 128 × 2 = 327,680 | 40 GiB |
+| 70B GQA, 8 bits | 2 × 80 × 8 × 128 = 163,840 | 20 GiB |
+| DeepSeek-V3 MLA, 16 bits | 61 × (512 + 64) × 2 = 70,272 | 8.578125 GiB |
 
-| Model | $n_l$ | $n_{\text{kv}}$ | $d_h$ | Context | Bytes/token | Total KV cache |
-|-------|-------|------------------|-------|---------|-------------|----------------|
-| Llama-3-8B | 32 | 8 | 128 | 128K | 65,536 B (64 KB) | 8 GB |
-| Llama-3-8B | 32 | 8 | 128 | 1M | 65,536 B | 64 GB |
-| Llama-3-70B | 80 | 8 | 128 | 128K | 163,840 B (160 KB) | 20 GB |
-| Llama-3-70B | 80 | 8 | 128 | 1M | 163,840 B | 160 GB |
-| Llama-3-70B | 80 | 8 | 128 | 10M | 163,840 B | 1.6 TB |
-| Llama-4-Scout (109B MoE) | 48 | 4 | 128 | 10M | 49,152 B (48 KB) | 480 GB |
-| DeepSeek-V3 (671B MoE) | 61 | MLA | -- | 128K | ~4,096 B (4 KB) | 0.5 GB |
-| DeepSeek-V3 (671B MoE) | 61 | MLA | -- | 1M | ~4,096 B | 4 GB |
-| Gemini-2 (est.) | ~60 | ~8 | ~128 | 2M | ~122,880 B | 240 GB |
+Check the [V3 layout and matrix calculation](02_Modern_KV_Compression.md#6-mla-at-serving-time). Using 512 alone loses positional state. Multiplying the latent by two counts the shared representation twice.
 
-### 9.2 Implications for Serving
+### 9.2 Does a million-token request fit?
 
-The numbers above are for a *single* sequence. Production serving requires concurrent requests. The maximum concurrent requests per GPU is:
+Use decimal units for a hypothetical full-attention design with the 70B GQA dimensions above. At one byte per element, 1,000,000 tokens require 163.84 GB. Ten million require 1,638.4 GB. Eight devices with 80 GB each offer 640 GB **before** allocating any weights. No choice of prefill chunk size makes the second cache fit. Consider a different retention policy, a model with local layers, more devices or [offloading](01_KV_Cache.md#68-coda-and-the-cost-of-one-verification). These lengths are stress tests, independent of a checkpoint’s advertised window.
 
-$$B_{\max} = \frac{\text{HBM}_{\text{avail}} - \text{Weights} - \text{Activations}}{C_{\text{KV}}(S)}$$
+### 9.3 What does one decode step read?
 
-| Scenario | HBM | Weights | Available | Context | KV/seq | $B_{\max}$ |
-|----------|-----|---------|-----------|---------|--------|-----------|
-| 70B FP16 on 2xH100 | 160 GB | 140 GB | 20 GB | 4K | 0.6 GB | 33 |
-| 70B FP16 on 2xH100 | 160 GB | 140 GB | 20 GB | 128K | 20 GB | 1 |
-| 70B FP8 on H100 | 80 GB | 70 GB | 10 GB | 4K | 0.3 GB | 33 |
-| 70B FP8 on H100 | 80 GB | 70 GB | 10 GB | 128K | 10 GB | 1 |
-| 70B FP8 on 8xH100 | 640 GB | 70 GB | 570 GB | 1M | 80 GB | 7 |
-| 8B FP8 on H100 | 80 GB | 8 GB | 72 GB | 128K | 8 GB | 9 |
-
-At 1M context with a 70B model, a single 8-GPU node serves at most 7 concurrent requests. At 10M context, it serves at most 1 request across the entire node. This is why KV compression (from [Modern_KV_Compression](02_Modern_KV_Compression.md)) is essential for long-context serving.
-
-### 9.3 Decode Latency at Long Context
-
-During decode, each token generation requires reading the full KV cache from HBM. The memory-bound decode time per token is:
-
-$$T_{\text{decode}} = \frac{C_{\text{KV}}(S) + W}{\beta_{\text{HBM}}}$$
-
-where $W$ is the weight size and $\beta_{\text{HBM}}$ is HBM bandwidth.
-
-| Model | Context | KV cache | Weights | Read/step | $T_{\text{decode}}$ (H100) |
-|-------|---------|----------|---------|-----------|---------------------------|
-| 70B FP8 | 4K | 0.3 GB | 70 GB | 70.3 GB | 21 ms (48 tok/s) |
-| 70B FP8 | 128K | 10 GB | 70 GB | 80 GB | 24 ms (42 tok/s) |
-| 70B FP8 | 1M | 80 GB | 70 GB | 150 GB | 45 ms (22 tok/s) |
-| 70B FP8 (8 GPU) | 1M | 80 GB | 70 GB | 150/8 GB | 5.6 ms (179 tok/s) |
-| 70B FP8 (8 GPU) | 10M | 800 GB | 70 GB | 870/8 GB | 32 ms (31 tok/s) |
-
-With 8-GPU tensor parallelism, the KV cache is distributed, and each GPU reads $1/8$ of the total. But at 10M tokens, even distributed decode is 32 ms per token -- barely above real-time thresholds.
+Assume eight evenly loaded devices sustain 2 TB/s each for KV reads. Streaming the full 163.84 GB once costs `163.84 / 16,000 = 0.01024 s`, or 10.24 ms. Reading exactly one eighth costs 1.28 ms under the same bandwidth assumption. Selection, communication and weight reads still take time. The capacity test above must pass even if only a fraction is read.
 
 ---
 
@@ -574,134 +436,51 @@ flowchart TD
 
 ## 11. Worked Problems
 
-### Problem 1: YaRN Frequency Schedule
+### Problem 1: YaRN frequency schedule
 
-A Llama-3-8B model ($d_h = 128$, $L_{\text{train}} = 8192$, $\theta = 10000$) is extended to $S = 128\text{K}$ using YaRN ($s = 16$). Compute the YaRN scale factor $\gamma_i$ for dimension indices $i = 0$, $i = 32$, and $i = 63$ (the highest RoPE dimension pair).
+Take a toy RoPE base of 10,000, width 128 and training length 8,192. Extend to 131,072 tokens, so $s=16$. For each pair, compute $\lambda_i=2\pi\cdot10000^{2i/128}$, divide 8,192 by that wavelength, then apply §2.1.
 
-**Solution.** First compute wavelengths $\lambda_i = 2\pi / \theta_i = 2\pi \cdot 10000^{2i/128}$:
+| Pair $i$ | Wavelength | Training rotations | Ramp $\gamma_i$ | Frequency multiplier |
+|---|---:|---:|---:|---:|
+| 0 | 6.28 | 1,303.8 | 1 | 1 |
+| 32 | 628.32 | 13.04 | 0.388 | 0.427 |
+| 63 | 54,410.14 | 0.151 | 0 | 0.0625 |
 
-- $i = 0$: $\lambda_0 = 2\pi \cdot 1 = 6.28$. Since $6.28 \ll 8192$, this is high-frequency.
-- $i = 32$: $\lambda_{32} = 2\pi \cdot 10000^{0.5} = 628$. Since $628 \ll 8192$, still high-frequency.
-- $i = 63$: $\lambda_{63} = 2\pi \cdot 10000^{0.984} = 2\pi \cdot 9663 = 60{,}693$. Since $60{,}693 > 8192$, this is low-frequency.
+Check the middle row. The ramp is $(13.04-1)/31\approx0.388$, giving $1/16+(15/16)\times0.388\approx0.427$. Only the slowest of these three pairs uses the full interpolation factor.
 
-For high-frequency dimensions, YaRN applies NTK-aware blending:
+### Problem 2: NSA work per query
 
-$$\gamma_i = \frac{1}{s} + \left(1 - \frac{1}{s}\right) \cdot \frac{2i}{d_h}$$
+Use 131,072 earlier tokens. Form one summary per non-overlapping group of 64, select eight full blocks of 64 and use a 512-token recent window. Each query sees `2,048 + 512 + 512 = 3,072` score positions across the three branches. That is about 42.7 times fewer than full attention for this last query. Earlier causal queries have shorter histories. Applying this same ratio to an entire prefill or to elapsed time would be misleading.
 
-- $i = 0$: $\gamma_0 = 1/16 + (15/16) \cdot 0 = 0.0625$ (heavy scaling, nearly PI).
-- $i = 32$: $\gamma_{32} = 1/16 + (15/16) \cdot 64/128 = 0.0625 + 0.4688 = 0.5313$ (moderate scaling).
-- $i = 63$: low-frequency regime, $\gamma_{63} = 1$ (no scaling, pure interpolation).
+### Problem 3: Ring attention latency
 
----
+Eight workers share 1,048,576 tokens equally. Model a **dense unmasked** attention layer with 64 query heads, 8 KV heads, width 128 and two-byte cache elements. Assume each worker sustains 693 TFLOP/s and can send at 400 GB/s.
 
-### Problem 2: NSA Compute Savings
+1. Each device holds 131,072 queries. Against an equally large KV chunk it needs $4\times64\times128\times131072^2\approx5.63\times10^{14}$ FLOPs for scores and values. That costs about 812 ms per worker per round. Each worker processes a different tile, so do not divide again by eight.
+2. The packet holds $2\times8\times128\times131072\times2=536{,}870{,}912$ bytes. A hop takes about 1.34 ms.
+3. With full overlap of seven hops, eight compute rounds take about 6.50 seconds for this layer. Causal masking can skip tiles and unbalance workers. The estimate is for the stated dense workload.
 
-A 70B model ($n_l = 80$, $H = 64$, $d_h = 128$) processes $S = 128\text{K}$ tokens. NSA uses block size $B_c = 64$, top-$k = 512$ selected tokens, and sliding window $W = 512$. Compute the attention FLOPs per layer for full attention vs. NSA.
+### Problem 4: KV budget for ten million tokens
 
-**Solution.** Full attention per layer:
+Consider a hypothetical 48-layer full-attention model with four KV heads of width 128, one byte per element and 969 GB left for KV across the cluster. Its payload is `2 × 48 × 4 × 128 = 49,152` bytes/token. Ten million tokens need 491.52 GB. Two requests need 983.04 GB, so only one fits. A hybrid model with local layers needs the layer-by-layer count from §4.3 instead.
 
-$$F_{\text{full}} = 4 H d_h S^2 = 4 \times 64 \times 128 \times (131072)^2 = 4 \times 64 \times 128 \times 1.72 \times 10^{10} = 5.63 \times 10^{14} \;\text{FLOP}$$
+### Problem 5: Chunked prefill scheduling
 
-NSA has three paths. The total effective attended length per query is $k + S/B_c + W = 512 + 2048 + 512 = 3072$:
-
-$$F_{\text{NSA}} = 4 H d_h S \cdot 3072 = 4 \times 64 \times 128 \times 131072 \times 3072 = 1.32 \times 10^{13} \;\text{FLOP}$$
-
-Speedup: $5.63 \times 10^{14} / 1.32 \times 10^{13} \approx 42.7$x. (The DeepSeek paper reports 9.6x at 128K; the difference arises from gating overhead, block-compressed key computation, and the cost of the output projection layer.)
+Split 500,000 tokens into chunks of at most 2,048. The first 244 consume 499,712 tokens and the last 288 need a **245th chunk**. If exactly one separate 20 ms decode iteration runs between successive chunks, there are 244 gaps, or 4.88 seconds of added time. For a scheduler that mixes decode and prefill within one iteration, measure the mixed batch instead of adding separate times.
 
 ---
 
-### Problem 3: Ring Attention Latency
+## 12. Key numbers reference
 
-A 70B FP16 model runs on 8 H100s ($P = 8$) with ring attention for a 1M-token sequence. Each device holds $S/P = 128\text{K}$ tokens. HBM bandwidth per GPU is 3.35 TB/s, NVLink bandwidth is 400 GB/s bidirectional. Estimate the prefill attention time per layer.
-
-**Solution.** Per round, each device computes attention for $Q_{\text{local}}$ (128K tokens) against one KV chunk (128K tokens):
-
-$$F_{\text{round}} = 4 H d_h (S/P)^2 = 4 \times 64 \times 128 \times (131072)^2 = 6.87 \times 10^{13} \;\text{FLOP}$$
-
-With 8 H100s at 990 TFLOPS peak, 70% utilization:
-
-$$T_{\text{compute}} = \frac{6.87 \times 10^{13}}{0.7 \times 990 \times 10^{12}} \approx 99 \;\text{ms per round}$$
-
-KV transfer per round: $2 \cdot n_{\text{kv}} \cdot d_h \cdot (S/P) \cdot b = 2 \times 8 \times 128 \times 131072 \times 2 = 537 \;\text{MB}$. At 400 GB/s: $T_{\text{comm}} = 1.34 \;\text{ms}$.
-
-Communication is fully overlapped with compute ($1.34 \ll 99$), so total time per layer = $P \times T_{\text{compute}} = 8 \times 99 = 792 \;\text{ms}$.
-
-For 80 layers: $80 \times 792 \;\text{ms} = 63 \;\text{s}$ total prefill attention time.
-
----
-
-### Problem 4: KV Budget for 10M Context
-
-A Llama-4-Scout model ($n_l = 48$, $n_{\text{kv}} = 4$, $d_h = 128$) serves 10M-token requests on a node with 8 H200s (141 GB each, 1128 GB total). Weights in FP8 are 109 GB. How many concurrent 10M-token requests can be served?
-
-**Solution.** KV cache per token (FP8, $b = 1$):
-
-$$C_{\text{per-token}} = 2 \cdot n_l \cdot n_{\text{kv}} \cdot d_h \cdot b = 2 \times 48 \times 4 \times 128 \times 1 = 49{,}152 \;\text{bytes} \approx 48 \;\text{KB}$$
-
-KV cache per 10M-token sequence:
-
-$$C_{\text{seq}} = 49{,}152 \times 10^7 = 481.5 \;\text{GB}$$
-
-Available HBM for KV (total HBM minus weights minus 50 GB overhead for activations, CUDA, etc.):
-
-$$\text{Available} = 1128 - 109 - 50 = 969 \;\text{GB}$$
-
-Maximum concurrent requests:
-
-$$B_{\max} = \lfloor 969 / 481.5 \rfloor = 2$$
-
-With MLA-style compression (4 KB/token): $C_{\text{seq}} = 40 \;\text{GB}$, $B_{\max} = 24$. Compression changes the economics entirely.
-
----
-
-### Problem 5: Chunked Prefill Scheduling
-
-A serving system processes a 500K-token prompt in chunks of $C = 2048$ tokens on a single H100. The model is 70B FP8 (70 GB weights). Decode batch is paused during prefill chunks. Estimate total prefill time and the number of decode iterations that can be interleaved.
-
-**Solution.** Number of chunks: $500{,}000 / 2048 = 244$ chunks.
-
-Total attention FLOPs across all chunks:
-
-$$F_{\text{total}} = 4 H d_h C^2 \sum_{c=0}^{243} (c+1) = 4 \times 64 \times 128 \times 2048^2 \times \frac{244 \times 245}{2}$$
-
-$$= 4 \times 8192 \times 4{,}194{,}304 \times 29{,}890 = 4.11 \times 10^{15} \;\text{FLOP}$$
-
-Plus FFN FLOPs: $2 N S = 2 \times 70 \times 10^9 \times 500{,}000 = 7 \times 10^{16}$ FLOP. Total: $\sim 7.4 \times 10^{16}$ FLOP.
-
-On H100 at 70%: $T = 7.4 \times 10^{16} / (0.7 \times 990 \times 10^{12}) \approx 107 \;\text{s}$.
-
-If each decode iteration takes 20 ms and the system interleaves one decode batch per chunk: 244 decode iterations = 4.9 s of decode work, adding less than 5% overhead.
-
----
-
-## 12. Key Numbers Reference
-
-| # | Quantity | Value | Note |
-|---|----------|-------|------|
-| 1 | Llama-3-8B KV per token (FP16) | 64 KB | $2 \times 32 \times 8 \times 128 \times 2$ |
-| 2 | Llama-3-70B KV per token (FP16) | 160 KB | $2 \times 80 \times 8 \times 128 \times 2$ |
-| 3 | DeepSeek-V3 KV per token (MLA, FP16) | ~4 KB | Latent dim 512, 61 layers |
-| 4 | 70B KV at 1M tokens (FP8) | 80 GB | Exceeds one H100 |
-| 5 | 70B KV at 10M tokens (FP8) | 800 GB | Requires full 8-GPU node |
-| 6 | YaRN extension fine-tune tokens | 0.1% of pretrain | ~1B tokens for 128K |
-| 7 | LongRoPE extension (8K to 2M) | ~1000 steps | At 256K training length |
-| 8 | NSA speedup at 64K | 5.2x forward, 6.1x decode | Over full attention |
-| 9 | MoBA speedup at 1M (top-3) | 6--10x | Over full FlashAttention |
-| 10 | Ring attention rounds | $P$ (device count) | Full overlap when compute-bound |
-| 11 | Chunked prefill chunk size | 512--4096 tokens | Tune for schedule granularity |
-| 12 | 70B decode latency at 1M (8 GPU) | ~5.6 ms/tok | 179 tokens/s |
-| 13 | 70B decode latency at 10M (8 GPU) | ~32 ms/tok | 31 tokens/s |
-| 14 | iRoPE RoPE fraction (Llama-4) | 1/4 to 1/6 layers | Alternating RoPE/no-RoPE |
-| 15 | MoBA block size (production) | 2048--4096 tokens | Kimi deployment |
-| 16 | NSA block size | 32--64 tokens | Fine-grained compression |
-| 17 | NSA sliding window | 256--512 tokens | Local coherence |
-| 18 | YaRN temperature correction $t$ | 0.7--1.0 | Recovers attention entropy |
-| 19 | NTK-aware base rescale exponent | $d_h / (d_h - 2)$ | Approximately 1.016 for $d_h=128$ |
-| 20 | LongRoPE progressive extension ratio | ~32x per stage | 8K to 256K to 2M |
-| 21 | iRoPE RoPE base (Llama-4) | 500K--10M | vs 10K standard |
-| 22 | Ring attention NVLink transfer (64K chunk) | ~80 $\mu$s | Negligible vs compute |
-| 23 | Chunked prefill optimal chunk (H100) | 1024--2048 tokens | Balance granularity and kernel eff. |
-| 24 | MoBA parameterless gating | 0 extra params | Uses existing key projections |
+| Calculation | Result | Conditions |
+|---|---:|---|
+| GQA KV per token | 128 KiB / 320 KiB | 8B / 70B layouts at 16 bits |
+| V3 compressed MLA | 68.625 KiB/token | Shared latent and rotary key at 16 bits |
+| 70B GQA at one million / ten million tokens | 163.84 / 1,638.4 GB | 8-bit elements, full retention |
+| One ring transfer | 0.671 ms | 65,536 positions, eight KV heads, 400 GB/s |
+| Full / selective KV read in §9.3 | 10.24 / 1.28 ms | 16 TB/s aggregate, one eighth selected |
+| iRoPE default pattern in §4 | 3 local, 1 global | Check checkpoint overrides |
+| YaRN frequency factor for pair 63 | 1/16 | Problem 1 only |
 
 ---
 

@@ -12,9 +12,9 @@ This page covers the complete observability and debugging stack for production L
 
 ### The four invariants
 
-1. **TTFT is dominated by prefill; ITL is dominated by decode** — independently tunable, must be monitored separately.
+1. **Measure queueing separately.** TTFT includes time waiting for admission and prefill. The time between streamed outputs depends on both scheduling and execution.
 2. **GPU utilization $\neq$ inference efficiency** — 98% SM occupancy during an AllReduce stall means 98% of the GPU is doing no useful work.
-3. **Every latency spike has a bottleneck signature** — the combination of TTFT, ITL, DCGM, and scheduling metrics uniquely identifies the root cause.
+3. **Test a bottleneck hypothesis.** Compare the request timeline with scheduler, queue, and device data from the same interval.
 4. **P95/P99 latency is the metric that matters** — mean latency hides tail pathologies that degrade user experience.
 
 ---
@@ -26,8 +26,8 @@ This page covers the complete observability and debugging stack for production L
 | Metric | Abbreviation | Definition | Units |
 |--------|-------------|------------|-------|
 | Time To First Token | TTFT | Wall-clock from request arrival to first token emitted | ms |
-| Inter-Token Latency | ITL | Wall-clock between consecutive token emissions | ms |
-| Time Per Output Token | TPOT | $\text{ITL}$ averaged over the full output sequence | ms/token |
+| Inter-Token Latency | ITL | In vLLM 0.36, a gap between successive streamed output events | ms |
+| Time Per Output Token | TPOT | Elapsed time after the first token divided by remaining output tokens | ms/token |
 | End-to-End Latency | E2E | Wall-clock from request arrival to last token emitted | ms |
 | Prefill Time | $T_p$ | Time computing the prefill forward pass | ms |
 | Decode Time | $T_d$ | Time in autoregressive decode steps | ms |
@@ -35,11 +35,11 @@ This page covers the complete observability and debugging stack for production L
 
 ### 1.2 Relationships
 
-$$\text{E2E} = \text{TTFT} + T_d = T_p + T_{queue} + T_d$$
+Use the same clock and request boundary for every timestamp. For $N_{\text{out}}>1$,
 
-$$\text{TPOT} = \frac{T_d}{N_{out}}$$
+$$\text{TPOT}=\frac{\text{E2E}-\text{TTFT}}{N_{\text{out}}-1}.$$
 
-where $N_{out}$ is the number of output tokens and $T_{queue}$ is the admission-queue wait. Under load, $T_{queue}$ can dominate TTFT.
+The first token is already included in TTFT. The remaining duration can include scheduling delays as well as GPU compute. In vLLM 0.36.0, the request histogram records zero for outputs of length zero or one, while `vllm bench serve` excludes those requests from its TPOT statistics. [vLLM 0.36.0 latency definitions](https://github.com/vllm-project/vllm/blob/v0.36.0/docs/usage/metrics.md)
 
 ### 1.3 Prefill vs Decode Breakdown
 
@@ -68,17 +68,15 @@ flowchart TD
 | Queue | I/O-bound | Scheduler capacity | Request rate, concurrency limit |
 | KV transfer | Network-bound | NVLink / IB bandwidth | Sequence length, TP degree |
 
-### 1.4 Worked example
+### 1.4 Worked example with bundled tokens
 
-Llama-3-70B FP16 on 4x H100 SXM (TP=4), prompt = 2048 tokens, output = 256 tokens:
+A request arrives at 0 ms. Its three output events arrive at 80, 110 and 170 ms, carrying one, three and two tokens respectively. Assume the response finishes with the final event.
 
-$$T_p = \frac{2 \times 70 \times 10^9 \times 2048}{989 \times 10^{12} \times 4} \approx 72 \text{ ms}$$
+1. TTFT is 80 ms and E2E is 170 ms.
+2. The two observed gaps are 30 and 60 ms. Their mean is 45 ms per event.
+3. Six tokens were emitted. The request's TPOT is (170 − 80) / (6 − 1) = **18 ms/token**.
 
-$$T_d = \frac{2 \times 70 \times 10^9 \times 2 \times 256}{3{,}350 \times 10^9 \times 4} \approx 5{,}350 \text{ ms}$$
-
-$$\text{TTFT} \approx 72 \text{ ms}, \quad \text{TPOT} \approx \frac{5350}{256} \approx 21 \text{ ms/token}, \quad \text{E2E} \approx 5{,}422 \text{ ms}$$
-
-Decode dominates E2E by 74x. Output-heavy workloads spend 95--99% of wall-clock time in decode.
+Speculative decoding can produce these bundles. For a streaming UI, the 60 ms pause matters even when per-token throughput looks good. Compare request-level percentiles with a latency target defined on requests, and gap percentiles with a target defined on output events.
 
 ---
 
@@ -118,40 +116,43 @@ Single-bit ECC errors are corrected in hardware; a few per day is normal for HBM
 
 ## 3. Application-Level Metrics
 
-### 3.1 vLLM Prometheus Metrics
+### 3.1 Choose the series for the question
 
-vLLM exposes `/metrics` with these key signals:
+These examples target the Prometheus endpoint in **vLLM 0.36.0**. Confirm the series exported by the running server and filter by model or deployment when the endpoint serves several. [Metric definitions](https://github.com/vllm-project/vllm/blob/v0.36.0/docs/usage/metrics.md) · [Counter implementation](https://github.com/vllm-project/vllm/blob/v0.36.0/vllm/v1/metrics/loggers.py)
 
-| Metric | Type | Meaning |
-|--------|------|---------|
-| `vllm:num_requests_running` | Gauge | Active decode-phase requests |
-| `vllm:num_requests_waiting` | Gauge | Requests queued for prefill |
-| `vllm:num_requests_swapped` | Gauge | Requests swapped to CPU |
-| `vllm:gpu_cache_usage_perc` | Gauge | KV cache block usage fraction |
-| `vllm:e2e_request_latency_seconds` | Histogram | Full E2E latency distribution |
-| `vllm:time_to_first_token_seconds` | Histogram | TTFT distribution |
-| `vllm:time_per_output_token_seconds` | Histogram | TPOT distribution |
-| `vllm:num_preemption` | Counter | KV cache eviction count |
-| `vllm:avg_generation_throughput` | Gauge | Output tokens/sec |
-| `vllm:prefix_cache_hit_rate` | Gauge | Fraction of prompt tokens from prefix cache |
+| Question | Series | Interpretation |
+|---|---|---|
+| Is demand queueing? | `vllm:num_requests_waiting` and `vllm:num_requests_running` | Gauges of waiting and running requests |
+| Is the KV pool full? | `vllm:kv_cache_usage_perc` | Fraction from 0 to 1 |
+| Are requests being preempted? | `vllm:num_preemptions_total` | Counter, use a rate or increase |
+| How fast is output? | `vllm:generation_tokens_total` | Counter, use a rate for tokens/s |
+| How long are visible gaps? | `vllm:inter_token_latency_seconds` | Histogram of streamed event gaps |
 
 ### 3.2 Histogram Quantile Queries
 
-```text
-# P99 TTFT over 5 minutes
-histogram_quantile(0.99,
-  sum(rate(vllm:time_to_first_token_seconds_bucket[5m])) by (le, instance))
+Compute the rate of each bucket before aggregating. Preserve the bucket boundary `le`. Group by instance to find a straggler, or aggregate the buckets across matching replicas for a fleet percentile.
 
-# P95 TPOT
+```promql
+# P99 TTFT by instance, seconds
+histogram_quantile(0.99,
+  sum by (le, instance) (rate(vllm:time_to_first_token_seconds_bucket[5m])))
+
+# P95 per-request TPOT by instance, seconds
 histogram_quantile(0.95,
-  sum(rate(vllm:time_per_output_token_seconds_bucket[5m])) by (le, instance))
+  sum by (le, instance) (rate(vllm:request_time_per_output_token_seconds_bucket[5m])))
 ```
 
 ### 3.3 KV Cache Utilization
 
-$$\text{Cache usage} = \frac{B_{active} \cdot S_{avg} \cdot c_{token}}{C_{KV}}$$
+High occupancy alone can indicate useful resident prefixes. Check preemptions, queueing and local prefix reuse over the same interval. For a nonzero query count, compute the fraction of queried tokens that hit locally.
 
-When cache usage exceeds 90%, preemptions begin. Monitor `vllm:gpu_cache_usage_perc` and `vllm:num_preemption` together: rising cache usage with zero preemptions is safe; rising preemptions means the system is beyond its comfortable concurrency limit.
+```promql
+sum by (instance) (rate(vllm:prefix_cache_hits_total[5m]))
+/
+sum by (instance) (rate(vllm:prefix_cache_queries_total[5m]))
+```
+
+For 900 hits among 1,000 queried tokens on one replica and 10 among 100 on another, the combined token hit rate is 910/1,100 ≈ 82.7%. Averaging the two replica percentages gives 50%, which weights idle and busy replicas equally. External cache lookups have separate counters.
 
 ---
 
@@ -278,29 +279,17 @@ flowchart TD
 
 **Root cause:** Decode is HBM-bandwidth-bound. Over-large KV cache or excess batch size drops throughput.
 
-**Diagnosis:** `vllm:gpu_cache_usage_perc` > 85%, `DCGM_FI_DEV_FB_USED` near total, concurrent requests exceed memory-optimal batch size.
+**Diagnosis.** Correlate high `vllm:kv_cache_usage_perc` with preemptions and measured bandwidth. Inspect per-step batch size and context length.
 
 **Remediation:** Reduce `max_num_seqs`, enable KV cache compression ([Modern_KV_Compression](02_Modern_KV_Compression.md)), or use quantized model (FP8/INT4) to free HBM.
 
-#### Pathology 3: KV Cache Eviction Storms
+#### Pathology 3: KV pressure and preemptions
 
-**Symptoms:** Sudden ITL + TTFT spikes, `vllm:num_preemption` bursts.
-
-**Root cause:** Long-context request burst exhausts KV cache. Scheduler preempts running requests to CPU; resumption requires PCIe swap-in that stalls decode.
-
-**Diagnosis:** Non-zero bursty preemptions, `vllm:num_requests_swapped` > 0, rising CPU cache usage.
-
-**Remediation:** Reduce `max_num_seqs`, enable request prioritization, use FP8 KV cache.
+If TTFT and ITL spike together, inspect `rate(vllm:num_preemptions_total[5m])`. Recomputed prefixes can increase queueing and consume another prefill. Repeat the same trace at lower concurrency and compare preemptions, TTFT and throughput before changing the memory budget.
 
 #### Pathology 4: Prefix Cache Misses
 
-**Symptoms:** TTFT higher than expected for shared-prefix requests, low `vllm:prefix_cache_hit_rate`.
-
-**Root cause:** APC evicts shared prefix blocks before reuse, forcing redundant prefills.
-
-**Diagnosis:** Hit rate < 80% for workloads with shared prefixes, identical TTFT regardless of prefix reuse.
-
-**Remediation:** Less aggressive eviction policy (LRU to LFU), warm cache with dummy request at startup, pin system prompt blocks.
+A low hit ratio can reflect changed history or a missing block. Compare consecutive tokenized prompts and compute their longest shared prefix before investigating capacity. [Worked rewrite and eviction trace](11_Agentic_Inference.md#24-diagnose-a-miss-before-adding-memory)
 
 #### Pathology 5: Straggler GPUs
 
@@ -448,7 +437,7 @@ The observability hierarchy operates in layers:
 3. **Profiling third** — Nsight and tracing tell you *why*.
 4. **Remediation last** — config changes, hardware fixes, scaling adjustments.
 
-Every latency spike falls into one of the six pathology categories above. The diagnosis is deterministic: measure TTFT, ITL, cache usage, GPU health, and network health; the combination of anomalies maps to a unique root cause and remediation.
+Several causes can coexist. Verify the proposed fix against the same trace and latency objective.
 
 ---
 

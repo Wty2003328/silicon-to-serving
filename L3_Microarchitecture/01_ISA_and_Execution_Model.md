@@ -33,7 +33,7 @@ flowchart TD
 A **warp** (NVIDIA) or **wavefront** (AMD) is a group of threads that execute the same instruction in lockstep across SIMD lanes:
 
 - NVIDIA: 32 threads/warp.
-- AMD CDNA: 64 threads/wavefront (wave64); CDNA-3+ also supports wave32 for compatibility.
+- AMD CDNA examples include MI300X and MI355X, both with 64 threads per wavefront. [ROCm hardware specifications](https://rocm.docs.amd.com/en/latest/reference/gpu-arch-specs.html)
 - Intel Xe: variable subgroup size 8/16/32.
 
 Each thread has its own register set, program counter (since Volta), and stack pointer; they all share the SIMD instruction stream. When threads diverge (different control-flow branches), the hardware **serializes** the divergent paths via a divergence stack:

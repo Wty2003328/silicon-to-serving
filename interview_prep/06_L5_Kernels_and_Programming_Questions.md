@@ -251,17 +251,9 @@ This is the difference between fitting and not fitting on a single H100 (80 GB) 
 
 **Solution:**
 
-Analysis of each level:
+Start with the reduction dependency. For a row with 4,096 columns and 128 output columns per thread block, 32 blocks produce parts of one row. RMSNorm needs their combined sum of squares. Per-row quantization may need another reduction for its scale. A tile-local epilogue alone cannot see the other 31 partial sums.
 
-**Triton**: Can express all three operations but has limited FP8 support (matmul works, but fine-grained FP8 scaling control is incomplete). Cannot fuse the epilogue (RMSNorm + quant) into the GEMM mainloop efficiently. Would require 2-3 separate kernel launches or a complex custom implementation. Estimated 80-85% of peak.
-
-**CUTLASS-Python / CuteDSL**: Provides CUTLASS epilogue fusion with custom operations. FP8 GEMM with per-row scaling is a built-in epilogue variant. RMSNorm can be added as a custom epilogue functor. The entire operation fuses into a single kernel: TMA load → FP8 wgmma → RMSNorm epilogue → FP8 quant + store. Estimated 95-98% of peak.
-
-**CUTLASS C++ + CuTe**: Same as CUTLASS-Python but with full control over every detail. Only needed if CuteDSL cannot express the specific epilogue. Same estimated performance but 3-5x more development time.
-
-**TileLang**: Could express this with TMA + wgmma + custom post-processing, but the library is newer and has fewer pre-built epilogue templates for FP8 quant.
-
-**Recommendation**: CUTLASS-Python (CuteDSL). It provides the FP8 GEMM with custom epilogue fusion needed, avoids the complexity of C++ template metaprogramming, and targets 95%+ of peak. Triton would work but leaves 10-15% on the table due to incomplete FP8 epilogue fusion.
+Compare a tuned GEMM followed by a fused normalization and quantization kernel against a design that explicitly coordinates the reduction. Measure intermediate traffic, launch overhead, register usage and error. A pointwise gate is an easier candidate for epilogue fusion because it needs only a pair of local values. [CuTe DSL worked example](../L5_Kernels_and_Programming/06_Cutting_Edge_Kernels.md#41-follow-a-gated-epilogue)
 
 ---
 
@@ -273,23 +265,9 @@ Analysis of each level:
 
 **Total data movement per GPU:** $7 \times 2 \text{ MB} = 14 \text{ MB}$ in, $14 \text{ MB}$ out.
 
-**NCCL all-to-all**: Per-message overhead dominates. NCCL launches a channel-based algorithm with multiple steps per peer. For 7 peers x 2 MB each, the startup overhead per message (~5-10 $\mu$s on NVLink) is significant relative to transfer time:
+With symmetric links, 900 GB/s bidirectional gives a 450 GB/s one-way ceiling. Each rank sends 14 MB, so an ideal full-duplex exchange takes at least 14 MB / 450 GB/s ≈ 31.1 µs. Sending and receiving overlap under this assumption.
 
-$$\text{Transfer time per message} = \frac{2 \text{ MB}}{900 \text{ GB/s}} \approx 2.2 \mu s$$
-
-$$\text{Startup overhead} \approx 8 \mu s$$
-
-Total: $7 \times (2.2 + 8) \approx 71 \mu s$ per all-to-all. Effective bandwidth: $\frac{14 \text{ MB}}{71 \mu s} \approx 197 \text{ GB/s}$, which is $\frac{197}{900} \approx 22\%$ of NVLink capacity.
-
-**DeepEP**: Persistent kernel eliminates per-message startup. Fused gating + dispatch packs and sends in one operation. Direct NVLink memcpy bypasses NCCL protocol overhead.
-
-$$\text{Transfer time} = \frac{14 \text{ MB}}{900 \text{ GB/s}} \approx 15.6 \mu s$$
-
-$$\text{Overhead} \approx 3-5 \mu s \text{ (persistent kernel dispatch)}$$
-
-Total: $\approx 20 \mu s$. Effective bandwidth: $\frac{14 \text{ MB}}{20 \mu s} \approx 700 \text{ GB/s}$, which is $\approx 78\%$ of NVLink capacity.
-
-**Speedup**: $\frac{71}{20} \approx 3.5\times$. For larger expert counts (256 experts, more peers), the speedup grows to 5-10x because NCCL overhead scales with peer count while DeepEP overhead is nearly constant.
+The payload alone gives the same bound for both implementations. Measure the actual dispatch and combine times with identical routing, data types and expert placement. Include expert GEMM time to see whether overlap saves time or creates resource contention. [DeepEP V2 walkthrough](../L5_Kernels_and_Programming/06_Cutting_Edge_Kernels.md#7-deepep--moe-all-to-all)
 
 ---
 
@@ -339,6 +317,8 @@ Total: $\approx 20 \mu s$. Effective bandwidth: $\frac{14 \text{ MB}}{20 \mu s} 
 - **"Why does vLLM pad batches?"** → CUDA graphs need static shapes; padding to captured buckets trades ≤ one bucket of wasted compute for ms-scale launch savings.
 
 ---
+
+**How would you test a precompiled worker?** Capture both prefill and decode paths, reload in a fresh process and test expected shapes with runtime compilation disabled. Compare numerical outputs and cold-start time. [PyTorch 2.16 example](../L5_Kernels_and_Programming/07_ML_Compilers.md#25-precompiling-a-serving-path-in-pytorch-216)
 
 ## Triton and Custom Kernels — High-Performance GPU Programming in Python
 

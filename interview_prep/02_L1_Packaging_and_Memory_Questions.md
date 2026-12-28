@@ -8,31 +8,25 @@ Consolidated interview Q&A and worked problems from every page in `L1_Packaging_
 
 *From [Advanced_Packaging.md](../L1_Packaging_and_Memory/01_Advanced_Packaging.md)*
 
-**Q1.** *A new accelerator wants 4 compute dies + 12 HBM4 stacks on one package. HBM4 footprint with margin is ~140 mm²; compute die is ~700 mm² each. Will it fit on CoWoS-L 6× (3 500 mm²)? What about CoWoS-L 9× (5 800 mm²)?*
+**Q1.** *Can four 700 mm² compute dies and twelve 140 mm² HBM footprints fit within a 3,500 or 5,800 mm² usable area?*
 
-Active-die area: $4 \cdot 700 + 12 \cdot 140 = 2 800 + 1 680 = 4 480\,\text{mm}^2$. Add ~15% for routing/power-fanout perimeter: $\sim 5 150\,\text{mm}^2$. Doesn't fit on CoWoS-L 6×; fits on CoWoS-L 9× with little margin. The "9× by 2027" roadmap is exactly to enable this geometry.
+The footprints sum to `4 × 700 + 12 × 140 = 4,480 mm²`. Add a hypothetical 15% routing allowance to get 5,152 mm². The smaller area fails. The larger one leaves 648 mm² on paper. Check actual die shapes, edges and power routing before claiming a feasible floorplan.
 
-**Q2.** *Why is hybrid bonding mandatory for HBM4 but optional for HBM3e?*
+**Q2.** *Does a 2,048-bit HBM interface require hybrid bonding?*
 
-HBM3e is 1 024 bits @ 40 µm bump pitch — fits within the SnAg microbump regime. HBM4 doubles the bus to 2 048 bits within roughly the same base-die footprint, halving per-pin pitch into the 20–25 µm region where SnAg bridging and IMC-fatigue defects spike. Hybrid bonding's <10 µm pitch handles this, plus drops energy/bit ~10× — critical because doubling pin count doubles the PHY power budget unless energy/bit is cut.
+The interface specifies the data width. It leaves choices for assembly. Doubling contacts in the same square area would reduce pitch by a factor of √2 in an ideal grid. Real stacks also need power, ground and control signals. [SK hynix’s HBM4E production announcement](https://news.skhynix.com/en/mass-production-hbm4e/) gives a concrete counterexample to a universal bonding rule. Its eight-high part uses Advanced MR-MUF.
 
-**Q3.** *A package draws 600 A in 0.5 ns from idle. Substrate inductance is 25 pH; on-die deep-trench cap is 1.2 µF. Is the di/dt droop survivable?*
+**Q3.** *A load ramps from zero to 600 A in 0.5 ns. The supply path has 25 pH inductance and local storage is 1.2 µF. Can you certify a 100 mV droop budget?*
 
-$di/dt = 1.2 \times 10^{12}$ A/s. $\Delta V = 25\times 10^{-12} \cdot 1.2\times 10^{12} = 30$ mV. The DTC absorbs the sub-ns transient (its impedance at 1 GHz is $1/(2\pi f C) \approx 0.13$ mΩ — vanishing). So the 30 mV droop appears at the package level; with ~50 mV IR droop on top, total is ~80 mV. On a 0.7 V rail with V_dd_min ~0.6 V, margin ~20 mV. Tight but survivable; engineers would likely add LSCs to absorb the longer-tail of the transient, leaving more headroom.
+First test the assumption that all the current comes through the inductance. The slope is `1.2 × 10¹² A/s`, so `L × di/dt = 30 V`. That is incompatible with a sub-volt supply. Local charge must provide much of the fast ramp. In the opposite limit, if a capacitor supplies the whole linear ramp, it delivers `0.5 × 600 × 0.5 ns = 150 nC`. Dividing by 1.2 µF gives 125 mV. Neither limit certifies the design. Simulate current sharing, parasitic resistance and inductance, and the waveform after the ramp.
 
-**Q4.** *Estimate B200 package-level signaling power assuming 8 HBM3e stacks at 1.23 TB/s each + 10 TB/s NV-HBI, both at 0.2 pJ/bit.*
+**Q4.** *Estimate signaling power for a hypothetical package with eight 1.23 TB/s memory stacks and 10 TB/s of die-to-die traffic.*
 
-Total signaling BW: $8 \cdot 1.23 + 10 = 19.84$ TB/s = $1.587 \times 10^{14}$ bits/s. At 0.2 pJ/bit:
+Assume every path runs at its stated rate with 0.2 pJ per transmitted bit. The sum is 19.84 TB/s, or 158.72 trillion bits/s. Multiplying by energy per bit gives 31.744 W. At 1 pJ/bit the same traffic costs 158.72 W. Avoid counting the same link twice if one specification already sums both directions.
 
-$$
-P \;=\; 1.587\times 10^{14} \cdot 0.2\times 10^{-12} \;=\; 31.7\ \text{W}
-$$
+**Q5.** *How would you detect a penalty for a remote memory partition?*
 
-About 3% of the 1 000 W package — non-trivial, and the reason silicon-bridge (not organic) routing is a forced choice. On organic at 1 pJ/bit it'd be 158 W, ~16% of TDP.
-
-**Q5.** *Why does AMD's IF-AP architecture have a NUMA penalty NVIDIA's NV-HBI doesn't? Estimate the latency difference.*
-
-NV-HBI: ~10–20 ns die-to-die (cache-coherent, single GPU view). IF-AP across the IOD: every cross-XCD memory access traverses XCD→IOD fabric (~10 ns) → IOD routing (~10 ns) → IOD→destination XCD (~10 ns) → HBM access (~80 ns). Local: ~80 ns. Remote: ~110 ns. The runtime must place tensor blocks on the local XCD or pay a 30%+ access-latency tax — exactly what NCCL+ROCm topology-aware scheduling tries to do.
+Hold the working set and access pattern fixed. Compare dependent loads from local and remote allocations when placement can be controlled. Then repeat with concurrent streams. A 10 ns hop adds 20% to a 50 ns cache path and only 3.3% to a 300 ns memory path. These are illustrative latency ratios. Contention can still limit bandwidth even when the latency difference is small.
 
 ---
 
@@ -40,29 +34,28 @@ NV-HBI: ~10–20 ns die-to-die (cache-coherent, single GPU view). IF-AP across t
 
 *From [HBM_Deep_Dive.md](../L1_Packaging_and_Memory/02_HBM_Deep_Dive.md)*
 
-**Q1.** *A B200 8-HBM3e package serves 64 concurrent requests of a 70 B FP8 model. How many tokens/sec aggregate? Identify the bottleneck.*
+**Q1.** *A B200 serves 64 requests using 70 GB of weights. What is the bandwidth ceiling?*
 
-Effective BW ≈ 0.85 × 9.83 = 8.36 TB/s. Per-step weight read = 70 GB. Tokens/step = 64 (one per request). So tokens/sec = $\frac{8.36\,\text{TB/s} \cdot 64}{70\,\text{GB}} \approx 7 640$ tok/s aggregate. Bottleneck: HBM bandwidth (decode-bound). Compute is barely touched at this batch size; FP8 tensor-core capacity is ~10× idle.
+Use the [B200 memory rate](../L3_Microarchitecture/04_Blackwell_Architecture.md) of 8 TB/s and assume 85% utilization. With just one weight read per step the ceiling is `6,800 GB/s × 64 / 70 GB ≈ 6,217 tokens/s`. Now add 4,096 tokens of 320 KiB FP16 KV per sequence. Each step reads another 85.9 GB and the ceiling drops to about 2,792 tokens/s. Check the space left for workspace and KV growth, then measure realized throughput.
 
-**Q2.** *Why can't HBM raise per-pin to 20 Gbps to double bandwidth without doubling pin count?*
+**Q2.** *Which changes bandwidth more, doubling pin count or doubling pin rate?*
 
-Three compounding reasons: (a) eye opening collapses — single-ended USR signaling at 20 Gbps requires equalization (DFE/CTLE) that quintuples PHY power; (b) the TSV-stack acts as a lossy bus with skin-effect attenuation rising as √f, so 4× higher loss at 4× the Nyquist; (c) the protocol overhead (training, refresh) becomes a larger fraction of throughput. Total energy per bit at 20 Gbps would rise 2.5×, defeating the purpose. Doubling pin count via hybrid bonding stays linear in pJ/bit.
+The ideal payload is width times bit rate divided by eight. Either change doubles it. More pins cost routing area while higher rates tighten timing margins. At 2,048 bits and 16 Gb/s, the result is 4.096 TB/s per stack. [Compare this calculation with the December HBM4E announcement](../L1_Packaging_and_Memory/02_HBM_Deep_Dive.md#9-hbm4-and-hbm4e-in-production).
 
 **Q3.** *Estimate the HBM stack power that pushes a stack from refresh zone 1 to zone 2.*
 
-In the steady state, $T_j = T_{\text{ambient}} + P \cdot \theta_{\text{stack}}$. With $T_{\text{ambient}} = 35\,°$C (cold-plate inlet), zone 2 at 85 °C, and $\theta_{\text{stack}} \approx 8\,°$C/W (typical 12-Hi):
+Take a hypothetical steady-state thermal resistance of 8 °C/W, an inlet of 35 °C and a refresh threshold of 85 °C. The allowed temperature rise divided by thermal resistance gives the transition power.
 
 $$
 P_{\text{zone2}} \;=\; \frac{85 - 35}{8} \;=\; 6.25\ \text{W}
 $$
 
-So a 12-Hi HBM3e stack hits zone-2 at roughly steady ~6 W. A peak workload putting >6 W per stack will halve refresh interval and cost ~9% of bandwidth. Realistic ops budget: hold each stack to ≤5 W average.
+This threshold belongs to the assumed example. Actual refresh settings depend on the memory part, sensor location and cooling path.
 
-**Q4.** *Why does HBM4 require a logic-node base die?*
+**Q4.** *What does a logic base die contribute to an HBM stack?*
 
-Three reasons stacking: (a) PHY power per bit must drop ~30% to keep total package signaling power flat as bus width doubles; only logic-node transistors get there; (b) on-die ECC scoring at 16 TB/s requires nontrivial error-correction circuits, which need logic-density transistors; (c) the optionality of putting GPU memory-controller fragments and PIM in the base die is unlocked, reducing inter-package data movement.
+Separating interface logic from the DRAM arrays lets designers choose a process for each. In [SK hynix’s 32 GB HBM4E example](https://news.skhynix.com/en/mass-production-hbm4e/) the base die uses a 12 nm process. Eight DRAM dies at 32 Gb each supply all 32 GB. The base die adds no ninth group of DRAM bits.
 
-**Q5.** *A kernel does fully random 64 B reads from a 70 B model. Estimate effective HBM bandwidth on B200.*
+**Q5.** *What can you infer from a random-access latency?*
 
-Random access destroys row-buffer locality. Each access pays ~30 ns. 64 B per access ⇒ effective per-channel BW = 64 / (30 ns) = 2.13 GB/s. With 8 stacks × 16 channels × 2 PCs = 256 independent channels: 256 × 2.13 = 545 GB/s. Versus 9.8 TB/s peak: **5.5% of peak**. This is why prefix-cached / structured attention patterns dominate decode-time access in production engines.
-
+One stream of dependent 64-byte reads with 30 ns latency can deliver at most 2.13 GB/s. With 256 independent outstanding reads the latency bound becomes roughly 546 GB/s. That is 6.8% of an 8 TB/s interface. The number of physical channels alone does not tell you how many requests can overlap. Measure outstanding requests and row locality.

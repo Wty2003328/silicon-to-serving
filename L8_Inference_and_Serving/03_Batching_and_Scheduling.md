@@ -36,37 +36,20 @@ $$I_{\text{decode}} = \frac{2 N}{N \cdot \text{bytes}_{\text{weight}} + S \cdot 
 
 For FP16 weights, $I \approx 1$ FLOP/byte. The H100 ridge point is 295 FLOP/byte. Decode sits at **0.3% of peak compute**. The bottleneck is HBM bandwidth: weights (and KV cache entries) must be re-read every single token.
 
-### 1.3 Numerical example: Llama-3-70B on H100 SXM5
+### 1.3 Numerical example with a sharded 70B model
 
-| Parameter | Value |
-|---|---|
-| Weights (FP16) | 140 GB |
-| HBM bandwidth $\beta$ | 3.35 TB/s |
-| Peak FP16 FLOPS $\pi$ | 990 TFLOPS |
+Use a hypothetical group of workers with room for 140 GB of weights plus KV. Assume aggregate rates of 3.35 TB/s for reads and 693 TFLOP/s for the main matrix products. A single 80 GB H100 could not hold those weights.
 
-**Prefill, $S = 4096$:**
+For a 4,096-token prompt, dense projections require roughly `2 × 70 billion × 4,096 = 573.44 TFLOP`, about 827 ms at the assumed rate. Attention and communication add work.
 
-$$W = 2 \times 70 \times 10^9 \times 4096 = 573 \;\text{TFLOP}$$
+In decode, one FP16 GQA sequence at that length reads `4,096 × 327,680 = 1,342,177,280` bytes of KV per step. Assume one read of the weights for the entire batch.
 
-At 70% of peak: $573 / 693 \approx 826\;\text{ms}$ if compute-bound. Actual tensor-core utilization for prefill is typically 50--70%, giving ~800--1100 ms for a single-sequence prefill. When batched with multiple prefills, tensor cores approach saturation.
+| Batch | Weight + KV read | Time at 3.35 TB/s | Aggregate output ceiling |
+|---:|---:|---:|---:|
+| 1 | 140 + 1.342 GB | 42.2 ms | 23.7 tokens/s |
+| 64 | 140 + 85.899 GB | 67.4 ms | 949 tokens/s |
 
-**Decode, batch $B = 1$:**
-
-$$\text{Bytes per step} = 140\;\text{GB (weights)} + S \cdot \text{KV\_bytes\_per\_token}$$
-
-At $S = 4096$, KV per token = 320 KB (from [KV_Cache](01_KV_Cache.md) §2):
-
-$$Q = 140 + 4096 \times 320 \times 10^{-6} \approx 140 + 1.31 = 141.3\;\text{GB}$$
-
-$$\text{Step time} = 141.3 / 3350 \approx 42\;\text{ms} \implies 24\;\text{tok/s}$$
-
-**Decode, batch $B = 64$:**
-
-Weights are read once. KV is per-sequence. The step reads $140 + 64 \times 1.31 = 224\;\text{GB}$:
-
-$$\text{Step time} = 224 / 3350 \approx 67\;\text{ms} \implies 64 / 0.067 = 955\;\text{tok/s aggregate}$$
-
-The 67 ms step produces 64 tokens. Individual TPOT = 67 ms. Throughput scales nearly linearly because we are still bandwidth-bound and KV additions are small relative to weights. **Batching is nearly free in the bandwidth-bound regime** until KV reads dominate.
+Batching amortizes the weights, but each sequence still brings its own KV. A 50 ms step budget rules out the second row even though aggregate throughput is higher.
 
 ```mermaid
 %%{init: {"flowchart": {"defaultRenderer": "elk", "nodeSpacing": 60, "rankSpacing": 60, "htmlLabels": false}}}%%
@@ -610,34 +593,9 @@ Where $S_{\text{saved}}$ is the number of KV tokens that cannot be recovered fro
 $$\text{Swap-out cost} = \frac{S_{\text{victim}} \cdot \text{KV\_bytes\_per\_token}}{\beta_{\text{PCIe}}}$$
 $$\text{Swap-in cost} = \text{same}$$
 
-On PCIe Gen5 x16: $\beta_{\text{PCIe}} \approx 64\;\text{GB/s}$. For a sequence with $S = 4096$ tokens of Llama-3-70B FP16:
+For 4,096 tokens with the 70B geometry in §1.3, copying 1.25 GiB at an effective 50 GB/s takes 26.84 ms one way or 53.69 ms for a round trip. Compare that with the **uncached** work on resumption.
 
-$$\text{KV bytes} = 4096 \times 320\;\text{KB} = 1.25\;\text{GB}$$
-$$\text{Swap time} = 2 \times 1.25 / 64 \approx 39\;\text{ms (out + in)}$$
-
-Recompute vs swap tradeoff:
-
-| | Recompute | Swap |
-|---|---|---|
-| Memory cost | Zero (blocks freed immediately) | Host RAM proportional to swapped sequences |
-| Bandwidth cost | GPU compute + HBM BW (during re-prefill) | PCIe BW (out and in, separate from HBM) |
-| Latency on resume | Full prefill of $S_{\text{saved}}$ tokens | PCIe transfer time |
-| Best for | Short sequences, high prefix cache hit | Long sequences with valuable KV |
-| CPU RAM impact | None | Requires pinned CPU memory reservation |
-
-**Crossover point.** Swap is preferred when $t_{\text{swap}} < t_{\text{recompute}}$:
-
-$$\frac{2 \cdot S \cdot b_{kv}}{\beta_{\text{PCIe}}} < \frac{2 \cdot N \cdot S_{\text{saved}}}{\pi \cdot \eta}$$
-
-For the 70B model at 50% utilization on H100 ($\eta = 0.5$, $\pi = 990$ TFLOPS):
-
-$$S_{\text{saved}} > \frac{2 \cdot S \cdot b_{kv} \cdot \pi \cdot \eta}{2 \cdot N \cdot \beta_{\text{PCIe}}} = \frac{2 \cdot S \cdot 320\text{KB} \cdot 495 \times 10^{12}}{2 \cdot 70 \times 10^9 \cdot 64 \times 10^9}$$
-
-For $S = 4096$ with no prefix cache hits ($S_{\text{saved}} = 4096$): recompute takes $2 \times 70 \times 10^9 \times 4096 / (495 \times 10^{12}) \approx 1158$ ms. Swap takes 39 ms. Swap wins by $30\times$.
-
-With 90% prefix cache hits ($S_{\text{saved}} = 410$): recompute takes $\approx 116$ ms. Swap takes 39 ms. Still swap, but the gap narrows. At 95%+ prefix hit rates, recompute becomes competitive.
-
-vLLM's default heuristic: recompute for newly admitted requests that haven't started decoding (no investment lost), swap for in-flight decode sequences (preserves KV compute).
+At an assumed 495 TFLOP/s, rebuilding all 4,096 tokens costs about `573.44 / 495 = 1.16 s` of projection work. If the prefix cache still holds 4,000 tokens, rebuilding only 96 costs `96 × 140 billion / (495 × 10¹²) ≈ 27 ms` before attention. That can favor recomputation over swapping the entire request. If the swap itself can skip those 4,000 shared tokens, recompute both costs with the smaller payload.
 
 ### 9.3 Victim selection
 
@@ -668,11 +626,7 @@ Choosing which request to preempt is a multi-criteria decision:
 
 ### 10.1 Definitions
 
-| Metric | Formula | User-visible meaning |
-|---|---|---|
-| TTFT | $T_{\text{queue}} + T_{\text{prefill}}$ | Time from request submission to first streamed token |
-| TPOT | $T_{\text{step}}$ (for the user's slot) | Time between consecutive output tokens |
-| End-to-end | TTFT + TPOT $\times$ (output\_tokens $- 1$) | Total request latency |
+Measure TTFT from submission to first output. For $n>1$ output tokens, average the elapsed time from the first to the last token over $n-1$ intervals to get TPOT. Under regular single-token decode this is close to step time. When an event contains multiple tokens, [stream gaps and TPOT differ](14_Observability_and_Debugging.md#14-worked-example-with-bundled-tokens).
 
 ### 10.2 TPOT as a function of batch size
 
@@ -698,36 +652,13 @@ Define $B^*$ as the batch size where TPOT reaches the SLO threshold:
 
 $$B^* = \frac{T_{\text{SLO}} - T_0}{k}$$
 
-Operating at $B > B^*$ violates the TPOT SLO. Operating at $B \ll B^*$ wastes throughput. The scheduling target is $B \approx 0.8 \cdot B^*$ to leave headroom for variance.
+Treat this as a bandwidth bound. Leave headroom for step variance and check memory separately.
 
-**Worked example: Llama-3-70B FP16 on 2$\times$ H100 (TP=2, aggregate HBM bandwidth $\beta = 6.7$ TB/s, i.e., $2 \times 3.35$ TB/s)**
-
-$$T_0 = \frac{140\;\text{GB}}{6700\;\text{GB/s}} = 20.9\;\text{ms}$$
-
-KV per token: 320 KB. At $\bar{S} = 4096$: $k = 4096 \times 320 \times 10^{-6} / 6700 = 0.196\;\text{ms/sequence}$.
-
-$$\text{TPOT}(B) = 20.9 + 0.196 \cdot B \;\text{ms}$$
-
-For $T_{\text{SLO}} = 50\;\text{ms}$:
-
-$$B^* = \frac{50 - 20.9}{0.196} \approx 148$$
-
-Operating target: $B \approx 120$ sequences concurrent. At this batch:
-
-$$\text{TPOT}(120) = 20.9 + 0.196 \times 120 = 44.4\;\text{ms}$$
-$$\text{Throughput} = 120 / 0.0444 = 2703\;\text{tok/s}$$
+For a pair of H100s assume 6,700 GB/s aggregate read bandwidth and 140 GB of FP16 weights. The ideal weight read alone takes 20.90 ms. Each 4,096-token sequence adds 1.342 GB from §1.3, or 0.2003 ms. A 50 ms budget allows `floor((0.050 × 6,700 − 140) / 1.34217728) = 145` sequences on bandwidth alone.
 
 ### 10.4 KV pool capacity constraint
 
-The above assumes infinite KV memory. In reality:
-
-$$B_{\max} = \frac{M_{\text{KV}}}{\bar{S} \cdot b_{kv}}$$
-
-For 2$\times$ H100 with 15 GB KV pool each (30 GB total), $\bar{S} = 4096$, $b_{kv} = 320$ KB:
-
-$$B_{\max} = \frac{30 \times 10^9}{4096 \times 327\,680} \approx 22\;\text{sequences}$$
-
-The capacity constraint ($B_{\max} = 22$) binds long before the TPOT constraint ($B^* = 148$). This is typical for large models at long contexts. **The system is KV-capacity-limited, not bandwidth-limited.** This motivates KV compression (FP8 KV, GQA, MLA), weight quantization (to free HBM for KV), and prefix caching.
+Two 80 GB GPUs with 140 GB of weights and 5 GB of other allocations have **15 GB total** left for KV. Only `floor(15 / 1.34217728) = 11` sequences fit. Check both constraints before setting the admission cap and reserve space for growth. A larger batch limit alone cannot admit a twelfth sequence.
 
 ---
 
@@ -735,11 +666,7 @@ The capacity constraint ($B_{\max} = 22$) binds long before the TPOT constraint 
 
 ### 11.1 The noisy neighbor problem
 
-A single request with a 32K-token prompt consumes:
-
-$$32{,}768 \times 320\;\text{KB} = 10\;\text{GB of KV cache}$$
-
-That is one-third of the 30 GB KV pool in the example above. When this request is admitted, it may force preemption of other tenants' sequences. Worse, its prefill (even chunked) degrades TPOT for everyone sharing the step.
+One 32,768-token request of the same shape needs 10 GiB (10.74 GB). That leaves room for just three 4,096-token requests out of the previous eleven. Even if the scheduler chunks its prefill, the long request keeps its accumulated cache. A token budget per step and a memory budget per tenant address different forms of interference.
 
 ### 11.2 Per-tenant quotas
 
@@ -791,63 +718,22 @@ vLLM, SGLang, and TRT-LLM all fold speculation into the step loop. The scheduler
 
 ---
 
-## 13. Complete Worked Example: End-to-End Scheduling Trace
+## 13. Complete worked example with arrivals
 
-Consider a server running Llama-3-70B on 2$\times$ H100 with:
+Use a toy scheduler with 10 token slots per iteration, four active sequences, eight prefill tokens per chunk and enough free KV. Give each ongoing decode one slot first. In the remaining slots process prompts in arrival order. Each final prefill chunk produces the request’s first output token.
 
-- $B_{\text{tok}} = 4096$ tokens/step
-- $B_{\text{seq}} = 64$ sequences
-- $M_{\text{KV}} = 30$ GB
-- Chunk size $C = 1024$
-- TPOT SLO = 50 ms, TTFT SLO = 2000 ms
+A and B are decoding. A needs two more outputs. C arrives with a 13-token prompt. D arrives just before iteration 2 with a four-token prompt.
 
-**Timeline:**
+| Iteration | Decode slots | Prefill slots | Result |
+|---|---|---|---|
+| 1 | A, B | C takes 8 | C has 5 prompt tokens left |
+| 2 | A, B | C takes 5, D takes 3 | A exits, C emits token one, D has 1 left |
+| 3 | B, C | D takes 1 | D emits token one, 7 slots idle |
+| 4 | B, C, D | None | Three streams advance together |
 
-```text
-t=0ms   Request R1 arrives. Prompt=2048 tokens.
-        KV needed: 2048×320KB = 640 MB. Pool has 30 GB. Admit.
-        Prefill chunk 1: 1024 tokens. Step time ≈ 30ms.
-        KV allocated: 1024 slots.
+Assume B, C and D continue through iteration 4. With illustrative step durations of 30, 36, 18 and 12 ms, C sees its first output after 66 ms. D waits 54 ms from arrival. B sees a maximum gap of 36 ms. If D’s entire prompt had to fit in one iteration, the last three slots of iteration 2 would have been unusable for D.
 
-t=30ms  Prefill chunk 2: remaining 1024 tokens. Step time ≈ 30ms.
-        R1 produces first output token. TTFT = 60ms.
-        R1 enters decode phase. KV: 2049 slots.
-
-t=60ms  Request R2 arrives. Prompt=512 tokens.
-        Prefill in one chunk (512 < 1024). Step contains R1 decode + R2 prefill.
-        Step time ≈ 22ms + 15ms = 37ms.
-
-t=97ms  R1 decode + R2 decode. Step time ≈ 22ms + 2-seq overhead ≈ 23ms.
-
-t=120ms Request R3 arrives. Prompt=8192 tokens.
-        KV needed for full context: 8192×320KB = 2.5 GB. Pool has ~29 GB free. Admit.
-        Chunk 1: 1024 tokens. Step: R1+R2 decode + R3 chunk. Time ≈ 42ms.
-
-t=162ms R3 chunk 2: 1024 tokens. Step: R1+R2 decode + R3 chunk. Time ≈ 42ms.
-
-...
-
-t=540ms R3 chunk 8: final 0 tokens (8192/1024=8 chunks).
-        R3 produces first token. TTFT = 540-120 = 420ms. Well within 2000ms SLO.
-        R3 enters decode. Now 3 active decode sequences.
-
-t=560ms Request R4 arrives. Prompt=16384 tokens.
-        KV needed: 16384×320KB = 5 GB.
-        But wait: R1 has generated 12 tokens (KV=2060), R2 has generated 11 (KV=523),
-        R3 has generated 1 (KV=8193). Total KV in use: ~3.6 GB. Pool has 26.4 GB free.
-        Admit R4. Chunk prefill begins (16 chunks of 1024).
-
-...R4 spreads its prefill across 16 steps, each interleaved with 3 ongoing decodes.
-
-t=1200ms R4 finishes prefill. TTFT = 1200-560 = 640ms. Under SLO.
-         4 concurrent decode sequences. TPOT ≈ 22ms (well under 50ms SLO).
-```
-
-**Key observations:**
-
-- Chunked prefill kept each step's TPOT under 45ms even while processing R3's 8K-prompt and R4's 16K-prompt.
-- R1 and R2 experienced no TPOT spikes above 42ms during R3/R4 admission.
-- Without chunking, R4's 16K prefill would take ~400ms in one step, producing a 400ms TPOT spike for all active sequences -- violating the 50ms SLO.
+Now check memory. Suppose C and D share no prefix and both use 16-token pages. By the end of iteration 2 their combined 16 prompt tokens occupy **two** pages because the partial tails belong to separate requests. Spare token slots in an iteration cannot solve a shortage of physical pages.
 
 ---
 
@@ -887,18 +773,14 @@ t=1200ms R4 finishes prefill. TTFT = 1200-560 = 640ms. Under SLO.
 
 ---
 
-## 16. Numbers to Memorize
+## 16. Checks before admitting a request
 
-| Quantity | Value | Why it matters |
+| Check | Example | What could break the estimate? |
 |---|---|---|
-| Decode arithmetic intensity | ~1 FLOP/byte vs H100 ridge 295 → **0.3% of peak** | decode is HBM-bandwidth-bound |
-| Decode step (70B FP16, 3.35 TB/s) | ~42 ms (re-read 140 GB weights) | batching adds tokens, not weight reads |
-| Continuous batching gain | B=64 in one ~67 ms step → 64 tokens, near-linear | "batching is nearly free" until KV reads dominate |
-| Static batching efficiency | only **10–40%** of peak under realistic length variance | padding + idle slots = 60–90% lost |
-| Padding waste (static) | 40–80% of FLOPs at 50–500-token output spread | the reason continuous batching exists |
-| Prefill tensor-core util | 50–70% single-seq → saturates when batched | prefill is compute-bound |
-| Chunked-prefill purpose | split long prompts → avoid TPOT spikes | bounds prefill's head-of-line blocking |
-| SLO triad | TTFT (prefill) · TPOT/ITL (decode) · throughput | independently tuned, jointly constrained |
+| Step bandwidth | 67.4 ms for batch 64 in §1.3 | Reduced bandwidth under contention |
+| Cache capacity | 11 sequences in §10.4 | Block rounding or growth |
+| Iteration budget | 2 decodes and 8 prefill tokens in §13 | Independent limits on sequences and token types |
+| Latency | B waits at most 36 ms in §13 | Queuing or multiple tokens per streamed event |
 
 ---
 

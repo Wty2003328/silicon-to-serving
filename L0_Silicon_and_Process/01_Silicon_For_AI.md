@@ -55,7 +55,7 @@ $$
 I_{\text{off}} \;\propto\; 10^{-V_{th}/S}
 $$
 
-so **every 60 mV reduction in V_th raises leakage by 10×.** A modern accelerator carries 100–300 MB of on-die SRAM (L2, TMEM, register file), much of it idle during memory-bound decode. If S relaxes from 70 to 100 mV/decade because of a half-baked GAAFET ramp, idle leakage jumps roughly $10^{(100-70)/70} \approx 2.7\times$ — easily 50 W extra burned in the L2 bank, with zero useful FLOPS produced.
+At S = 60 mV/decade, lowering the threshold by 60 mV raises the modeled leakage tenfold. For a separate swing comparison, hold the threshold at 200 mV, temperature and prefactor fixed. Changing S from 70 to 100 mV/decade raises leakage by 10^(200/70 − 200/100) ≈ 7.2×. Total idle power also depends on cell count, power gating and other leakage paths.
 
 This is why N2 (GAAFET) matters more for **idle** than for peak: peak power is dominated by switching, but idle is dominated by leakage, and leakage *is* subthreshold swing.
 
@@ -136,7 +136,7 @@ Choosing 9T everywhere wastes ~40% of die area; choosing 6T everywhere caps tens
 
 ### 2.3 Pin access and the new bottleneck
 
-At sub-3 nm, the limiter is no longer transistor density but **pin access**: the metal layer above the cell must reach every input pin without DRC (design-rule check) violations. EDA tools route below 50% utilization on N2 for this reason. Backside power delivery (§7) directly addresses this by removing power rails from the front-side metal, recovering ~10–20% of the routing budget.
+A denser cell still needs space for a legal route to each input and output pin. Routing conflicts can cap the fraction of a block that can be filled with cells. Moving power delivery behind the transistors (§7) or allowing more flexible metal shapes (§4.4) can free tracks for signaling.
 
 ---
 
@@ -149,24 +149,23 @@ Since ~28 nm, node numbers stopped corresponding to physical gate length. The ho
 - **CPP** (Contacted Poly Pitch): minimum spacing between gate centers. Bounds horizontal cell area.
 - **MP** (Metal Pitch): minimum spacing between Metal-1 wires. Bounds wiring density.
 - **FP** (Fin Pitch) or **NSP** (Nanosheet Pitch): bounds drive current per cell-track.
-- **MTr/mm²** (Megatransistors per mm²): the density metric, computed via standard NAND2 + SRAM bitcell weighting (60% logic / 40% SRAM by industry convention):
+- **MTr/mm²** means millions of transistors per square millimeter. For a toy block with 60% of its area in NAND2 logic and 40% in SRAM, the area-weighted density is
 
 $$
 \rho_{\text{eff}} \;=\; 0.6 \cdot \rho_{\text{logic, NAND2}} \;+\; 0.4 \cdot \rho_{\text{SRAM, 6T}}
 $$
 
-### 3.2 The 2024–2026 node matrix
+### 3.2 Reading a foundry roadmap
 
-| Node | Foundry | Device | CPP / MP (nm) | $\rho_{\text{eff}}$ (MTr/mm²) | $V_{dd}$ nominal | Frontier AI part |
-|---|---|---|---|---|---|---|
-| TSMC 4N / 4NP | TSMC | FinFET | ~50 / 28 | 140–150 | 0.75 V | H100, B100, B200, B300 |
-| TSMC N3E / N3P | TSMC | FinFET | ~45 / 22 | 200–215 | 0.65–0.70 V | MI355X, Trainium-3 |
-| TSMC N2 / N2P | TSMC | GAAFET (nanosheet) | ~40 / 20 | 250–290 | 0.60–0.65 V | MI400 (late 2026), Rubin R100 |
-| TSMC A16 | TSMC | GAAFET + BSPDN | ~38 / 18 | ~310 | 0.60 V | Rubin Ultra (2027) |
-| Intel 18A | Intel | RibbonFET + PowerVia | ~38 / 19 | ~270 | 0.60 V | Gaudi-4-class (2027) |
-| Samsung SF2 | Samsung | GAAFET | ~42 / 21 | ~230 | 0.65 V | (limited AI volume) |
-| SMIC N+1 (7 nm class) | SMIC | FinFET, DUV multi-patterning | ~57 / 36 | ~85 | 0.78 V | Ascend 910B / 910C |
-| SMIC N+2 (5 nm class, est.) | SMIC | FinFET | ~52 / 32 | ~110 | 0.74 V | Ascend 910D (rumored) |
+A process name groups device, interconnect and design-rule choices. Identify the transistor architecture, the power delivery option, and the maturity of the process before assigning it to a product.
+
+| Process | What the manufacturer disclosed | How to use the information |
+|---|---|---|
+| TSMC N2 | Nanosheet technology entered volume production in Q4 2025 | Establishes a manufacturing milestone |
+| TSMC N2P and A16 | TSMC scheduled both for H2 2026 in its 2025 annual report. A16 adds Super Power Rail | Treat this date as a forecast from that report. Check product-specific disclosures for actual adoption |
+| Intel 18A | Integrates RibbonFET gate-all-around devices and PowerVia | A transistor change and a power-routing change can occur in the same process generation |
+
+The voltage in the next example is a design assumption. Frequency, temperature and library selection influence the operating point on a given process. [TSMC 2025 annual report](https://investor.tsmc.com/static/annualReports/2025/english/index.html) · [Intel device engineering](https://www.intel.com/content/www/us/en/foundry/process/18a.html)
 
 ### 3.3 The voltage scaling lever
 
@@ -232,18 +231,17 @@ $$
 A_{\text{reticle}} \;=\; 26\,\text{mm} \times 33\,\text{mm} \;=\; 858\ \text{mm}^2
 $$
 
-This is the **largest monolithic die that can ever be made on a 0.33-NA EUV scanner**, full stop. The H100 die is ~814 mm². The B200 reaches the wall by being two ~800 mm² dies bridged together (NV-HBI, see L1).
-
-High-NA halves the field in one axis to 26 × 16.5 mm = **429 mm²**, a brutal regression. Two sub-options exist:
-
-- **Stitched exposures** — print two adjacent fields and align them to <1 nm. Adds yield and registration risk; only TSMC and Intel are pursuing this for production.
-- **Smaller die + more aggressive packaging** — break logic into 4–6 chiplets and accept the inter-die signaling tax.
-
-For the entire Rubin / Rubin-Ultra generation, expect the second option: **die area shrinks, package area grows**.
+Anamorphic optics on the 0.55-NA scanner shrink one dimension of the exposure field, giving 26 × 16.5 mm = 429 mm². A 20 × 20 mm die has an area of only 400 mm², yet neither orientation fits that field. A designer can consider stitched exposures with alignment constraints, or partition the logic across dies and budget the new inter-die traffic. [ASML High-NA optics](https://www.asml.com/products/euv-lithography-systems/twinscan-exe-5000)
 
 ### 4.3 EUV scanner economics
 
-A single ASML NXE:3800E EUV tool: ~$200 M, ~5 wafers per hour at full reticle exposure with 30 mJ/cm² source. A High-NA EXE:5200: ~$380 M, ~3 wph. EUV throughput, not transistor cost, is what limits frontier-node wafer volumes — TSMC has fewer than 200 EUV tools globally as of 2026, and ASML's EUV lead time is 18+ months. **This is why your Blackwell allocation has a quota.**
+Scanner productivity counts wafer passes. ASML reported a record of 230 wafers per hour on the NXE:3800E. A toy line averaging 200 wafer passes per hour with 90% availability and 20 EUV passes per completed wafer supports at most 200 × 24 × 0.9 / 20 = 216 wafer starts per day per scanner in steady state. The fab also needs sufficient etch, deposition and inspection capacity. [ASML 2026 AGM presentation, slide 15](https://ourbrand.asml.com/asset/d5e933d7-78d0-406c-aed7-a46626e63381/2026_-AGM-_presentation.pdf#page=15)
+
+### 4.4 Curved metal tracks at IEDM 2026
+
+Suppose two neighboring wires on the lowest metal layer (M0) need a short lateral connection. With a one-direction routing rule, a designer may have to go up through a via, cross on M1, then return through another via. A bend printed directly on M0 could save that M1 segment and both vias, leaving more room for neighboring cells.
+
+On December 14, imec, Samsung and ASML described a high-NA single-exposure experiment with curvilinear tracks and electrical tests for opens and shorts at an 18 nm pitch. A companion layout study found 11% more M1 routing resources available between cells. The electrical tests establish feasibility on test structures. Estimating chip yield or speed would require full-chip evidence. [IEDM paper 21-1 and imec research summary](https://www.imec-int.com/en/press/samsung-imec-and-asml-demonstrate-high-na-euv-single-patterning-curvilinear-metal-layouts)
 
 ---
 
@@ -311,7 +309,7 @@ Process wafers are the raw material; everything downstream (packaging, HBM, test
 |---|---|---|
 | TSMC N5 / N4 | ~$16,000 | Mature volume, multi-source mask sets |
 | TSMC N3E / N3P | ~$20,000 | EUV-heavy (20+ layers), tight supply |
-| TSMC N2 (projected) | ~$25,000 | First GAAFET, mask cost dominates |
+| TSMC N2 (illustrative cost) | ~$25,000 | Recalculate for the actual wafer and mask contract |
 
 **Dies per wafer.** A 300 mm wafer has area $\pi \cdot 150^2 \approx 70{,}686$ mm². A reticle-limited H100-class die at ~814 mm² yields ~72 gross dies after accounting for wafer-edge exclusion and die-to-die scribe streets (simple geometric packing; real layouts lose the perimeter ring).
 
@@ -440,42 +438,21 @@ $$
 \Delta V_{\text{ac}} \;=\; L \cdot \frac{di}{dt}
 $$
 
-A `wgmma` instruction wakes ~64 tensor pipes simultaneously. Order-of-magnitude: $\Delta i = 500$ A in $\Delta t = 1$ ns ⇒ $di/dt = 5 \times 10^{11}$ A/s. With $L_{\text{pkg}} = 100$ pH (a realistic flip-chip + TSV inductance):
+The current in this expression is the current through the inductance. A local capacitor can supply part of a sudden load increase before current rises in the package connection.
+
+1. Suppose the current through a 100 pH connection rises by 0.5 A in 1 ns. Its slope is 5 × 10⁸ A/s, giving 0.050 V, or 50 mV.
+2. With the earlier 71 mV resistive loss, a coincident 50 mV transient would leave 700 − 71 − 50 = 579 mV, below a hypothetical 600 mV timing limit.
+3. Substituting a whole-chip 500 A step over the same nanosecond gives **50 V**. A 0.7 V supply cannot drive that prescribed slope through the assumed inductance. Model current sharing between the supply and local decoupling before predicting an actual waveform.
+
+### 7.4 Sizing local decoupling
+
+A capacitor supplies charge as its voltage drops. Size it using the **allowed voltage change**. For current deficit $I_{load}-I_{supply}$ over an interval, the ideal charge balance is
 
 $$
-\Delta V_{\text{ac}} \;=\; 10^{-10} \cdot 5 \times 10^{11} \;=\; 50\ \text{mV}
+C \geq \frac{\int (I_{load}-I_{supply})\,dt}{\Delta V_{allowed}}.
 $$
 
-Stack on top of the 71 mV IR droop and the supply collapses to $700 - 71 - 50 = 579$ mV. If the cell library's $V_{dd,\min}$ is 600 mV, **the chip silently fails timing on that cycle** — manifesting as an XID error or, worse, silent data corruption.
-
-```mermaid
-%%{init: {"flowchart": {"defaultRenderer": "elk", "nodeSpacing": 60, "rankSpacing": 60, "htmlLabels": false}}}%%
-xychart-beta
-    title "Voltage at transistor during a wgmma current burst"
-    x-axis "Time (ns)" [0, 1, 2, 3, 4, 5, 6, 7, 8]
-    y-axis "V_dd at transistor (V)" 0.55 --> 0.72
-    line "V_dd nominal (0.70 V)" [0.70, 0.70, 0.70, 0.70, 0.70, 0.70,<br/>0.70, 0.70, 0.70]
-    line "V_dd_min floor (0.60 V)" [0.60, 0.60, 0.60, 0.60, 0.60, 0.60,<br/>0.60, 0.60, 0.60]
-    line "Actual transistor V (IR + di/dt)" [0.70, 0.70, 0.63, 0.58, 0.59, 0.62,<br/>0.65, 0.68, 0.70]
-```
-
-Below `V_dd_min`, flip-flops fail to latch — silent data corruption or hard XID error.
-
-### 7.4 The deep-trench-cap defense
-
-To absorb the di/dt transient, dies embed **deep-trench capacitors (DTCs)** directly in the substrate, sized via charge balance:
-
-$$
-Q_{\text{DTC}} \;=\; C_{\text{DTC}} \cdot V_{dd} \;\geq\; I_{\text{burst}} \cdot t_{\text{burst}}
-$$
-
-For $I_{\text{burst}} = 500$ A over $t_{\text{burst}} = 1$ ns and $V_{dd} = 0.7$ V:
-
-$$
-C_{\text{DTC}} \;\geq\; \frac{500 \cdot 10^{-9}}{0.7} \;\approx\; 715\ \text{nF}
-$$
-
-Several hundred nanofarads of on-die capacitance, distributed across the floor plan. DTCs typically eat 5–10% of die area on frontier accelerators — pure overhead, no FLOPS, but mandatory.
+With a constant deficit of 500 A for 1 ns and 20 mV reserved for capacitor discharge, the charge is 500 nC and the ideal capacitance is 500 nC / 0.020 V = **25 µF**. A linear ramp from zero to the same deficit halves the required charge. This estimate covers the combined local reservoir. Series resistance, inductance and placement determine which capacitors, including on-die deep-trench capacitors, can deliver that charge in time.
 
 ### 7.5 Front-side vs back-side PDN
 
@@ -511,38 +488,13 @@ flowchart TB
     classDef tr fill:#cbd5e1,stroke:#475569,color:#000
 ```
 
-Backside PDN (TSMC's term) / PowerVia (Intel's term) moves all power rails to the *back* of the wafer. Two consequences:
-
-- **Big metal for power:** the back-side metal can be 5–10× thicker than M1/M2 on the front, dropping $R_{\text{PDN}}$ by ~5×, which directly cuts both IR droop and PDN $I^2R$ loss.
-- **Front-side routing freed:** the signal routing budget grows ~15–20%, partially recovering the pin-access bottleneck of §2.3.
-
-Both of these compound: lower droop ⇒ can run at lower V_dd_nom ⇒ V² lever harvested again ⇒ another ~10% dynamic power reduction. This is why **A16 and 18A are the first nodes where 2.5 GHz tensor cores at <1 W per FMA pipeline are seriously projected**.
+Backside power delivery routes supply current through a network on the opposite side of the transistor layer. This can shorten supply paths and free front-side routing resources for signals. A designer can spend the recovered margin on voltage, frequency, or reliability.
 
 ### 7.6 BSPDN implementations: Super Power Rail and PowerVia
 
-The concept of §7.5 is realized in two production-grade flows:
+TSMC calls its A16 approach Super Power Rail. Intel’s 18A combines PowerVia and RibbonFET. Fabrication requires access to the wafer backside, reliable alignment and low-resistance connections to the devices. [TSMC process roadmap](https://investor.tsmc.com/static/annualReports/2025/english/index.html) · [Intel PowerVia](https://www.intel.com/content/www/us/en/foundry/process/18a.html)
 
-**TSMC A16 "Super Power Rail" (SPR).** Power rails are routed on the **backside** of the wafer — below the transistor layer — while all signal routing stays on the front side. After front-end-of-line (FEOL) transistor fabrication, the wafer is flipped, thinned, and backside silicon is etched to expose buried oxide contacts. Thick copper or tungsten metallization on the back forms a low-resistance power mesh that connects to front-side transistors through nano-TSVs (nTSVs) punched through the buried oxide. Front-side metal layers M0–M14 are then dedicated entirely to signal routing.
-
-**Intel PowerVia (Intel 4 / Intel 3).** The same structural idea: a dedicated power layer on the die backside, connected to transistors through through-silicon vias that pass through the buried oxide layer. Intel demonstrated PowerVia on a test chip in mid-2023, with production integration on Intel 18A for 2025–2026 products.
-
-**Quantified benefits:**
-
-| Metric | Front-side PDN (N3) | Back-side PDN (A16 / 18A) |
-|---|---|---|
-| $R_{\text{PDN}}$ | ~50 $\mu\Omega$ | ~10 $\mu\Omega$ (~5× lower) |
-| IR drop at 1 430 A | ~71 mV (10% of 0.7 V) | ~14 mV (~2% of 0.7 V) |
-| Front-side metal for signals | ~85% (power steals 15%) | ~100% |
-| Signal routing layers freed | — | 2–3 layers recovered |
-| Max current density | ~1 A/$\mu$m² (EM-limited) | ~5 A/$\mu$m² (thicker backside metal) |
-
-The IR drop reduction of ~30% at the transistor level is the headline number, but the routability gain is equally important: freeing 2–3 metal layers on the front side directly alleviates the pin-access bottleneck of §2.3, raising achievable utilization from ~50% to ~65% on N2-class standard cells.
-
-**Manufacturing challenge.** Thinning the wafer to ~500 $\mu$m after FEOL, then selectively removing more silicon to expose backside contacts, is a high-risk step. The wafer becomes fragile and must be handled on a carrier substrate. Alignment of backside vias to frontside contacts requires sub-10 nm overlay accuracy — comparable to the metal-layer alignment budget itself. Defect density on the backside metal adds a new yield term that did not previously exist.
-
-**Production timeline:** Intel PowerVia on 18A in 2025; TSMC A16 SPR in 2026–2027. This is the most significant process innovation since FinFET for high-power designs.
-
-**Why BSPDN is not optional for 1 000 W+ accelerators.** At 1 000 W per die, the IR drop budget is ~5% of $V_{dd}$. On a front-side PDN at N3 dimensions, power delivery alone would consume 3–4% of $V_{dd}$ in IR drop, leaving almost no margin for di/dt transients (§7.3) and voltage-guardband variation. The B300 targets 1 000 W at 0.65 V — that's ~1 540 A through a PDN that simply cannot exist on the front side at these dimensions. BSPDN is a prerequisite, not an optimization, for the Blackwell/Rubin power envelope.
+**Worked droop budget.** Suppose a design draws 1,430 A on a 0.70 V rail and allows a total 5% drop, or 35 mV. Reserve 15 mV for transients, leaving 20 mV for DC loss. The effective path resistance must then stay below 20 mV / 1,430 A ≈ 14 µΩ. A hypothetical 50 µΩ supply network loses 71.5 mV, while a 10 µΩ network loses 14.3 mV and passes this DC check. Those resistances are example inputs. Sign-off requires the actual package, die, and current distribution.
 
 ---
 
@@ -591,7 +543,7 @@ Already above the 105 °C silicon-degradation threshold. With slightly worse TIM
 | Forced air, heatsink | ~75 W/cm² | < 400 W parts (consumer GPU) |
 | Direct-to-chip cold plate, water | ~500 W/cm² | H100, B200, MI355X |
 | Two-phase D2C / immersion | ~800 W/cm² | GB300 (projected) |
-| Microfluidic etched in silicon | ~1 500 W/cm² | research, possibly Rubin-Ultra |
+| Microfluidic etched in silicon | ~1 500 W/cm² | experimental cooling approach |
 
 A B200 die at 1 000 W over ~1 600 mm² ⇒ 62.5 W/cm² *averaged*, but local hotspots in the tensor core arrays exceed 400 W/cm². Cold-plate flow rate (typical ~5 L/min per accelerator at 35 °C inlet) determines whether the local hotspot makes it out before the junction crosses 100 °C.
 
@@ -697,7 +649,7 @@ Dark silicon is one of the structural motivations for chiplet-based designs. Spl
 - The power delivery network is simpler per chiplet, reducing IR droop and enabling higher utilization of the active silicon.
 - Manufacturing yield improves (smaller dies yield better, per §5), but the power-management advantage is equally important.
 
-This is why the Blackwell B200 uses two ~800 mm² dies on CoWoS-L rather than one ~1,600 mm² monolithic die (which would exceed the reticle limit anyway) — and why future Rubin Ultra designs with quad-die packages carry independent power domains per die.
+A multi-die accelerator can partition a design that exceeds one exposure field. The package then has to carry the traffic crossing the partition. Blackwell links two dies via NV-HBI. The power spent on those transfers depends on the traffic and energy per bit. [NVIDIA Blackwell](https://www.nvidia.com/en-us/data-center/technologies/blackwell-architecture/)
 
 ---
 
@@ -742,7 +694,7 @@ Every higher-layer optimization in this notebook is, somewhere, a workaround for
 |---|---|---|
 | Subthreshold-swing room-temp limit | 59.5 mV/decade | Caps how low V_th and V_dd can fall |
 | Reticle field, 0.33-NA EUV | 26 × 33 mm = 858 mm² | Max monolithic die area |
-| Reticle field, 0.55-NA High-NA | 26 × 16.5 mm = 429 mm² | Forces more chiplets in Rubin-class |
+| Reticle field, 0.55-NA High-NA | 26 × 16.5 mm = 429 mm² | Single-exposure limit |
 | Si interposer stitching ceiling | ~3.3× reticle ≈ 2 800 mm² | Why CoWoS-S can't host B200 |
 | Inter-die signaling, organic | ~1 pJ/bit | Cross-package link energy floor |
 | Inter-die signaling, Si bridge | ~0.2 pJ/bit | NV-HBI, EMIB |
@@ -756,10 +708,10 @@ Every higher-layer optimization in this notebook is, somewhere, a workaround for
 | Heat flux, D2C water ceiling | ~500 W/cm² | Current frontier |
 | Junction-temp degradation threshold | ~105 °C | TIM materials margin |
 | Rack power, GB200 NVL72 | ~140 kW | Forces facility re-engineering |
-| BSPDN $R_{\text{PDN}}$ reduction | ~5× vs front-side | Enables 1 000 W+ at 0.65 V |
+| DC power-grid drop | current × effective resistance | Budget transient droop separately |
 | TSMC N5 wafer price | ~$16,000 | Die cost is a fraction of assembled-GPU price |
 | H100-class die cost (silicon only) | ~$275 | Packaging + HBM = 10× the silicon cost |
-| High-NA reticle field | 429 mm² | Forces chiplet disaggregation in Rubin+ |
+| High-NA metal routing study | 18 nm pitch | electrically tested line structures, §4.4 |
 | Air-cooling rack ceiling | ~40 kW | Below NVL72's 120 kW; liquid mandatory |
 | PUE, state-of-art AI cluster | 1.05–1.15 | 5–15% overhead on top of IT load |
 | 100 MW cluster electricity | ~$70 M/year at PUE 1.1 | 10–25% of 3-year TCO depending on region |

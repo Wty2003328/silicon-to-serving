@@ -429,13 +429,7 @@ Doubling context doubles the attention state in all three cases. The recurrent p
 
 ### 7.3 Prefill latency
 
-For prefill, the comparison reverses slightly. Transformer attention is $O(S^{2}d)$ but maps efficiently to tensor-core GEMM. Mamba-2's parallel scan is $O(SNd)$ with lower constant but does not use standard tensor-core operations. In practice:
-
-- $S < 4K$: Transformer prefill is faster (GEMM utilization is high).
-- $4K < S < 32K$: Roughly tied.
-- $S > 32K$: Mamba-2 prefill wins (the $O(S)$ vs $O(S^{2})$ gap opens).
-
-At $S = 128K$, a pure Mamba-2 model prefills roughly 30x faster than a Transformer with full attention on the same hardware.
+[Mamba-2](https://arxiv.org/abs/2405.21060) splits the sequence into chunks. Matrix multiplications handle interactions inside a chunk. A compact state carries information across chunks. For a fixed state width, doubling sequence length doubles the number of chunks. Full attention instead has roughly four times as many token pairs. Both methods can use matrix hardware, so measure the crossover on the actual model with matched prompt lengths, batch sizes and precision.
 
 ---
 
@@ -491,9 +485,9 @@ flowchart TD
 | 14 | Pure Mamba KV per layer | ~1 KB | $N \times 2$ bytes |
 | 15 | Transformer KV per layer (MHA, 128K) | ~256 MB | $2 h d_h S$ |
 | 16 | Transformer KV per layer (GQA-8, 128K) | ~32 MB | 8x fewer KV heads |
-| 17 | Mamba-2 prefill speedup at 128K | ~30x vs Transformer | $O(S)$ vs $O(S^{2})$ |
+| 17 | Mamba-2 chunk count | Doubles when sequence length doubles | Fixed chunk size |
 | 18 | Mamba-2 tensor-core utilization | ~60–70% FP8 | via SSD mapping |
-| 19 | B200 concurrent requests (7B hybrid, 128K) | ~185 | vs 23 for MHA |
+| 19 | Hybrid cache capacity | 158 sequences | §7.2 with 160 GiB and 16,384 tokens |
 | 20 | Pure SSM needle-in-haystack drop | 98% → 62% | without attention |
 | 21 | Hybrid (1-in-4 attn) needle accuracy | ~95%+ | acceptable quality |
 | 22 | Zamba parameters | 7B | single shared attention block |
@@ -520,7 +514,7 @@ Define $\bar{K}_j = \mathbf{C}\bar{\mathbf{A}}^{j}\bar{\mathbf{B}}$. Then $y_k =
 
 Transformer attention: $O(S^{2}d) = O((10^{6})^{2} \times 4096) = 4 \times 10^{15}$ FLOPs per attention layer. At 32 layers: $1.28 \times 10^{17}$ FLOPs for attention alone. B200 FP8 peak 4,500 TFLOPS at 60% utilization = 2,700 TFLOPS effective. Time = $1.28 \times 10^{17} / 2.7 \times 10^{15} \approx 47$ seconds for attention.
 
-Mamba-2: $O(SNd) = O(10^{6} \times 64 \times 4096) = 2.6 \times 10^{11}$ per layer. At 32 layers: $8.3 \times 10^{12}$ FLOPs for SSMs. Time = $8.3 \times 10^{12} / 2.7 \times 10^{15} \approx 0.003$ seconds. The attention prefill dominates and is ~15,000x slower. (In practice the total prefill includes FFN/MLP which are shared, so the real ratio is ~30x end-to-end.)
+Mamba-2 has a sequence-dependent term of order $SNd$. At $S=10^6$, $N=64$, $d=4096$, this product is $2.62\times10^{11}$ per layer. It gives a scaling comparison. To estimate seconds, also count the scan and projection operations and measure sustained rates for the actual kernels.
 
 **Q5.** *Why does Mamba-2 achieve higher tensor-core utilization than Mamba-1?*
 

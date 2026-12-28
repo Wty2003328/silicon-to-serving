@@ -39,9 +39,9 @@ $$C_{\text{inference}} = 2P \cdot (T_{\text{prompt}} + T_{\text{think}} + T_{\te
 
 For a 70B model with $T_{\text{prompt}} = 1{,}000$, $T_{\text{think}} = 10{,}000$, $T_{\text{answer}} = 500$:
 
-$$C_{\text{inference}} = 2 \times 70 \times 10^9 \times 11{,}500 = 1.61 \text{ TFLOPs per request}$$
+$$C_{\text{inference}} = 2 \times 70 \times 10^9 \times 11{,}500 = 1.61 \text{ PFLOPs per request}$$
 
-This is 10$\times$ the cost of a non-reasoning model answering the same prompt ($2 \times 70\text{B} \times 1{,}500 = 210$ GFLOPs). The tradeoff is that accuracy on hard problems (math olympiad, coding contests, multi-step logical reasoning) improves dramatically.
+At 1,500 tokens the same estimate gives 210 TFLOPs. The ratio is 11,500 / 1,500 ≈ 7.67. This first-order count excludes history-dependent attention and tool work.
 
 ### 1.3 Why this works: search at inference time
 
@@ -256,20 +256,9 @@ The defining characteristic of reasoning model inference is the large output tok
 
 $$T_{\text{total}} = T_{\text{prompt}} + T_{\text{think}} + T_{\text{answer}} \approx (1 + \lambda) \cdot T_{\text{non-reasoning}}$$
 
-where $\lambda = T_{\text{think}} / (T_{\text{prompt}} + T_{\text{answer}})$ is the reasoning multiplier, typically 5--20$\times$ for production workloads.
+where $\lambda=T_{\text{think}}/(T_{\text{prompt}}+T_{\text{answer}})$. Hold the prompt and answer fixed to isolate the effect of extra reasoning.
 
-**FLOP impact:**
-
-$$C_{\text{reasoning}} = 2P \cdot T_{\text{total}} = 2P \cdot (T_{\text{prompt}} + T_{\text{think}} + T_{\text{answer}})$$
-
-For a 70B model at FP16:
-
-| Scenario | $T_{\text{prompt}}$ | $T_{\text{think}}$ | $T_{\text{answer}}$ | Total FLOPs | vs Non-Reasoning |
-|---|---|---|---|---|---|
-| Easy query | 500 | 500 | 200 | 84 GFLOPs | 1.7$\times$ |
-| Medium query | 1,000 | 5,000 | 500 | 910 GFLOPs | 6.1$\times$ |
-| Hard query | 2,000 | 30,000 | 1,000 | 4.62 TFLOPs | 15.4$\times$ |
-| Extreme query | 5,000 | 100,000 | 2,000 | 15.0 TFLOPs | 21.4$\times$ |
+For a dense 70B model, take a 1,000-token prompt, 5,000 reasoning tokens and a 500-token answer. The $2P$ estimate gives $2\cdot70\cdot10^9\cdot6500=910$ TFLOPs. Without reasoning it gives 210 TFLOPs. The ratio is $1+5000/1500=4.33$. Decode alone grows from 500 to 5,500 tokens, a factor of 11. These two ratios answer different questions.
 
 ### 7.2 KV cache pressure
 
@@ -295,7 +284,7 @@ $$t_{\text{total}} = t_{\text{prefill}} + t_{\text{think}} + t_{\text{answer}}$$
 
 $$t_{\text{think}} = \frac{T_{\text{think}}}{\text{throughput}_{\text{decode}}}$$
 
-For a 70B model on H100 at 30 tok/s (batch=1, decode):
+Assume one request decodes at 30 tokens/s with the following illustrative prefill times.
 
 | Component | Easy | Medium | Hard |
 |---|---|---|---|
@@ -320,7 +309,7 @@ For a 70B model on 4xH100 ($12/GPU-hr total):
 | Medium (5K think tokens) | 184 s | $0.613 | $0.123 |
 | Hard (30K think tokens) | 1,033 s | $3.44 | $0.115 |
 
-For comparison, a non-reasoning 70B model answering the same prompt (no thinking): cost/query $\approx$ $0.005--0.05$. Reasoning models are 10--100$\times$ more expensive per query.
+For a shared batch, divide the fleet cost over the measurement window by the completed requests in that window. Multiplying the full fleet rate by each concurrent request’s latency would count the same GPU time several times.
 
 ---
 
@@ -336,28 +325,12 @@ Each extra generated token adds a decode step. For full-history attention it als
 
 ## 10. Numbers to Memorize
 
-| # | Fact | Value |
-|---|---|---|
-| 1 | Reasoning token multiplier (typical) | 5--10$\times$ vs non-reasoning |
-| 2 | DeepSeek-R1 total / active params | 671B / 37B (same as V3) |
-| 3 | R1 cold-start input | curated readable reasoning traces (§3.2) |
-| 4 | R1 RL algorithm | GRPO (group size 64) |
-| 5 | R1 max observed thinking tokens | ~32K |
-| 6 | o3 max observed thinking tokens | ~100K+ |
-| 7 | Test-time scaling exponent $\beta$ | 0.3--0.7 (domain dependent) |
-| 8 | KV cache per request at 50K think (Llama-3-70B) | ~17 GB |
-| 9 | R1 MLA at 50,000 cached tokens | 3.51 GB raw payload at 70,272 bytes per token, prompt tokens additional |
-| 10 | Reasoning decode latency (70B, H100, batch=1) | ~30 ms/token |
-| 11 | Wall time for 10K thinking tokens (70B, H100) | ~333 s |
-| 12 | Cost multiplier for reasoning vs non-reasoning | 10--100$\times$ |
-| 13 | R1-Distill-32B MATH accuracy | ~79% (matches o1-preview) |
-| 14 | Reasoning model training compute overhead | ~20--50% over base RLHF |
-| 15 | Code execution sandbox overhead per call | 50--500 ms |
-| 16 | Typical batch size reduction (reasoning vs standard) | 4--8$\times$ fewer concurrent requests |
-| 17 | Thinking budget enforcement accuracy drop | 5--15% for forced termination |
-| 18 | Accuracy gain: 1K vs 10K thinking tokens (hard math) | ~15--25 percentage points |
-
----
+| Quantity | Inputs | Result |
+|---|---|---:|
+| 70B dense compute estimate | 11,500 tokens at 2 FLOPs per parameter per token | 1.61 PFLOPs |
+| Full-history GQA payload | 80 layers, 8 KV heads, width 128, 2 bytes per value | 327,680 B/token |
+| MLA payload | 61 layers, 512 latent and 64 positional values, 2 bytes each | 70,272 B/token |
+| Extra wall time at a fixed decode rate | 10,000 reasoning tokens at 30 tokens/s | 333 s |
 
 ## 11. Worked Problems
 
@@ -379,7 +352,7 @@ Each extra generated token adds a decode step. For full-history attention it als
 | Medium | 0.90 | 5.0 |
 | Hard | 0.85 | 10.0 |
 
-Each thinking token costs $c = \$10^{-5}$. You have a per-query budget of \$0.10. How should you allocate thinking tokens across difficulty levels to maximize average accuracy?
+Each thinking token costs $c = \$10^{-5}$. You have an average budget per query of \$0.10. How should you allocate thinking tokens across difficulty levels to maximize average accuracy?
 
 **Solution.** Total budget constraint: $0.6 \cdot T_{\text{easy}} + 0.3 \cdot T_{\text{med}} + 0.1 \cdot T_{\text{hard}} \leq \$0.10 / c = 10{,}000$ tokens (weighted average).
 
@@ -389,102 +362,23 @@ Marginal accuracy per token:
 
 $$\frac{d\,\text{Acc}}{dT} = 0.5 \cdot B \cdot T^{-1.5}$$
 
-At the optimum, marginal accuracy per token is equal across all difficulty levels (Lagrange multiplier condition):
+The same difficulty frequency multiplies each term in expected accuracy and expected cost. It cancels when we equate marginal accuracy per token to a common multiplier $\mu$. Thus $0.5 B_i T_i^{-1.5}=\mu$, giving $T_i\propto B_i^{2/3}$. Normalize by the frequency-weighted sum to meet the budget.
 
-$$0.6 \cdot 0.5 \cdot B_e \cdot T_e^{-1.5} = 0.3 \cdot 0.5 \cdot B_m \cdot T_m^{-1.5} = 0.1 \cdot 0.5 \cdot B_h \cdot T_h^{-1.5}$$
+$$T_i=\frac{10{,}000 B_i^{2/3}}{0.6(2^{2/3})+0.3(5^{2/3})+0.1(10^{2/3})}.$$
 
-Simplifying: the marginal accuracy must be equal:
+The continuous solution gives about 6,920, 12,747 and 20,235 tokens respectively. The rounded allocation averages 9,999.6 tokens. A hard per-request cap of 10,000 would change the problem, since unused easy-query tokens could no longer fund the hard queries.
 
-$$\frac{B_e}{T_e^{1.5}} = \frac{B_m}{T_m^{1.5}} = \frac{B_h}{T_h^{1.5}}$$
+### Problem 3. How many answer tokens reach users?
 
-From $B_e / T_e^{1.5} = B_m / T_m^{1.5}$: $T_m = T_e \cdot (B_m/B_e)^{2/3} = T_e \cdot (5/2)^{2/3} = T_e \cdot 1.51$.
+A fleet generates 3,400 decode tokens/s. Each request uses 8,000 reasoning tokens and 500 answer tokens. The answer share is $500/8500=1/17$. Users receive 200 answer tokens/s in aggregate. At 327,680 bytes per cached token, the extra reasoning alone occupies $8000\cdot327680=2.62$ GB per completed reasoning prefix. Add prompts and answers separately.
 
-From $B_e / T_e^{1.5} = B_h / T_h^{1.5}$: $T_h = T_e \cdot (B_h/B_e)^{2/3} = T_e \cdot (10/2)^{2/3} = T_e \cdot 2.92$.
+### Problem 4. Estimate a teacher's work
 
-Budget constraint: $0.6 \cdot T_e + 0.3 \cdot 1.51 T_e + 0.1 \cdot 2.92 T_e = 10{,}000$.
+A teacher with 37B active parameters reads 3,000 prompt tokens and generates 15,000 reasoning tokens and 800 answer tokens. At 74 GFLOPs per token, the three phases cost 222, 1,110 and 59.2 TFLOPs. Their sum is 1.3912 PFLOPs. For energy per successful answer, integrate measured fleet power over the run and divide by the number of successes. Include failed attempts in the energy numerator.
 
-$T_e (0.6 + 0.453 + 0.292) = 10{,}000 \Rightarrow T_e \cdot 1.345 = 10{,}000$.
+### Problem 5. Budget for a distilled student
 
-$$T_e \approx 7{,}435, \quad T_m \approx 11{,}227, \quad T_h \approx 21{,}710$$
-
-**Resulting accuracies:**
-
-- Easy: $0.95 - 2.0 / \sqrt{7435} = 0.95 - 0.023 = 92.7\%$
-- Medium: $0.90 - 5.0 / \sqrt{11227} = 0.90 - 0.047 = 85.3\%$
-- Hard: $0.85 - 10.0 / \sqrt{21710} = 0.85 - 0.068 = 78.2\%$
-
-**Weighted average: $0.6 \times 92.7 + 0.3 \times 85.3 + 0.1 \times 78.2 = 88.6\%$.**
-
-For comparison, a uniform allocation of 10,000 tokens to all gives: $0.6 \times 93.7 + 0.3 \times 85.0 + 0.1 \times 75.0 = 88.0\%$. The optimal allocation gains 0.6 percentage points -- modest for this parameterization, but the gap widens when difficulty variance is larger.
-
----
-
-### Problem 3: Throughput Comparison — Reasoning vs Non-Reasoning
-
-**Question.** A serving cluster of 16xH100 runs a 70B model. Non-reasoning requests average $T_{\text{prompt}} = 1{,}000$, $T_{\text{output}} = 300$. Reasoning requests average $T_{\text{prompt}} = 1{,}000$, $T_{\text{think}} = 8{,}000$, $T_{\text{output}} = 500$. Decode throughput is 30 tok/s per request at batch=1, and scales linearly with batch up to the memory-bound limit. KV cache per request at full context: 0.13 KB/token $\times$ context length. Each H100 has 80 GB HBM, with 50 GB available for KV cache. Compute the maximum aggregate throughput (output tokens/s) for non-reasoning and reasoning workloads.
-
-**Solution.** Non-reasoning: total context per request = $1{,}000 + 300 = 1{,}300$ tokens. KV cache = $0.13 \times 1{,}300 = 169$ KB. Max concurrent requests per GPU: $50 \times 10^9 / (169 \times 10^3) \approx 295{,}858$. This is absurdly high; the real limit is compute, not memory. At batch 256: throughput $\approx 256 \times 30 / 256 = 30$ tok/s per request, aggregate $= 7{,}680$ tok/s per GPU. Across 16 GPUs: **122{,}880 tok/s aggregate.**
-
-Reasoning: total context per request = $1{,}000 + 8{,}000 + 500 = 9{,}500$ tokens. KV cache = $0.13 \times 9{,}500 = 1{,}235$ KB $\approx 1.2$ MB. Max concurrent per GPU: $50 \times 10^9 / (1.2 \times 10^6) \approx 41{,}666$. Still memory-rich. At batch 128 (reduced because each request runs 8.5$\times$ longer): throughput per request $\approx 30 \times 128 / 128 = 30$ tok/s (memory-bound decode doesn't change with batch). Aggregate per GPU: $128 \times 30 = 3{,}840$ tok/s. But wait -- the output includes thinking tokens. **User-visible** output tokens: $500 / 9{,}500 = 5.3\%$ of total. So user-visible throughput: $3{,}840 \times 0.053 = 203$ tok/s per GPU. Across 16 GPUs: **3{,}248 user-visible tok/s.**
-
-**Ratio: $122{,}880 / 3{,}248 \approx 38\times$ fewer user-visible output tokens/s for reasoning.**
-
-This dramatically illustrates why reasoning models are so much more expensive: the GPU is spending 94.7% of its output capacity on tokens the user never sees.
-
----
-
-### Problem 4: Reasoning Trace FLOP Accounting
-
-**Question.** DeepSeek-R1 (37B active params) processes a request with $T_{\text{prompt}} = 3{,}000$, $T_{\text{think}} = 15{,}000$, $T_{\text{answer}} = 800$. Compute: (a) total FLOPs for this request, (b) FLOPs breakdown by phase, (c) energy consumed on H100 (H100 TDP = 700W, MFU = 40%).
-
-**Solution.** (a) Total FLOPs:
-
-$$C_{\text{total}} = 2 \times 37 \times 10^9 \times (3{,}000 + 15{,}000 + 800) = 74 \times 10^9 \times 18{,}800 = 1.391 \text{ TFLOPs}$$
-
-(b) Breakdown:
-
-| Phase | Tokens | FLOPs | Fraction |
-|---|---|---|---|
-| Prefill | 3,000 | 222 GFLOPs | 16.0% |
-| Thinking | 15,000 | 1,110 GFLOPs | 79.8% |
-| Answer | 800 | 59.2 GFLOPs | 4.3% |
-
-Note: prefill is compute-bound (many tokens processed simultaneously in a single forward pass), while thinking and answer are memory-bound decode steps. The FLOP accounting here treats each decode token as $2P$ FLOPs, which is accurate for the matmul portion. The actual wall-clock time for prefill is much shorter than the FLOP fraction suggests.
-
-(c) Compute time at 40% MFU on H100 (990 TFLOPS FP16):
-
-$$t = \frac{1{,}391 \text{ GFLOPs}}{990 \times 0.40 \text{ TFLOPS}} = \frac{1.391}{396} \approx 3.51 \text{ ms}$$
-
-This is only the compute time for the prefill matmuls. The decode steps are memory-bound. Actual wall-clock time for the 15,800 decode tokens at $\sim$30 tok/s (batch=1): $15{,}800 / 30 \approx 527$ seconds.
-
-Energy for decode: $527 \text{ s} \times 700 \text{ W} = 369 \text{ kJ} = 0.103$ kWh. At \$0.10/kWh electricity: \$0.010. The GPU cost (\$3/hr H100) dominates: $527/3600 \times \$3 = \$0.44$.
-
----
-
-### Problem 5: Distillation Efficiency Analysis
-
-**Question.** DeepSeek-R1 is distilled into R1-Distill-Qwen-32B. The teacher (671B/37B active) achieves 79% on MATH. The distilled 32B achieves 78% on MATH. The teacher's training required 2.788M H800 GPU-hours. Estimate the distillation cost and compare the training+distillation cost per unit of reasoning capability for teacher vs student.
-
-**Solution.** Distillation training: the student (32B dense) trains on teacher-generated reasoning traces. Assuming 100B tokens of distilled data (from R1 traces) at Chinchilla-optimal compute:
-
-$$C_{\text{distill}} = 6 \times 32 \times 10^9 \times 100 \times 10^9 = 1.92 \times 10^{22} \text{ FLOPs}$$
-
-On H100 at 40% MFU (396 TFLOPS):
-
-$$t_{\text{distill}} = \frac{1.92 \times 10^{22}}{396 \times 10^{12}} \approx 48{,}500 \text{ GPU-hours}$$
-
-**Cost comparison:**
-
-| Model | GPU-hours | MATH accuracy | GPU-hrs per % point |
-|---|---|---|---|
-| R1 (671B/37B) | 2,788,000 | 79% | 35,300 |
-| R1-Distill-32B | 48,500 | 78% | 622 |
-
-The student achieves 98.7% of the teacher's accuracy at 1.7% of the training cost. Per percentage point of MATH accuracy, the student is **56.8$\times$ more efficient**. This is the economic argument for distillation: train one large teacher, distill into many small students for deployment.
-
-If you serve 10M queries/day requiring reasoning, the 32B student on 4xH100 uses ~4$\times$ fewer GPUs than the 37B-active MoE teacher (due to MoE overhead in serving), at ~99% of the accuracy. Annual savings: millions of dollars in GPU time.
-
----
+A dense 32B student trains on 100B tokens. The $6P$ approximation gives $6\cdot32\cdot10^9\cdot100\cdot10^9=1.92\cdot10^{22}$ FLOPs. At an assumed sustained 396 TFLOP/s per GPU, divide by $396\cdot10^{12}$ and then 3,600 to get about 13,468 GPU-hours. Budget teacher generation and filtering separately. If only half the generated examples pass and lengths are equal, generate twice as many examples as the retained set requires.
 
 ## 12. References
 

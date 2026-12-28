@@ -21,7 +21,7 @@ L1 explicitly does **not** cover transistor physics or process nodes (→ L0), o
 
 ## Pages
 
-1. [Advanced_Packaging](01_Advanced_Packaging.md) — interposers, embedded bridges, hybrid bonding, NV-HBI / EMIB / IF-AP, package-level PDN and thermal.
+1. [Advanced_Packaging](01_Advanced_Packaging.md) — interposers, bridges, bonding, power delivery and [UCIe 4.0 memory connectivity](01_Advanced_Packaging.md#71-ucie-universal-chiplet-interconnect-express).
 2. [HBM_Deep_Dive](02_HBM_Deep_Dive.md) — HBM channel topology, sense-amp physics, TSV RC, base-die logic, HBM3e/HBM4 transition, refresh-vs-thermal feedback, processing-in-memory.
 
 Read in order; `Advanced_Packaging` establishes the geometry and signaling environment that `HBM_Deep_Dive` then specializes for DRAM.
@@ -33,9 +33,9 @@ Read in order; `Advanced_Packaging` establishes the geometry and signaling envir
 | L1 fact | Higher-layer consequence |
 |---|---|
 | HBM3e: 1024-bit, 9.6 Gbps/pin → ~1.23 TB/s/stack; 8 stacks → ~9.8 TB/s/package | The "decode is bandwidth-bound" wall in [L3 Memory_Hierarchy_and_Roofline](../L3_Microarchitecture/03_Memory_Hierarchy_and_Roofline.md) |
-| HBM4: 2048-bit @ ~10 Gbps → ~2 TB/s/stack; 8 stacks → ~16 TB/s/package | The Rubin/MI400 generational doubling |
+| A 2,048-bit HBM4 stack at 11 Gb/s per pin gives 2.816 TB/s | [Compute capacity and bandwidth independently for HBM4 and HBM4E](02_HBM_Deep_Dive.md#9-hbm4-and-hbm4e-in-production) |
 | NV-HBI: ~10 TB/s die-to-die at ~0.2 pJ/bit | Why a 2-die B200 looks like a single GPU at the CUDA level |
-| Microbump pitch ceiling (~25 µm), forced hybrid bonding for HBM4 | Per-stack capacity scaling slows; PIM and on-base-die compute become realistic |
+| Bonding technology depends on pitch, alignment and assembly yield | SK hynix reports Advanced MR-MUF for its 8-high HBM4E |
 | HBM stack thermal: 5–8 W/stack with $T_j \le 95\,°C$ | Refresh-rate escalation cap; mandatory cold-plate cooling at L4 rack design |
 | CoWoS-L scales to 4–6× reticle (~3 500–5 800 mm²) | How many HBM stacks fit on a B200/MI355X/Rubin package |
 | Hybrid-bonding energy: ~0.05 pJ/bit | The roadmap floor for inter-die / 3D-stacked compute |

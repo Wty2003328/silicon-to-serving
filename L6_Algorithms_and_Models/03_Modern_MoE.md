@@ -14,7 +14,7 @@ $$
 C_{\text{dense}} \;=\; 2 L \left( 12 d^2 + 2 d \right) \;+\; 2 d V
 $$
 
-The $12 d^2$ term is 4× for attention ($QK^T$, $\text{softmax} \cdot V$, output projection, plus the KV projections) and 2× for the FFN (up-projection and down-projection, with $d_{\text{ff}} = 4d$ accounting for the factor). As model quality scales with parameter count $N \propto L d^2$, so does $C_{\text{dense}}$ — linearly. A 1 T-parameter dense model requires ~1 T-parameter worth of multiply-add per token. There is no escape.
+The $12d^2$ matrix weights are $4d^2$ from Q, K, V and output projections and $8d^2$ from a two-matrix FFN of width $4d$. This parameter-based approximation omits attention over history. The gated FFNs in §10 have three matrices.
 
 **The MoE invariant:** an MoE layer with $E$ experts and top-$k$ routing activates only $k$ experts per token, achieving parameter count $N_{\text{total}} \approx N_{\text{shared}} + E \cdot N_{\text{expert}}$ but compute cost:
 
@@ -24,11 +24,11 @@ $$
 
 This decouples model capacity from per-token compute. DeepSeek V3 has 671 B total parameters but activates only 37 B per token — an 18:1 capacity-to-compute ratio. Mixtral 8×22B activates 2 of 8 experts per token (4:1). This is the foundational economic fact behind every frontier MoE model.
 
-Three invariants govern all MoE design:
+Three useful checks for token-choice routing follow from counting assignments.
 
-1. **Routing sparsity invariant:** $\sum_{i} g_i(x) = k$ for routed gating $g$, where $k \ll E$. Tokens see only a fraction of parameters.
-2. **Load balance invariant:** $\mathbb{E}_x[\text{tokens routed to expert } i] = N/k$ for uniform routing. Any deviation wastes expert capacity or drops tokens.
-3. **Communication invariant:** Expert parallelism over $P$ experts requires an all-to-all of size $O(N \cdot d \cdot k/E)$ per MoE layer — this dominates training time at scale.
+1. The number of selected experts per token is $k$. Their mixture weights can sum to a different value.
+2. With uniform routing, each expert expects $Nk/E$ assignments from $N$ tokens.
+3. With $P$ evenly loaded ranks, each rank originates $Nk/P$ assignments. Only remote destinations add network traffic. See §7.2.
 
 ---
 
@@ -122,25 +122,11 @@ For $j \notin \text{Top}_k$: $\partial g_i / \partial (W_g)_j = 0$ (the top-$k$ 
 
 ### 2.3 Sigmoid gating (DeepSeek V3)
 
-DeepSeek V3 replaces softmax with sigmoid for top-$k$ selection:
+Start with independent affinities $s_i=\sigma((W_g)_i x)$. Add $b_i$ to each **affinity** for selection. For the selected set $I$, retrieve the original affinities, normalize and multiply by a scale $a$.
 
-$$
-g_i(x) = \begin{cases} \sigma\!\big((W_g)_i \cdot x + b_i\big) & \text{if } i \in \text{Top}_k(x) \\ 0 & \text{otherwise} \end{cases}
-$$
+$$y=E_{\rm shared}(x)+\sum_{i\in I}\frac{a\,s_i}{\sum_{j\in I}s_j}E_i(x).$$
 
-where $\sigma$ is the sigmoid function and $b_i \in \mathbb{R}$ is a per-expert bias term (used for auxiliary-loss-free balancing, Section 4).
-
-The sigmoid formulation has a key advantage: each expert's gate value is independent of other experts' logits. With softmax, the normalization couples all experts — if expert 3's logit increases, every other expert's gate value decreases. With sigmoid, the gate values sum is not constrained to 1, which means:
-
-- Expert affinity is an absolute signal, not relative.
-- The bias $b_i$ adjusts selection probability without distorting other experts.
-- Gradient flow to each expert is decoupled.
-
-The output is not renormalized:
-
-$$
-\text{MoE}(x) = \sum_{i \in \text{Top}_k} \sigma\!\big((W_g)_i \cdot x + b_i\big) \cdot E_i(x) \;+\; E_{\text{shared}}(x)
-$$
+V3 also restricts groups before the final top-k. The [inference code](https://github.com/deepseek-ai/DeepSeek-V3/blob/main/inference/model.py#L535-L557) preserves the original scores, and the [configuration](https://huggingface.co/deepseek-ai/DeepSeek-V3/blob/main/config.json) sets $a=2.5$.
 
 ### 2.4 Noise injection for exploration
 
@@ -200,63 +186,19 @@ For each MoE layer and expert $i$, maintain a bias $b_i$ initialized to zero. Af
 2. Target load: $\bar{\ell} = N \cdot k / E_{\text{routed}}$.
 3. Update: $b_i \leftarrow b_i + \gamma \cdot \text{sign}(\bar{\ell} - \ell_i)$.
 
-Here $\gamma \in [0.01, 0.05]$. Overloaded experts get $b_i$ decreased; underloaded experts get $b_i$ increased.
+The update speed $\gamma$ is a hyperparameter. DeepSeek-V3 retains a small sequence-wise auxiliary term to discourage extreme imbalances within individual sequences. [Report §2.1.2](https://arxiv.org/html/2412.19437#S2.SS1.SSS2)
 
-### 4.3 EMA-based bias and training vs inference behavior
+### 4.3 A training step
 
-The bias $b_i$ is updated using an **exponential moving average (EMA)** of the expert load deviation, not the raw per-batch load. This smooths the control signal and prevents oscillation:
+For eight experts, top-2 routing and 128 tokens, the target is 32 of the 256 assignments per expert. Suppose counts are [28, 35, 31, 30, 40, 25, 33, 34]. Check that they sum to 256. With a toy step of 0.01 the fifth expert loses 0.01 of bias, while the sixth gains 0.01.
 
-$$
-b_i \leftarrow b_i + \gamma \cdot \mathrm{sign}(\bar{\ell} - \hat{\ell}_i), \quad \text{where } \hat{\ell}_i = \rho \cdot \hat{\ell}_i + (1 - \rho) \cdot \ell_i
-$$
+### 4.4 Follow one token
 
-with EMA decay $\rho = 0.99$ (typical). This means the bias reacts to *persistent* load imbalance, not transient fluctuations. A single batch where expert $i$ is overloaded does not significantly change $b_i$; only sustained imbalance moves the bias.
+Ignore group limits for this example. Three candidate experts A, B and C have affinities [0.60, 0.51, 0.50]. Biases [0, −0.01, +0.01] give selection scores [0.60, 0.50, 0.51]. A and C win. Their mixture coefficients are $2.5(0.60/1.10)=1.364$ and $2.5(0.50/1.10)=1.136$ after rounding. Using C's biased score here would change the output.
 
-**Critical: bias is added to router logits during training but NOT during inference.** During training, the bias $b_i$ is added to the sigmoid gate logits: $g_i(x) = \sigma((W_g)_i \cdot x + b_i)$. This steers token routing toward underloaded experts. During inference, $b_i$ is set to zero — the routing decision uses only the learned router weights $(W_g)_i \cdot x$, with no bias. This is a deliberate design choice:
+### 4.5 Inference
 
-**Worked example of the bias update.** Consider $E = 8$ experts, $k = 2$, batch size $N = 128$ tokens. Target load per expert: $\bar{\ell} = Nk/E = 128 \times 2 / 8 = 32$ tokens per expert. EMA decay $\rho = 0.99$, step size $\gamma = 0.01$.
-
-Suppose actual loads for batch $t$ are: $\ell = [28, 35, 31, 30, 40, 25, 33, 26]$. Expert 4 is overloaded (40 vs target 32), expert 5 is underloaded (25 vs target 32).
-
-**EMA update** (assuming $\hat{\ell}_i$ was previously at the target 32 for all experts):
-
-$$
-\hat{\ell}_4^{(t)} = 0.99 \times 32 + 0.01 \times 40 = 31.68 + 0.40 = 32.08
-$$
-
-$$
-\hat{\ell}_5^{(t)} = 0.99 \times 32 + 0.01 \times 25 = 31.68 + 0.25 = 31.93
-$$
-
-**Bias update:**
-
-$$
-b_4 \leftarrow b_4 + 0.01 \times \mathrm{sign}(32 - 32.08) = b_4 + 0.01 \times (-1) = b_4 - 0.01
-$$
-
-$$
-b_5 \leftarrow b_5 + 0.01 \times \mathrm{sign}(32 - 31.93) = b_5 + 0.01 \times (+1) = b_5 + 0.01
-$$
-
-Expert 4's bias decreases (discouraging future tokens from routing there), expert 5's bias increases (encouraging routing). After 100 batches of sustained imbalance, $b_4 \approx -0.5$ and $b_5 \approx +0.5$. With sigmoid gating, this shifts selection probability by $\sigma(z - 0.5)$ vs $\sigma(z + 0.5)$ — a significant routing correction without any gradient-based training.
-
-At inference time: $b_i = 0$ for all $i$. The routing uses only the learned $(W_g)_i \cdot x$, which has been trained under the bias-corrected routing distribution. The model has learned to route well without the bias, because during training the bias was small ($\sim 0.5$) and the router weights adapted to the corrected distribution.
-
-1. **Why no bias at inference?** The bias is a training-time load-balancing mechanism. At inference, there is only one request at a time (or a small batch), and load balance across experts is not relevant — each token is routed to whichever expert the learned gate prefers. The bias would distort the routing quality without any load-balancing benefit.
-
-2. **Why removing aux loss improves model quality.** With auxiliary loss $\mathcal{L}_{\text{aux}}$, the training objective is $\mathcal{L}_{\text{task}} + \alpha \cdot \mathcal{L}_{\text{aux}}$. The $\mathcal{L}_{\text{aux}}$ term penalizes any deviation from uniform routing, which means the model is incentivized to route tokens equally across experts — even when the task-optimal routing is highly non-uniform. This creates a direct quality load-balance tradeoff.
-
-With bias-based balancing, the training objective is purely $\mathcal{L}_{\text{task}}$ — the model is free to route tokens to whichever experts maximize task performance, without any penalty for imbalance. The bias controller operates outside the gradient computation (it is not a loss term), so it does not interfere with the model's learned routing preferences. The model learns the optimal routing; the bias nudges it slightly toward balance during training; and at inference, the nudges are removed, leaving pure quality-optimized routing.
-
-DeepSeek V3 reports that aux-loss-free balancing with sigmoid gating achieves the same perplexity as the unconstrained model (no balancing at all), while maintaining load balance factor (max load / mean load) $< 1.05$. This is the key architectural innovation that enables V3's quality at 671 B scale — without it, the auxiliary loss would degrade perplexity by 0.2--0.5 points.
-
-### 4.4 Why sigmoid (not softmax) is required
-
-With softmax, adding a bias $b_i$ to expert $i$'s logit changes every expert's probability (normalization couples them), making per-expert control unstable. Sigmoid decouples experts: adjusting $b_i$ changes only $P(i \in \text{Top}_k)$ without affecting others' rankings. Since $\sigma$ is monotone, increasing $b_i$ raises the selection probability for expert $i$ across all tokens — a simple, stable control loop.
-
-### 4.5 Results
-
-DeepSeek V3 reports that aux-loss-free balancing achieves comparable load balance to $\alpha = 0.01$ auxiliary loss, but with **no degradation in model quality** — the bias update is invisible to the training loss gradient. This is one of the key architectural innovations enabling V3's quality at scale.
+The [released inference gate](https://github.com/deepseek-ai/DeepSeek-V3/blob/main/inference/model.py#L525-L557) still uses the stored bias for selection. Loading a checkpoint freezes the training update. Zeroing its bias instead would switch the preceding example back to A and B.
 
 ---
 
@@ -322,14 +264,14 @@ For a fixed per-token FLOP budget $C = k \cdot 2 d \cdot d_{\text{ff}}$:
 |---|---|
 | Routed experts | 256 |
 | Top-$k$ | 8 |
-| Expert FFN hidden ($d_{\text{ff}}$) | 1,792 |
+| Expert FFN hidden ($d_{\text{ff}}$) | 2,048 |
 | Model hidden ($d$) | 7,168 |
 | Shared experts | 1 (same $d_{\text{ff}}$) |
-| MoE layers | All FFN layers (61 layers) |
+| MoE layers | 58 after three dense layers |
 | Total params | 671 B |
 | Active params per token | 37 B |
 
-The ratio $d_{\text{ff}} / d = 1792 / 7168 = 0.25$, much smaller than the standard $4d$ FFN, but the aggregate of $k = 8$ experts gives $8 \times 1792 = 14{,}336 \approx 2d$, comparable to a dense FFN's $4d$ in width after accounting for the projection structure.
+The eight routed experts contribute $8\cdot2048=16{,}384$ intermediate channels per token. Adding the shared expert gives 18,432.
 
 ---
 
@@ -364,59 +306,19 @@ sequenceDiagram
 
 ### 7.2 Communication volume derivation
 
-Total bytes per MoE layer per GPU:
+Let $N$ be the **global** token count spread evenly over $P$ ranks. Assume $k$ independently transmitted assignments per token, uniform destinations and $b$ bytes per hidden element in both directions. Each rank starts with $N/P$ tokens. The expected remote fraction is $(P-1)/P$. Count outgoing dispatch and outgoing combine traffic per rank.
 
-$$
-V_{\text{comm}} = \underbrace{\frac{N \cdot d \cdot k \cdot (P-1)}{P}}_{\text{dispatch}} + \underbrace{\frac{N \cdot d \cdot k \cdot (P-1)}{P}}_{\text{combine}} = 2 \cdot \frac{N \cdot d \cdot k \cdot (P-1)}{P} \cdot \text{sizeof(element)}
-$$
+$$V_{\rm rank}=2\frac{N}{P}dk\frac{P-1}{P}b.$$
 
-The factor of 2 is dispatch + combine. $(P-1)/P$ accounts for the fraction of tokens sent off-GPU (tokens whose experts are local stay put).
+With $N=4096$, $d=7168$, $k=8$, $P=72$ and $b=1$, this is 6.43 MB per rank per layer or 463 MB across all ranks. At 58 MoE layers, a rank sends about 373 MB. This estimate excludes metadata, skew and coalescing assignments that share a destination. If combine uses two-byte elements, replace $2b$ by $1+2=3$.
 
-**Key scaling properties:**
-1. **Linear in batch size $N$**: more tokens means more data to route. This is why MoE prefill is communication-intensive.
-2. **Linear in hidden dim $d$**: each token sends its full hidden representation. This is fundamental — you cannot compress the token representation without losing information.
-3. **Linear in $k$**: each token routes to $k$ experts, so each token generates $k$ dispatch messages.
-4. **Sub-linear in $P$**: the $(P-1)/P$ factor approaches 1 as $P$ grows, meaning nearly all tokens must be sent over the network at large scale.
+### 7.3 DeepEP dispatch and combine
 
-The factor of 2 (dispatch + combine) means every token's hidden vector traverses the network twice per MoE layer — once to reach its expert, once to return the result. For DeepSeek V3 with 61 MoE layers: $2 \times 61 = 122$ network traversals per forward pass.
+[DeepEP V2.6](https://github.com/deepseek-ai/DeepEP#news) exposes `EPBuffer` for both high-throughput and low-latency operation. Dispatch sends activations to the ranks holding the selected experts and records how to return each result. Combine restores the original token order and reduces contributions. Both phases use SM resources, so allocating more communication SMs can slow a concurrent expert GEMM.
 
-For DeepSeek V3 on NVL72 (72 GB200 GPUs, FP8):
+### 7.4 When a replica helps
 
-$$
-V_{\text{comm}} = 2 \cdot \frac{4096 \cdot 7168 \cdot 8 \cdot 71}{72} \cdot 1\,\text{B} \;\approx\; 2 \cdot 23.0\,\text{MB} \;\approx\; 46\,\text{MB per MoE layer}
-$$
-
-At 61 MoE layers per forward pass: $\approx 2.8$ GB of all-to-all data. With NVLink-5 at 1.8 TB/s/GPU, the all-to-all time is $\approx 46\,\text{MB} / 1{,}800\,\text{GB/s} \approx 25\,\mu\text{s}$ per layer — but all-to-all latency at $P = 72$ adds significant overhead beyond raw bandwidth.
-
-### 7.3 DeepEP — the optimized all-to-all
-
-DeepSeek's DeepEP kernel (open-sourced 2025) optimizes the MoE all-to-all for NVL72-scale systems:
-
-1. **Chunked dispatch:** Tokens are grouped into fixed-size chunks to maximize NVLink packet utilization. Small token counts to a single expert are batched.
-2. **Overlap with compute:** While all-to-all dispatch is in flight for layer $l$, the local experts for the *already-dispatched* tokens from layer $l-1$ execute. This hides ~60% of the communication latency behind computation.
-3. **FP8 dispatch, FP32 compute:** Tokens are transmitted in FP8 (1 byte) but computed in FP32 inside the expert. The quantization error is negligible for the linear projections.
-4. **NUMA-aware placement:** On GB200, experts are pinned to GPU dies that are NVLink-adjacent to the NVSwitch ports handling their traffic.
-
-DeepEP reports ~1.6× speedup over naive NCCL all-to-all for MoE workloads at $P = 72$.
-
-### 7.4 DeepEP dual-kernel design — low-latency vs normal-throughput
-
-DeepEP provides two distinct communication kernels optimized for different MoE serving scenarios:
-
-**Low-latency kernel (for decode / small batch):**
-- Optimized for minimum latency, not throughput.
-- Uses a direct RDMA-based dispatch that bypasses NCCL's collective framework.
-- Each GPU directly writes dispatched tokens to the target GPU's receive buffer via NVLink, without going through a shared buffer.
-- Latency: $\approx 15$--$20\,\mu\text{s}$ per all-to-all at $P = 72$ (vs $\approx 50\,\mu\text{s}$ for NCCL-based).
-- Tradeoff: lower throughput (only $\approx 60\%$ link utilization) because the direct-write pattern cannot saturate all NVLink ports simultaneously.
-
-**Normal-throughput kernel (for prefill / training / large batch):**
-- Optimized for maximum bandwidth utilization.
-- Uses the chunked dispatch strategy described above: tokens are grouped into fixed-size chunks, and the all-to-all is decomposed into a series of synchronized NVLink transfers.
-- Throughput: $> 90\%$ of peak NVLink bandwidth.
-- Tradeoff: higher latency ($\approx 40$--$60\,\mu\text{s}$) due to synchronization overhead.
-
-**When to use which:** During decode (batch size 1--8, small token count), the all-to-all latency dominates the MoE layer time, so the low-latency kernel is preferred. During prefill or training (batch size 64+, large token count), the all-to-all throughput matters more, so the normal-throughput kernel is used. DeepEP auto-selects based on token count per expert.
+Suppose two ranks each handle 32 token assignments per millisecond. The router sends 96 assignments to expert A on rank 0 and 32 to B on rank 1. The slower rank needs 3 ms. Place a copy of A on rank 1 and move 32 A assignments there. Each rank now has 64 assignments and needs 2 ms. The saving is 1 ms before any redistribution, extra communication or synchronization. DeepEP supports redundant expert planning. [MoonEP](../L7_Training_Stack/01_Parallelism_Strategies.md#45-temporary-expert-replicas-with-moonep) shows why the useful lifetime of a copy matters in training.
 
 ### 7.5 Worked Example — Token Dispatch and Gather on Expert Parallelism
 
@@ -463,9 +365,9 @@ Scaling to DeepSeek V3: $N = 4096$, $d = 7168$, $k = 8$, $P = 72$, per layer: $2
 
 NVL72 (72 GB200 GPUs fully connected via NVLink-5) is architecturally optimized for MoE:
 
-- **Non-blocking fabric:** 130 TB/s bisection bandwidth means every GPU can simultaneously send to every other GPU at full rate. No congestion on the all-to-all.
+- **Fabric bandwidth.** Aggregate link capacity sums endpoints. Measure the actual all-to-all with realistic placement, message sizes and expert skew.
 - **Single-rack domain:** All 72 GPUs are within one rack — the all-to-all has no inter-rack hops. This is critical because MoE all-to-all is latency-sensitive (it is on the critical path of every MoE layer).
-- **72 maps to common expert counts:** 256 experts / 72 GPUs $\approx$ 3–4 experts per GPU. Each GPU has enough HBM (192 GB) to hold 3–4 fine-grained experts plus shared expert plus attention weights.
+- **Expert placement.** Distribute 256 experts over 72 GPUs by assigning four experts to 40 GPUs and three to 32. Equal probability per expert would still put more load on the four-expert ranks.
 
 AMD's Helios connects 72 GPUs over UALoE. At four equal-size experts per GPU, one rack can hold 288 experts if memory allows. Crossing the rack boundary introduces scale-out traffic. [AMD architecture](https://www.amd.com/en/technologies/cdna.html)
 
@@ -475,27 +377,15 @@ AMD's Helios connects 72 GPUs over UALoE. At four equal-size experts per GPU, on
 
 ### 8.1 The capacity factor problem
 
-In expert parallelism, each GPU pre-allocates a fixed-size buffer for incoming tokens. If more tokens are routed to a GPU than its buffer can hold, **tokens are dropped** (their expert computation is skipped). The buffer size is:
-
-$$
-\text{Capacity}_i = \left\lceil \frac{N \cdot k}{P} \cdot C_f \right\rceil
-$$
-
-where $C_f$ is the **capacity factor** (typically 1.0–1.5). At $C_f = 1.0$, the buffer is exactly the expected load. Any imbalance causes drops.
+Consider a fixed-buffer implementation that discards excess assignments. Under uniform placement, the mean load is $\mu=Nk/P$ and each rank reserves $\lceil C_f\mu\rceil$ slots. Compare this policy with a dropless implementation that schedules variable amounts of work.
 
 ### 8.2 Token dropping rates
 
-For uniform routing with $N$ tokens, $k$ selections, $P$ GPUs, the load per GPU is $\text{Binomial}(Nk, 1/P)$. By Hoeffding's inequality:
-
-$$
-P(\text{drop}) \leq \exp\!\left(-\frac{2 N k (C_f - 1)^2}{P}\right)
-$$
-
-At $C_f = 1.0$: the bound is vacuous — drops are guaranteed. At $C_f = 1.5$: $P(\text{drop}) \leq e^{-228} \approx 0$ for typical sizes — drops are eliminated.
+If each assignment independently chooses a rank uniformly, its rank load has distribution $\mathrm{Binomial}(Nk,1/P)$. Real routes can be correlated. Record the actual assignment count $X_j$ per rank and estimate overflow as $\sum_j\max(0,X_j-\lceil C_f\mu\rceil)$. Two overflowing assignments can belong to the same token.
 
 ### 8.3 The tradeoff
 
-Higher $C_f$ reduces drops but wastes memory. At $C_f = 1.5$ on NVL72 with FP8: buffer per GPU per layer $\approx 4.6$ MB. Over 61 layers $\times$ 2 buffers = 560 MB — manageable against 192 GB HBM. DeepSeek V3 uses $C_f = 1.0$ (no drops, perfect balance). Mixtral uses $C_f = 1.25$. GShard used $C_f = 1.5$.
+With 512 expected assignments per rank and 7,168 FP8 bytes per assignment, increasing $C_f$ from 1 to 1.25 adds 128 slots or 896 KiB per rank per buffer. This covers a peak of 640. A larger peak still requires an overflow policy.
 
 ### 8.4 Load balancing at serving time — dynamic capacity, token dropping, and expert replication
 
@@ -529,7 +419,7 @@ For a code-generation workload where expert 37 (say, a Python-syntax specialist)
 
 1. **Identify hot experts:** Track routing frequency over a moving window. Experts consistently receiving $> 1.5 \times$ the expected load are candidates for replication.
 2. **Replicate:** Copy the expert's FFN weights to an additional GPU. The routing is then split between the original and replica (round-robin or least-loaded).
-3. **Memory cost:** Each expert replica adds $2 d \cdot d_{\text{ff,r}}$ parameters in memory. For DeepSeek V3: $2 \times 7168 \times 1792 \approx 25.7$ MB per expert replica — negligible against the 192 GB per GPU.
+3. **Memory cost.** One V3 expert replica adds $3\cdot7168\cdot2048=44{,}040{,}192$ weights, or 44 MB in FP8 before scales.
 
 In practice, expert replication is used only for the top 2--3 most popular experts, and only during peak load periods. The bias-based balancing in DeepSeek V3 reduces the need for replication by achieving near-perfect balance, but some workloads (e.g., code generation where certain expert specializations are disproportionately useful) still benefit from targeted replication.
 
@@ -537,27 +427,13 @@ In practice, expert replication is used only for the top 2--3 most popular exper
 
 ## 9. Comparison of MoE architectures
 
-| Feature | DeepSeek V3 | Mixtral 8×22B | Llama-4 Maverick | Qwen-3 MoE |
-|---|---|---|---|---|
-| Total params | 671 B | 141 B | 400 B (est.) | 660 B (est.) |
-| Active params | 37 B | 39 B | 17 B (est.) | 38 B (est.) |
-| Capacity/compute ratio | 18:1 | 3.6:1 | 24:1 | 17:1 |
-| Routed experts | 256 | 8 | 128 | 128 |
-| Top-$k$ | 8 | 2 | 8 | 8 |
-| Shared expert | Yes (1) | No | Yes (1) | Yes (1) |
-| Expert FFN hidden | 1,792 | 14,336 | ~2,048 (est.) | ~2,048 (est.) |
-| Model hidden ($d$) | 7,168 | 6,144 | 4,096 (est.) | 4,096 (est.) |
-| MoE layer frequency | Every FFN layer | Every other layer | Every FFN layer | Every other layer |
-| Gating function | Sigmoid + bias | Softmax + noise | Softmax (est.) | Sigmoid + bias |
-| Load balancing | Aux-loss-free (bias) | Auxiliary loss | Auxiliary loss | Aux-loss-free |
-| Architecture | Decoder-only | Decoder-only | Decoder-only | Decoder-only |
-| Training compute | 2.788 M H800 GPU-hrs | ~500 K A100 GPU-hrs | ~5 M H100 GPU-hrs (est.) | ~3 M H100 GPU-hrs (est.) |
+| Checkpoint | Total | Active | Routed experts | Source |
+|---|---:|---:|---:|---|
+| DeepSeek-V3 | 671B | 37B | 256 | [Report](https://arxiv.org/abs/2412.19437) |
+| Llama 4 Maverick | 400B | 17B | 128 | [Model card](https://huggingface.co/meta-llama/Llama-4-Scout-17B-16E-Instruct) |
+| Qwen3.5-397B-A17B | 397B | 17B | 512 | [Model card](https://huggingface.co/Qwen/Qwen3.5-397B-A17B) |
 
-Key observations:
-- DeepSeek V3 pioneered fine-grained experts (256) and aux-loss-free balancing — the architectural template others are following.
-- Mixtral is the simplest design: coarse experts, top-2, no shared expert. Still effective but lower sparsity ratio.
-- Llama-4 Maverick pushes the capacity/compute ratio to ~24:1 with 128 experts.
-- The field is converging on sigmoid gating with bias-based balancing and shared experts.
+Maverick and Qwen3.5 have similar advertised active counts. Their different expert counts change placement granularity. On 64 ranks, uniform sharding assigns two Maverick experts or eight Qwen experts per rank in a routed layer. Compare bytes per expert and measured load skew before choosing a layout.
 
 ---
 
@@ -612,7 +488,7 @@ Google Research (Zhou et al., 2022; additional follow-ups through 2024) shows Ex
 - **No auxiliary loss** — no quality–balance tradeoff.
 - **Better throughput** — no capacity-factor padding, no dropped tokens, no load-balancing overhead.
 
-As of 2025–2026, Expert Choice is not yet widely adopted in production frontier models (DeepSeek V3, Mixtral, Llama-4, and Qwen-3 all use token-choice). The primary barrier is the non-uniform token coverage, which complicates training dynamics and requires careful tuning of $k_e$ and batch size. However, it is gaining traction in research and is expected to influence future MoE designs, particularly for serving workloads where load balance directly impacts throughput.
+Expert choice fixes work per expert but allows variable coverage per token. Log the fraction of tokens receiving zero assignments before changing the expert quota.
 
 ---
 
@@ -630,7 +506,7 @@ In typical MoE workloads, **token routing is highly skewed**: ~80% of tokens act
 
 The caching policy can be determined online by tracking a running average of each expert's routing frequency (exponential moving average over the last $N$ batches). Experts that drop below a threshold are evicted from HBM to CPU.
 
-For a 256-expert model with FP8 weights at ~38.5 MB per expert (3 matrices of $d \times d_{\text{ff}} = 7168 \times 1792$): keeping 52 hot experts in HBM costs ~2.0 GB — fits comfortably within a DGX B200 GPU's 180 GB alongside attention weights and KV cache.
+For a V3 layer, retaining 52 FP8 experts occupies about $52\cdot44.04=2{,}290$ MB. Across 58 layers this is roughly 133 GB before any other weights.
 
 ### 9b.2 Dynamic expert loading
 
@@ -646,17 +522,11 @@ $$
 t_{\text{compute}}(E_i) \geq t_{\text{load}}(E_{i+1})
 $$
 
-For a fine-grained expert with $d_{\text{ff}} = 1{,}792$ and $d = 7{,}168$ (3 projections: gate, up, down for SwiGLU), FP8 weights ≈ 3 \cdot 7168 \cdot 1792 \cdot 1 = 38.5 MB. PCIe Gen5 bandwidth: ~64 GB/s. Load time: ~0.6 $\mu$s. Expert compute for 128 tokens at 4500 TFLOPS: ~0.5 $\mu$s. The overlap is tight but feasible.
+A 44.04 MB expert takes at least $44.04/64000=0.000688$ seconds or 688 microseconds over a 64 GB/s link. Its three projections for 128 tokens require $2\cdot44.04\cdot10^6\cdot128=11.27$ GFLOPs. At an assumed 1,000 TFLOP/s that is 11.27 microseconds. A single expert computation cannot hide the transfer in this scenario.
 
 ### 9b.3 Expert batching
 
-Tokens routed to the same expert are batched together for a single GEMM call. Without batching, each token produces a separate $1 \times d$ matmul against the expert's $d \times d_{\text{ff}}$ weight — deeply memory-bound ($I = 1$ FLOP/B). With batching of $B_{\text{expert}}$ tokens:
-
-$$
-I_{\text{batched}} = \frac{2 B_{\text{expert}} \cdot d \cdot d_{\text{ff}}}{(B_{\text{expert}} \cdot d + d \cdot d_{\text{ff}}) \cdot \text{bytes}} \approx \frac{2 d}{\text{bytes}} \text{ for } d_{\text{ff}} \gg B_{\text{expert}}
-$$
-
-For DeepSeek V3 with $d = 7{,}168$, FP8: $I \approx 2 \cdot 7168 / 1 = 14{,}336$ when $B_{\text{expert}}$ is large enough. In practice, even $B_{\text{expert}} = 16$ tokens significantly improves tensor-core utilization by converting many tiny matmuls into one batched GEMM.
+When weights dominate traffic, one matrix of shape $d\times f$ reads $dfb$ bytes and does $2Bdf$ FLOPs for $B$ assigned tokens. The resulting intensity is approximately $2B/b$ FLOPs per byte. With FP8 weights, assigning 16 tokens gives 32 FLOPs per weight byte. Input and output traffic reduce this number.
 
 ### 9b.4 Expert quantization at different precisions
 
@@ -668,17 +538,11 @@ Not all experts need the same numerical precision. The tiered caching strategy e
 
 The gating function can incorporate a quality signal — if an expert's output has high gate weight (the token strongly prefers this expert), route it at higher precision. Weakly-selected experts contribute less to the output, so their quantization error is attenuated by the gate weight.
 
-Memory savings for DeepSeek V3: if 52 hot experts at FP16 (~77 MB each), 76 warm at FP8 (~38.5 MB each), 128 cold at INT4 (~19.3 MB each): total ≈ 4.0 + 2.9 + 2.5 = 9.4 GB — vs 19.7 GB for all-FP16. A 2.1× reduction.
+For one V3 MoE layer, 52 FP16, 76 FP8 and 128 packed INT4 routed experts occupy $(52\cdot2+76+128/2)\cdot44.04=10{,}746$ MB before scales. All-FP16 uses about 22,548 MB.
 
-### 9b.5 Precomputation of routing tables
+### 9b.5 Predicting the next route
 
-The gating function is cheap ($d \times E$ matmul) but must run for every token at every MoE layer. Optimization: **precompute the full routing schedule** at the start of the forward pass:
-
-1. Run all gating functions for all layers in one batched operation (all 61 MoE layers' gate weights concatenated into one large matmul).
-2. Produce a routing table: for each token, for each layer, the set of selected experts.
-3. Use this table to pre-schedule expert weight loads, expert batching, and precision selection for the entire forward pass.
-
-This converts 61 separate small matmuls into one larger operation (better utilization) and enables global optimization of the inference schedule — e.g., if expert $E_{42}$ is needed at layers 3, 7, and 15, its weights can be loaded once and kept warm in HBM across those layers.
+A deeper gate consumes the hidden state produced by the preceding layers. An early prediction can guide speculative prefetch, but check it against the actual gate once the hidden state arrives. Expert 42 in two different layers generally has different weights. Key a cache by layer as well as expert ID.
 
 ---
 
@@ -686,41 +550,11 @@ This converts 61 separate small matmuls into one larger operation (better utiliz
 
 ### 10.1 Per-token FLOPs
 
-For a dense transformer FFN with $d_{\text{ff}} = 4d$:
-
-$$
-C_{\text{dense\,FFN}} = 2 \cdot d \cdot 4d = 8 d^2
-$$
-
-For an MoE FFN with $k$ routed experts of hidden $d_{\text{ff,r}}$ and 1 shared expert of hidden $d_{\text{ff,s}}$:
-
-$$
-C_{\text{MoE\,FFN}} = k \cdot 2 d \cdot d_{\text{ff,r}} + 2 d \cdot d_{\text{ff,s}}
-$$
-
-The **compute multiplier** vs dense (same $d$) is:
-
-$$
-\mu = \frac{k \cdot d_{\text{ff,r}} + d_{\text{ff,s}}}{4d}
-$$
-
-For DeepSeek V3: $\mu = (8 \cdot 1792 + 1792) / (4 \cdot 7168) = 16128 / 28672 \approx 0.56$. The MoE FFN is actually *cheaper* per token than a standard dense FFN at the same hidden dimension, while having $256 \times$ the parameters.
+A gated FFN of width $f$ contains three matrices with $df$ weights each. Count a multiply-add as two FLOPs and ignore elementwise work. The dense cost is $6df$ and the MoE cost with one shared expert is $6d(kf_r+f_s)$, excluding routing. For V3 the combined active width is $9\cdot2048=18{,}432$. Against a hypothetical gated dense width of $4\cdot7168=28{,}672$, the ratio is 0.643.
 
 ### 10.2 Memory footprint
 
-Dense model weight memory (FP16):
-
-$$
-M_{\text{dense}} = 2 \cdot N_{\text{params}} \cdot 2\,\text{B} = 4 N_{\text{params}} \;\text{bytes}
-$$
-
-(the factor of 2 accounts for up and down projection matrices; for a full model, all linear layers count).
-
-MoE model weight memory:
-
-$$
-M_{\text{MoE}} = 2\,\text{B} \cdot \left(N_{\text{non-MoE}} + E_{\text{routed}} \cdot 2 d \cdot d_{\text{ff,r}} + 2 d \cdot d_{\text{ff,s}} + d \cdot E_{\text{routed}}\right)
-$$
+Count all $E$ routed experts even when only $k$ run. For a gated layer, add $3d(Ef_r+f_s)$ expert weights and $dE$ router weights. Sum over layers, include non-expert parameters and multiply the total parameter count by the stored bytes per weight.
 
 For DeepSeek V3 (FP8 weights, FP16 for this comparison):
 
@@ -738,9 +572,9 @@ $$
 \text{Bytes per token} = \underbrace{N_{\text{active}} \cdot 2\,\text{B}}_{\text{weight read (FP16)}} \;+\; \underbrace{2 \cdot k \cdot d \cdot 2\,\text{B}}_{\text{activation I/O}}
 $$
 
-For DeepSeek V3 active 37 B at FP8: $37 \times 10^9 \cdot 1\,\text{B} = 37$ GB weight read per token. On a B200 at 8 TB/s: $37\,\text{GB} / 8{,}000\,\text{GB/s} = 4.6$ ms per token ≈ 217 tok/s. This is the decode throughput ceiling for a single B200 — matching production benchmarks.
+For 37B active FP8 weights with a single use each, the read is 37 GB. At an assumed aggregate 8 TB/s that takes 4.625 ms before communication and KV reads. The 671 GB total weight payload requires multiple 180 GB GPUs, so the relevant bandwidth is the sustained rate across the ranks that actually serve the token.
 
-The crucial insight: MoE decode reads *active* parameters, not total. The 671 B total parameters matter only for memory footprint, not bandwidth. A 37 B active MoE and a 37 B dense model have approximately the same decode throughput — but the MoE has 18× the knowledge capacity.
+For a batch, count distinct experts touched. If two tokens choose eight experts each and share three, the batch reads weights for up to $8+8-3=13$ distinct routed experts in that layer with perfect reuse. The token count doubled while the number of distinct expert reads rose by a factor of 13/8.
 
 ---
 
@@ -752,28 +586,28 @@ flowchart TD
     A["MoE design goal:<br/>decouple capacity from compute"] --> B["Fine-grained experts:<br/>E=256, k=8, small d_ff"]
     B --> C["18:1 capacity/compute ratio"]
     C --> D["671 B params, 37 B active"]
-    D --> E["Must shard across ≥4 GPUs"]
+    D --> E["FP8 payload needs ≥4 devices at 180 GB each"]
     E --> F["Expert parallelism: each GPU holds E/P experts"]
 
     A --> G["Sigmoid gating + bias"]
     G --> H["Aux-loss-free balancing"]
-    H --> I["No quality degradation from load balance"]
-    I --> J["C_f = 1.0 feasible: zero token drops"]
+    H --> I["Bias changes selection"]
+    I --> J["Measure assignment skew"]
 
     F --> K["All-to-all communication per MoE layer"]
     K --> L["NVL72 non-blocking fabric"]
-    L --> M["All-to-all stays in-rack, ~25 μs/layer"]
-    M --> N["Communication < 20% of MoE layer time"]
+    L --> M["Estimate bytes per rank"]
+    M --> N["Measure exposed collective time"]
 
     D --> O["671 GB weights (FP8)"]
     O --> P["TP=8 on B200: ~84 GB/GPU"]
     P --> Q["Decode bandwidth: 37 GB/tok active"]
-    Q --> R["~217 tok/s on single B200"]
+    Q --> R["4.625 ms at an assumed 8 TB/s aggregate"]
 
-    B --> S["256 experts × 61 layers"]
+    B --> S["256 experts × 58 layers"]
     S --> T["DeepEP chunked all-to-all"]
     T --> U["FP8 dispatch, compute overlap"]
-    U --> V["~1.6× vs naive NCCL all-to-all"]
+    U --> V["Compare matched traces"]
 ```
 
 ---
@@ -787,18 +621,18 @@ flowchart TD
 | 3 | V3 capacity/compute ratio | 18:1 | The core MoE advantage |
 | 4 | V3 routed experts | 256 | Fine-grained design |
 | 5 | V3 top-$k$ | 8 | 8/256 = 3.1% of routed params active |
-| 6 | V3 expert FFN hidden | 1,792 | $d/4 = 7168/4$ |
+| 6 | V3 expert FFN hidden | 2,048 | 44.04M weights per expert |
 | 7 | Mixtral experts | 8, top-2 | Simplest production MoE |
-| 8 | Mixtral capacity/compute | 4:1 | 39 B active / 141 B total |
+| 8 | Mixtral routed expert ratio | 4:1 | 8 experts, 2 selected |
 | 9 | Shared expert overhead | $1/k$ of routed FLOPs | 12.5% for V3 |
-| 10 | Gate parameter fraction | ~0.0003% of total | Negligible |
-| 11 | All-to-all bytes per MoE layer (NVL72) | ~46 MB | At FP8, N=4K |
-| 12 | All-to-all time (NVL72) | ~25 μs/layer | 1.8 TB/s NVLink-5 |
-| 13 | Communication/compute ratio (MoE layer) | ~15–20% | NVL72 domain |
-| 14 | Capacity factor $C_f$ (DeepSeek V3) | 1.0 | Zero drops via perfect balance |
-| 15 | Capacity factor $C_f$ (Mixtral) | 1.25 | Modest padding |
-| 16 | DeepEP speedup over NCCL | ~1.6× | Chunked + overlap + FP8 |
-| 17 | V3 decode throughput (single B200) | ~217 tok/s | Memory-bandwidth bound |
+| 10 | Gate weights | 1,835,008 | $7168\cdot256$ per layer |
+| 11 | Example outgoing bytes per rank | 6.43 MB | §7.2 |
+| 12 | Number of routed layers | 58 | DeepSeek-V3 |
+| 13 | Width of active experts | 18,432 | Eight routed plus one shared |
+| 14 | V3 routing scale | 2.5 | Applied after normalization |
+| 15 | FP8 replica | 44.04 MB | Before scales |
+| 16 | Example replica saving | 1 ms | §7.4 before overhead |
+| 17 | Example weight read | 4.625 ms | 37 GB at 8 TB/s |
 | 18 | V3 weight memory (FP8) | ~671 GB | Requires TP ≥ 4 on B200 |
 | 19 | NVL72 GPUs | 72 | Matches E=256 at ~3.5 experts/GPU |
 | 20 | NVL72 fabric bandwidth | 130 TB/s | Non-blocking all-to-all |
@@ -814,41 +648,25 @@ flowchart TD
 
 (a) Each token activates $k = 4$ of $E = 64$ experts. Capacity/compute ratio = $E/k = 64/4 = 16:1$.
 
-(b) $C_{\text{MoE\,FFN}} = k \cdot 2 d \cdot d_{\text{ff}} = 4 \cdot 2 \cdot 4096 \cdot 2048 = 67.1$ MFLOP per token per layer.
+(b) For three gated projections, $4\cdot6\cdot4096\cdot2048=201.3$ MFLOPs per token before routing.
 
-(c) $N_{\text{FFN}} = E \cdot 2 d \cdot d_{\text{ff}} + d \cdot E = 64 \cdot 2 \cdot 4096 \cdot 2048 + 4096 \cdot 64 = 1{,}073{,}741{,}824 + 262{,}144 \approx 1.074$ B parameters.
+(c) $64\cdot3\cdot4096\cdot2048+4096\cdot64=1{,}610{,}874{,}880$ parameters including the router.
 
-**Q2.** *DeepSeek V3 runs on NVL72 with $P = 72$ GPUs. Compute the all-to-all communication time per MoE layer for batch size $N = 8192$ tokens, FP8 precision. Compare with the compute time for the expert FFN at 4500 TFLOPS FP8 per B200.*
+**Q2.** Repeat §7.2 with 8,192 global tokens. Assume 500 GB/s of sustained one-way traffic per rank and 1,000 TFLOP/s per rank.
 
-All-to-all volume per GPU (dispatch + combine):
+Doubling the tokens gives 12.87 MB of outgoing traffic per rank, about 25.7 microseconds. A rank handles $8192\cdot8/72=910.2$ routed assignments on average. Each requires $2\cdot44{,}040{,}192$ FLOPs. That totals 80.2 GFLOPs or 80.2 microseconds. With no overlap these add to 105.9 microseconds before startup and load skew. Perfect overlap would still leave the larger component.
 
-$$
-V = 2 \cdot \frac{N \cdot d \cdot k \cdot (P-1)}{P} \cdot 1\,\text{B} = 2 \cdot \frac{8192 \cdot 7168 \cdot 8 \cdot 71}{72} \approx 2 \cdot 46.0\,\text{MB} = 92\,\text{MB}
-$$
-
-Time at 1.8 TB/s: $t_{\text{comm}} = 92\,\text{MB} / 1{,}800\,\text{GB/s} \approx 51\,\mu\text{s}$.
-
-Compute time: each GPU processes $Nk/P \approx 8192 \cdot 8 / 72 \approx 910$ tokens through $\sim 3.5$ local experts. FLOPs = $910 \cdot 3.5 \cdot 2 \cdot 7168 \cdot 1792 \approx 82$ GFLOP. At 4500 TFLOPS: $t_{\text{comp}} = 82 \times 10^9 / 4.5 \times 10^{15} \approx 18\,\mu\text{s}$.
-
-Communication/compute ratio: $51/18 \approx 2.8$. The all-to-all dominates — DeepEP's overlap strategy is essential.
-
-**Q3.** *Prove that the auxiliary loss $\mathcal{L}_{\text{aux}} = \alpha N \sum_i f_i p_i$ is minimized when $f_i$ is uniform for fixed $p_i$, and when $p_i$ is uniform for fixed $f_i$.*
+**Q3.** Does minimizing the auxiliary loss over assignment fractions at fixed probabilities guarantee uniform routing?
 
 For fixed $p$, minimize $\sum_i f_i p_i$ subject to $\sum_i f_i = k$ and $f_i \geq 0$. This is a linear program. The Lagrangian is $\mathcal{L} = \sum_i f_i p_i - \lambda(\sum_i f_i - k)$. Setting $\partial \mathcal{L} / \partial f_i = p_i - \lambda = 0$ gives $p_i = \lambda$ for all $i$ with $f_i > 0$. This is achievable only when $p_i$ is constant across the support of $f$. When $p_i$ is uniform ($= 1/E$), any feasible $f$ gives the same objective value $k/E$ — the loss is constant and the balancing pressure is neutral. When $p_i$ is non-uniform, the loss is minimized by concentrating $f_i$ on experts with smallest $p_i$ — i.e., routing tokens *away* from high-probability experts. The dual argument holds for fixed $f$.
 
-**Q4.** *An MoE model with $E = 16$ experts, $k = 2$, and $C_f = 1.0$ runs on $P = 8$ GPUs. Batch size $N = 2048$. Estimate the expected number of dropped tokens per MoE layer.*
+**Q4.** For 2,048 tokens, two assignments per token and eight ranks, how much overflow might a buffer sized to the mean see?
 
-Expected tokens per GPU: $N \cdot k / P = 2048 \cdot 2 / 8 = 512$. Each token independently routes to 2 of 16 experts; probability it routes to a specific GPU (holding 2 experts) is $1 - \binom{14}{2}/\binom{16}{2} = 1 - 91/120 = 29/120 \approx 0.242$ per expert-pair selection. The actual routing per token is: $P(\text{token hits GPU } j) = 1 - (1 - 2/E)^k$ if each GPU holds $E/P = 2$ experts and routing is uniform. More precisely, $P = 1 - \binom{E - E/P}{k}/\binom{E}{k} = 1 - \binom{14}{2}/\binom{16}{2} = 29/120 \approx 0.242$.
+Assume independent uniform destinations. The mean is $4096/8=512$ and the standard deviation is $\sqrt{4096(1/8)(7/8)}=21.17$. For a normal approximation, expected positive excess above the mean is $\sigma/\sqrt{2\pi}=8.45$ per rank. Across eight ranks that is about 68 assignments. Estimating lost tokens requires knowing which assignments share a token.
 
-Load on GPU $j$: $\text{Bin}(2048 \cdot 2, 1/8)$ — each selection independently targets GPU $j$ with probability $2/16 = 1/8$. So load $\sim \text{Bin}(4096, 0.125)$, mean = 512. Buffer capacity = 512 ($C_f = 1.0$). By CLT: $Z = (512 - 512) / \sqrt{4096 \cdot 0.125 \cdot 0.875} = 0 / 21.2 = 0$. $P(\text{overflow}) = P(Z > 0) \approx 0.5$. Expected drops per GPU $\approx 0.5 \cdot \sigma \cdot \phi(0) \approx 0.5 \cdot 21.2 \cdot 0.4 \approx 4.2$. Over 8 GPUs: ~34 dropped tokens per layer, which is ~1.7% of the batch — noticeable quality degradation. Raising $C_f$ to 1.25 eliminates this entirely.
+**Q5.** Why does a dropless implementation still need load balancing?
 
-**Q5.** *Explain why DeepSeek V3 can use $C_f = 1.0$ (no token dropping) while Mixtral uses $C_f = 1.25$. Quantify the difference.*
-
-V3's aux-loss-free bias controller achieves near-perfect load balance: the load imbalance factor (ratio of max to mean load) is < 1.05 in practice. For 256 experts with top-8, the expected load per expert is $8/256 = 3.125\%$, and the bias controller ensures no expert exceeds ~3.3%. At this tight distribution, the probability of any GPU exceeding its buffer is $< 10^{-6}$ — effectively zero.
-
-Mixtral's auxiliary loss at $\alpha = 0.01$ achieves a looser balance: load imbalance factor ~1.2–1.5. With only 8 experts and top-2, the variance is inherently higher (fewer experts → coarser granularity → higher tail). Without $C_f = 1.25$, Mixtral would drop ~3–5% of tokens. The padding costs 25% more buffer memory but is negligible vs model weights.
-
-The fundamental difference: 256 fine-grained experts naturally smooth the load distribution (law of large numbers), and sigmoid+bias provides tighter control than softmax+auxiliary-loss. Together, they make $C_f = 1.0$ safe.
+If the busiest rank receives 640 assignments while the mean is 512, then at equal per-assignment cost the busiest rank takes 25% longer than the mean. A synchronization point exposes the tail. The [DeepSeek-V3 report](https://arxiv.org/html/2412.19437#S2.SS1) describes avoiding drops while managing load. Serving all assignments and achieving perfectly even load are separate goals.
 
 ---
 

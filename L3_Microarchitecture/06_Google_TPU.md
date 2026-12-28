@@ -30,11 +30,11 @@ The result: the only non-NVIDIA hardware that hosts frontier-model training at >
 | TPU 8t | – (training) | 2026 (April announcement) | 216 GB HBM3e (6.53 TB/s) | 12.6 FP4 PFLOPS | ICI 2× Ironwood BW | 9 600 chips (2 PB HBM) |
 | TPU 8i | – (inference) | 2026 (April announcement) | 288 GB HBM3e (8.6 TB/s) | 10.1 FP4 PFLOPS | "Boardfly" topology | up to ~1M-TPU cluster fabric |
 
-Ironwood's 9 216-chip pod was the largest single coherent-fabric AI computer in production entering 2026; the TPU 8t superpod extends this to 9 600 chips with 2 PB of shared HBM.
+The Ironwood pod has 9,216 chips. An 8t superpod has up to 9,600. Treat the aggregate HBM figure as distributed capacity and identify which chips hold the state needed on each step.
 
 **TPU v8 (announced April 22, 2026 — Cloud Next):** Google split the eighth generation into two chips for the first time — **TPU 8t** for training (Broadcom co-design) and **TPU 8i** for inference/reasoning (MediaTek co-design). Disclosed specs:
 
-- **TPU 8t (training):** 12.6 FP4 PFLOPS, 216 GB HBM3e at 6 528 GB/s. Superpod = 9 600 chips, 2 PB shared HBM, ICI at 2× Ironwood bandwidth, ~121 FP4 EFLOPS per superpod.
+- **TPU 8t (training):** 12.6 FP4 PFLOPS, 216 GB HBM3e at 6 528 GB/s. Superpod = 9 600 chips, 2 PB aggregate HBM, ICI at 2× Ironwood bandwidth, ~121 FP4 EFLOPS per superpod.
 - **TPU 8i (inference):** 10.1 FP4 PFLOPS, 288 GB HBM3e at 8 601 GB/s, **384 MB on-chip SRAM** (3× Ironwood) — explicitly targeting KV-cache-resident reasoning/agentic decode. New "Boardfly" network topology plus a **Collectives Acceleration Engine (CAE)** claiming 5× lower synchronization latency; cluster fabric scales toward 1M TPUs.
 
 **November 9 system variants.** TPU 8tx reuses 8t silicon with AMD EPYC hosts and the Boardfly network for confidential inference. TPU 8i Max packages two 8i chips together. Google specifies twice the compute, SRAM and HBM bandwidth per package relative to a single 8i. The ratio of peak compute to bandwidth therefore stays roughly constant. A KV shard that fits near its consumers can benefit from the extra resources, while a serial cross-chip dependency can still limit token latency. Track bytes and synchronization per generated token at the intended shard size. [Google's TPU 8tx and 8i Max announcement](https://cloud.google.com/blog/topics/ai-infrastructure/tpu-8tx-and-tpu-8i-max)
@@ -82,7 +82,7 @@ flowchart TB
 
 Per MXU at 128×128 = 16 384 MACs/cycle = 32 768 FLOPs/cycle. At 1 GHz: **32.7 TFLOPS**.
 
-Per chip (4 MXUs): ~131 TFLOPS BF16 raw. v5p quotes 459 TFLOPS BF16 because it counts the SparseCore + 4× INT8 efficiency. v7 Ironwood: 4 614 TFLOPS FP8 — peaks via larger MXUs (256×256) and FP8 native support.
+With four of those hypothetical MXUs at 1 GHz, peak throughput would be 131.072 TFLOP/s. Use the vendor’s per-chip figures for real hardware. Google lists v5p at 459 TFLOP/s BF16 and TPU7x at 2,307 TFLOP/s BF16 or 4,614 TFLOP/s FP8. Match datatype before taking a ratio. [Google Cloud TPU specifications](https://docs.cloud.google.com/docs/compute-area/tpus)
 
 ### 2.3 Why systolic crushes GEMM
 

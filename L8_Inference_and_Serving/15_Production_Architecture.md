@@ -174,42 +174,19 @@ Scale-up immediate; scale-down after 5 min cool-down (hysteresis prevents flappi
 
 ### 3.1 GPU cost per million tokens
 
-$\text{cost/Mtok} = \text{GPU-hours/Mtok} \times \text{\$/GPU-hr}$
+Compare the same quality and service objective over the same interval. Divide the cost of **all** provisioned GPU-hours by the number of qualifying output tokens in millions. For a live estimate, use the billed rate for the region, contract, instance shape and date. The numbers here are teaching inputs.
 
-| Hardware | \$/GPU-hr | Model | Prec. | \$/Mtok out |
-|---|---|---|---|---|
-| H100 SXM5 | $3.50 | 8B | FP8 | $0.16 |
-| H100 SXM5 | $3.50 | 70B | FP8 | $0.65 |
-| H100 SXM5 | $3.50 | 70B | BF16 | $1.30 |
-| H100 SXM5 | $3.50 | 405B | FP8 | $1.83 |
-| H200 | $4.00 | 70B | FP8 | $0.60 |
-| B200 | $6.00 | 70B | FP8 | $0.72 |
-| B200 | $6.00 | 70B | FP4 | $0.36 |
-| B200 | $6.00 | 405B | FP4 | $1.05 |
-| MI300X | $3.00 | 70B | FP8 | $0.51 |
-| MI355X | $5.00 | 70B | FP4 | $0.25 |
+### 3.2 Worked crossover
 
-On-demand pricing from 2025-2026 rates. Spot is 50-70% lower. Throughput assumes continuous batching + prefix caching.
+- Pool A uses four GPUs at USD 3 per GPU-hour and delivers 5,000 qualifying tokens/s. An hour costs USD 12 and delivers 18 million qualifying tokens. The GPU cost is USD 0.667 per million.
+- Pool B uses four GPUs at USD 5 per GPU-hour and delivers 9,000 qualifying tokens/s. The cost is USD 20 / 32.4 million = USD 0.617 per million.
+- At what rate does B break even? The hourly ratio is 20/12. Multiply A’s 5,000 tokens/s by that ratio to get about 8,333 tokens/s. If queueing pushes B below that rate under the same SLO, A becomes cheaper.
 
-### 3.2 Cost optimization levers
+Use a trace including quiet periods and cache warm-up. For agentic work, also compute cost per successfully completed task. A long, unsuccessful generation consumes resources even though it contributes no successful task.
 
-| Lever | Speedup | Complexity | When to apply |
-|---|---|---|---|
-| FP8 quantization | 1.8-2.2x | Low | Always (if quality acceptable) |
-| Speculative decoding | 1.5-3.0x | Medium | Output tokens dominate; draft model available |
-| PD disaggregation | 1.2-1.5x, 30% less HW | High | Bursty, RPS > 1000 |
-| Prefix caching | Up to 2x on chat | Low | Shared system prompts |
-| FP4 (B200) | 2x over FP8 | Medium | Blackwell fleet |
-| KV compression (MLA) | 2-8x KV reduction | High | New model training |
-| Spot GPUs | 50-70% cost cut | Medium | Non-SLO-critical tiers |
+### 3.3 Total cost
 
-### 3.3 TCO breakdown
-
-$$
-\text{TCO} = C_{\text{GPU}} + C_{\text{network}} + C_{\text{storage}} + C_{\text{ops}} + C_{\text{software}}
-$$
-
-GPU compute: 65-75%. Network: 8-12%. Storage: 3-5%. Operations: 5-8%. Software: 3-5%.
+Add storage, network, CPU, software and operational charges once, accounting for items bundled into a rented instance. Include standby replicas and both prefill and decode pools. [Cost at a latency target](../L3_Microarchitecture/10_Accelerator_Landscape_2026.md#6-cost-per-million-output-tokens-at-a-latency-target)
 
 ---
 

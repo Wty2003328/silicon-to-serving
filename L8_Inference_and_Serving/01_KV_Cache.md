@@ -61,7 +61,7 @@ $n_{\text{kv}} = H$. Every head has independent $K$ and $V$.
 
 **Example — Llama-2 70B:** $n_l = 80$, $H = 64$, $d_h = 128$, $b = 2$:
 
-$$c_{\text{MHA}} = 2 \times 80 \times 64 \times 128 \times 2 = 2{,}621{,}440 \text{ B} \approx 2.5 \text{ MB/token}$$
+$$c_{\text{MHA}} = 2 \times 80 \times 64 \times 128 \times 2 = 2{,}621{,}440 \text{ B} \approx 2.5 \text{ MiB/token}$$
 
 At $S = 4096$, $B = 1$: $\approx 10$ GB per request. At $S = 128K$: $\approx 320$ GB, exceeding an H100's 80 GB.
 
@@ -71,7 +71,7 @@ $n_{\text{kv}} = 1$. All query heads share a single $K$ and $V$. The factor $H$ 
 
 $$c_{\text{MQA}} = 2 \cdot n_l \cdot d_h \cdot b$$
 
-**Same 70B-class model:** $2 \times 80 \times 128 \times 2 = 40{,}960$ B $\approx 40$ KB/token. $H = 64\times$ reduction vs MHA. Quality degradation limits adoption to code-generation and short-context models (PaLM, Falcon, StarCoder).
+**Same 70B-class model.** $2 \times 80 \times 128 \times 2 = 40{,}960$ B = 40 KiB/token. Sharing one pair among 64 query heads cuts the payload by a factor of 64 relative to MHA. It also limits how many independent KV heads can be sharded across devices.
 
 ### 2.4 GQA (Grouped-Query Attention)
 
@@ -81,7 +81,7 @@ $$c_{\text{GQA}} = 2 \cdot n_l \cdot G \cdot d_h \cdot b$$
 
 **Example — Llama-3 70B:** $n_l = 80$, $G = 8$, $d_h = 128$, $b = 2$:
 
-$$c_{\text{GQA}} = 2 \times 80 \times 8 \times 128 \times 2 = 327{,}680 \text{ B} \approx 320 \text{ KB/token}$$
+$$c_{\text{GQA}} = 2 \times 80 \times 8 \times 128 \times 2 = 327{,}680 \text{ B} \approx 320 \text{ KiB/token}$$
 
 $8\times$ reduction vs MHA with $H = 64$. Near-parity quality. The default in production models since 2024.
 
@@ -93,7 +93,7 @@ $$\boxed{c_{\text{MLA}} = n_l \cdot (r + d_{\text{rope}}) \cdot b \quad \text{by
 
 **Example — DeepSeek-V3:** $n_l = 61$, $r = 512$, $d_{\text{rope}} = 64$, $b = 2$:
 
-$$c_{\text{MLA}} = 61 \times (512 + 64) \times 2 = 70{,}144 \text{ B} \approx 68 \text{ KB/token}$$
+$$c_{\text{MLA}} = 61 \times (512 + 64) \times 2 = 70{,}272 \text{ B} \approx 68.625 \text{ KiB/token}$$
 
 Compare hypothetical MHA with $H = 128$: $2 \times 61 \times 128 \times 128 \times 2 = 4{,}005{,}376$ B $\approx 3.8$ MB/token. MLA achieves $\approx 57\times$ compression.
 
@@ -101,7 +101,7 @@ Compare hypothetical MHA with $H = 128$: $2 \times 61 \times 128 \times 128 \tim
 
 Given total GPU memory $M$, weight footprint $W$, and per-token cost $c$: $\text{Max tokens} = (M - W - \text{overhead}) / c$.
 
-**Llama-3 70B on 2x H100 (160 GB total):** with FP16 weights (140 GB), KV budget is ~15 GB for ~47K tokens across batch. With FP8 weights (70 GB), KV budget jumps to ~85 GB for ~270K tokens. Weight quantization is a throughput multiplier because it frees HBM for KV cache.
+For a 70B example, assume 160 GB total, 5 GB of overhead and 327,680 bytes of FP16 KV per token. Using decimal GB throughout, 140 GB of weights leaves 15 GB or 45,776 whole tokens. At 70 GB of weights the budget is 85 GB or 259,399 tokens. Both estimates assume perfect sharding and exclude extra scales and block padding.
 
 ---
 
@@ -116,7 +116,7 @@ shape: (n_l, 2, B, n_kv, S_max, d_h)
 
 Pre-allocate the maximum sequence length for every slot. Wastes memory proportional to the gap between $S_{\max}$ and actual sequence lengths. Cannot easily grow, shrink, evict, or share.
 
-Used by HuggingFace Transformers' default `past_key_values`. Acceptable for single-request offline inference; catastrophic for multi-tenant serving.
+A fixed-size cache can help with stable graph shapes. To see its cost, reserve 8,192 slots each for requests of lengths 1,024 and 8,192. Of 16,384 token slots, 7,168 sit unused until the shorter sequence grows.
 
 ### 3.2 Per-layer, per-head physical organization
 
@@ -140,9 +140,9 @@ $$B \cdot S \cdot c_{\text{token}} > W_{\text{bytes}}$$
 
 For Llama-3 70B FP16 ($W = 140$ GB, $c = 320$ KB):
 
-$$B \cdot S > \frac{140 \times 10^9}{320{,}000} \approx 437{,}500$$
+$$B \cdot S > \frac{140 \times 10^9}{327{,}680} \approx 427{,}246$$
 
-At $S = 4096$: $B > 107$. At $S = 8192$: $B > 53$. Production batches of 64--256 at moderate context easily cross this threshold. **At production serving scales, KV bandwidth dominates decode.**
+At 4,096 tokens the first integer batch over the threshold is 105. At 8,192 it is 53. This byte comparison assumes each weight is read once per step, each sequence reads its full cache, and the two streams see similar effective bandwidth.
 
 ---
 
@@ -240,7 +240,7 @@ The physical address in the KV tensor is: `kv_cache[layer][k_or_v][physical_bloc
 
 ### 4.4 Fragmentation elimination
 
-- **Internal fragmentation**: at most $B_s - 1$ tokens wasted per sequence (the partial last block). With $B_s = 16$ and per-token cost of 320 KB, max waste = 5 MB per sequence, negligible vs GB-scale total.
+- **Internal fragmentation** costs at most 15 unused slots per sequence for 16-token blocks. At 320 KiB/token that is 4.6875 MiB. A one-token request wastes 15/16 of its block. A 4,096-token request wastes zero.
 - **External fragmentation**: eliminated entirely. Freed blocks return to the global pool and can be reused by any sequence.
 - **No pre-allocation**: sequences grow on demand. The system's only constraint is total pool size.
 
@@ -395,69 +395,53 @@ On rescheduling:
 
 **Decision heuristic**: swap short sequences (small transfer), recompute long sequences (transfer cost exceeds prefill cost).
 
-### 6.3 Worked example: 70B model offloading analysis
+### 6.3 Which requests fit before a swap?
 
-**Scenario.** A 70B model with GQA ($n_l=80$, $n_{\text{kv}}=8$, $d_h=128$, $b=2$ for FP16 KV) serves 100 concurrent requests at average context length 4096 tokens on a single H100 (80 GB HBM).
+Assume a 70B GQA model with 80 layers, eight KV heads and 128 values per head. After loading the weights and allocating workspace, only 5 **GB** (5 billion bytes) remain on the worker group. Each of 100 unrelated requests already has 4,096 tokens.
 
-**Step 1: Total KV cache size.**
+1. At one byte per element, each token needs `2 × 80 × 8 × 128 = 163,840` bytes. Keys and values are separate.
+2. Multiply by length first. Each request needs 671,088,640 bytes (640 MiB). All 100 need 67.109 GB (62.5 GiB).
+3. Divide the budget by the per-request size and round down. Seven fit. Eight require 5.369 GB, even before scales or growth.
+4. Fetching a single evicted request at an effective 32 GiB/s costs at least `0.625 / 32 = 19.53 ms`. Compare this with the time to recompute the missing prefix and the interval until the request runs again. Repeatedly swapping all 93 others can exhaust the link.
 
-Per-token KV: $c = 2 \times 80 \times 8 \times 128 \times 2 = 327{,}680$ B = 320 KB.
-
-Total KV: $100 \times 4096 \times 320{,}000 = 131{,}072{,}000{,}000$ B $\approx 122$ GB.
-
-**Step 2: HBM capacity for KV.**
-
-Model weights (FP8): 70 GB. Activation overhead: ~5 GB. Available for KV: $80 - 70 - 5 = 5$ GB.
-
-FP8 KV per-token: 160 KB. FP8 KV for 100 requests at 4096: $100 \times 4096 \times 160{,}000 = 65{,}536{,}000{,}000$ B $\approx 61$ GB.
-
-Even with FP8 KV, 61 GB exceeds the 5 GB budget. Only $\lfloor 5 \times 10^9 / (4096 \times 160{,}000) \rfloor \approx 7$ concurrent 4K-context sequences fit in HBM.
-
-**Step 3: CPU RAM offload requirement.**
-
-To serve 100 concurrent requests, we need $61 - 5 = 56$ GB of offloaded KV in CPU DRAM. With typical server configurations of 256--512 GB DDR5, this is feasible. The 5 GB of HBM holds the ~7 most active sequences; the remaining ~93 sequences have their KV in CPU DRAM.
-
-**Step 4: Swap-in latency cost.**
-
-When an offloaded sequence becomes active, its KV must be transferred from CPU to GPU:
-
-$$t_{\text{swap-in}} = \frac{4096 \times 160{,}000}{64 \times 10^9} = \frac{655{,}360{,}000}{64 \times 10^9} \approx 10.2 \text{ ms}$$
-
-This 10.2 ms is added to the first decode step's latency after rescheduling. Compared to the baseline decode step time of ~42 ms, this is a 24% increase. For the 93 sequences that are offloaded, each context switch incurs this penalty.
-
-**Round-trip PCIe time** (swap-out + swap-in for preemption/re-admission): $2 \times 10.2 = 20.4$ ms.
-
-**PCIe bandwidth saturation.** If multiple sequences are swapped simultaneously, the 64 GB/s bandwidth is shared. Two concurrent swaps of 4K-context sequences: $2 \times 655$ MB / 64 GB/s $\approx 20.4$ ms each. Four concurrent: $\approx 41$ ms. This is why production systems limit concurrent swap operations to 2--4 and queue the rest.
-
-**Step 5: Comparison with recompute.**
-
-Recompute cost for a 4096-token prompt: $2 \times 70 \times 10^9 \times 4096 = 573$ TFLOP. On H100 at 50% utilization: $573 / 495 \approx 1158$ ms. This is $114\times$ slower than swap-in (10.2 ms).
-
-But with prefix caching: if 75% of the prompt is cached (3072 tokens), recompute only needs the 1024-token suffix: $2 \times 70 \times 10^9 \times 1024 = 143$ TFLOP, taking $\approx 289$ ms. Still much slower than swap.
-
-**Conclusion for this scenario**: with 100 concurrent 4K-context requests and only 5 GB of HBM for KV, the system must aggressively offload. CPU swap is the primary mechanism because recompute is prohibitively expensive. The practical approach is to keep the 7 most active sequences in HBM and swap the rest, accepting 10 ms of swap-in latency when rescheduling. Alternatively, use 4 GPUs with TP=4 to increase the KV budget to $4 \times 5 = 20$ GB, serving $\sim 31$ sequences in HBM with the rest offloaded -- a more manageable ratio.
+With two-byte elements, each request needs 1.25 GiB and only three fit. Changing weight precision and changing KV precision affect different terms of this calculation.
 
 ### 6.4 NVMe offload
 
-For cold prefixes (long system prompts, RAG document caches), NVMe provides cheap capacity at 2--30 TB per node. A multi-tenant chat service with 1000 unique 4K-token system prompts needs $\sim 1.25$ TB of KV -- too large for GPU HBM or CPU DRAM on a single node. Store on NVMe; load on demand. At 15 GB/s, a 1.25 GB prefix loads in ~83 ms: acceptable for TTFT, not for mid-generation swap-in.
+Consider 1,000 cold prefixes like the 4,096-token example at FP16. Their payload is 1.342 TB. An SSD delivering 15 GB/s takes at least 89.5 ms to read one 1.342 GB prefix. Add staging, queueing and the GPU copy before comparing this path with recomputation.
 
 ### 6.5 NIXL (NVIDIA Inference Xfer Library)
 
 NIXL abstracts KV movement across all tiers with a unified non-blocking API. It handles GPU-to-GPU (NVLink, IB/RoCE RDMA), GPU-to-CPU (PCIe DMA), and GPU-to-NVMe (GPUDirect Storage), overlapping transfers with computation. See [Networking_and_Interconnect](../L4_Systems_and_Interconnects/01_Networking_and_Interconnect.md) for transport-layer details.
 
-### 6.6 KV Cache Quantization
+### 6.6 KV cache quantization
 
-Offloading moves KV data to slower tiers; quantization shrinks it before it ever leaves the GPU, attacking capacity and bandwidth simultaneously. For arbitrary bit width $b_{\text{kv}}$ (bits per element):
+With $b$ bits per element the ideal packed payload per token for GQA is
 
-$$c_{\text{quantized}} = 2 \cdot n_l \cdot n_{\text{kv}} \cdot d_h \cdot \lceil b_{\text{kv}} / 8 \rceil$$
+$$\left\lceil \frac{2 n_l n_{\rm kv} d_h b}{8} \right\rceil \text{ bytes}.$$
 
-Representative point: FP8 E4M3 halves Llama-3 70B GQA per-token cost from 320 KB to 160 KB at $< 0.1\%$ perplexity loss — calibration-free, and the default in vLLM/TensorRT-LLM/SGLang for 2025+ serving.
+Round after grouping the bits. Two INT4 values fit in one byte. For the 70B example this gives 320 KiB at FP16, 160 KiB at FP8 and 80 KiB at INT4. Actual allocations also include scale groups, padding and any high-precision tail.
 
-> Full treatment — FP8 vs INT8 vs INT4/KIVI formats, the per-format compression table, granularity and calibration choices, mixed-precision recency policies, and PagedAttention per-block scale metadata — lives in [Modern_KV_Compression](02_Modern_KV_Compression.md) §3.
+In [vLLM 0.36.0](https://github.com/vllm-project/vllm/blob/v0.36.0/vllm/config/cache.py) the general default is `auto`, which follows model dtype. Check model overrides, backend support and scale selection before assuming a one-byte cache. Compare accuracy on the long prompts you plan to serve. See [Modern KV compression](02_Modern_KV_Compression.md) for the group overhead calculation.
 
 ### 6.7 When offloading helps vs hurts
 
 Offload **cold** data (high hit rate, low urgency): prefix pools, idle sequences, RAG document caches. Never offload **hot** data (active decode sequences) -- the transfer latency stalls every decode step. Production systems (vLLM, Dynamo) use priority-based scheduling: high-priority sequences stay in HBM; low-priority sequences are preempted and swapped.
+
+---
+
+### 6.8 Coda and the cost of one verification
+
+If a request needs its entire history for every token, a fast draft model alone cannot fix the host link. The December [Coda preprint, §3](https://arxiv.org/html/2612.22688#S3) changes **when** the full history crosses that link.
+
+1. Keep selected KV pages on the GPU. Run the same model with sparse attention over that subset to draft several candidate tokens cheaply.
+2. Bring in the missing history for full-attention verification. Verify the candidates together using the [speculative decoding rule](04_Speculative_Decoding.md). A rejected suffix cannot be committed to the cache.
+3. Separate the unit of selection from the unit of transfer. Small pages let the drafter be selective. Grouping them into larger, page-aligned segments allows fewer DMA operations.
+4. Mix drafting requests with verifying ones to avoid synchronizing their fetches. While a layer computes, prefetch the next layer’s pages, then recycle space when the current layer finishes.
+
+**Try the arithmetic.** Assume 256 MiB crosses a 32 GiB/s link per verification. That is `256 / (32 × 1,024) = 0.0078125 s`. If four tokens are emitted, the link cost is 1.95 ms per emitted token. If only one is emitted, it is 7.81 ms. Count all emitted tokens, including any correction. Over ten passes with 25 tokens total, divide 78.125 ms by 25 to get 3.125 ms/token.
+
+These numbers describe link occupancy. Whether the user waits that long depends on overlap, drafting compute, verification compute and competition for the link. Measure bytes transferred **per committed token** as well as acceptance.
 
 ---
 
@@ -469,14 +453,16 @@ In disaggregated serving ([Prefill_Decode_Disaggregation](05_Prefill_Decode_Disa
 
 ### 7.2 Transfer mechanisms
 
-| Path | Bandwidth | Latency for 1.25 GB KV (70B, S=4K) |
-|------|-----------|--------------------------------------|
-| NVLink P2P (intra-node) | ~900 GB/s | ~1.4 ms |
-| PCIe P2P (intra-node) | ~64 GB/s | ~20 ms |
-| IB/RoCE RDMA (inter-node) | ~50--400 GB/s per NIC | 3--25 ms |
-| Ethernet (TCP fallback) | ~10--25 GB/s | 50--125 ms |
+One 4,096-token FP16 request from §6.3 is 1,342,177,280 bytes. For each path divide that by the **effective one-way** rate. Try these hypothetical rates with the same payload.
 
-NVLink is fast enough that KV transfer is negligible vs prefill time (~50 ms for S=4K on H100). Even RDMA at 200 GB/s effective moves 1.25 GB in ~6 ms.
+| Path | One-way rate | Payload time |
+|---|---:|---:|
+| Intra-node peer copy | 400 GB/s | 3.36 ms |
+| PCIe peer copy | 50 GB/s | 26.84 ms |
+| Multi-rail RDMA | 200 GB/s | 6.71 ms |
+| TCP transport | 10 GB/s | 134.22 ms |
+
+A bidirectional sum or a switch’s total port bandwidth overstates what one transfer can use. Measure the actual route under concurrent traffic.
 
 ### 7.3 KV block serialization for transfer
 
@@ -489,7 +475,7 @@ In disaggregated serving, KV blocks must be serialized at the prefill worker and
 3. **Packing**: concatenate the per-layer tensors into a contiguous buffer. The buffer layout is `[layer_0_K, layer_0_V, layer_1_K, layer_1_V, ..., layer_{L-1}_K, layer_{L-1}_V]`. Each segment has a fixed size for full blocks and a variable size for the final partial block.
 4. **Metadata**: a header block containing `(request_id, sequence_length, num_blocks, dtype, [block_sizes])` precedes the data.
 
-Total serialization overhead: one GPU memcpy per layer per block to pack into the contiguous buffer. On H100, memcpy bandwidth is ~3.35 TB/s, so serializing 1.25 GB takes ~0.4 ms -- negligible.
+Packing this payload with one extra device copy reads and writes 1.342 GB each. At 3.35 TB/s aggregate HBM bandwidth, that is at least 0.80 ms. Direct transfers between compatible page layouts can avoid the packing copy.
 
 **RDMA write transfer:**
 
@@ -498,12 +484,7 @@ Total serialization overhead: one GPU memcpy per layer per block to pack into th
 3. The prefill worker issues an **RDMA write** directly from GPU memory to the decode worker's GPU memory: `GPU_P -> NIC_P -> fabric -> NIC_D -> GPU_D`. No CPU involvement. No intermediate copies.
 4. A completion queue entry signals transfer done. The decode worker is notified via polling or event.
 
-**Bandwidth requirements for real-time transfer.** The transfer must complete within the TTFT budget. For the 70B model at $S = 4096$ with a TTFT target of 200 ms:
-
-- KV payload: 1.25 GB (FP16) or 625 MB (FP8).
-- Transfer budget: typically 10--50 ms of the TTFT (the rest is prefill compute).
-- Minimum bandwidth: $1.25 \text{ GB} / 0.05 \text{ s} = 25$ GB/s. Any RDMA link (50+ GB/s) satisfies this comfortably.
-- At $S = 32K$ (KV = 10 GB), the requirement rises to $10 \text{ GB} / 0.05 \text{ s} = 200$ GB/s. This requires NVLink or multi-port IB NDR, motivating layer pipelining to overlap transfer with compute.
+**Budget the handoff.** If the prefill worker returns token one, the handoff competes with the deadline for token two. If the decode worker returns token one, include it in TTFT. For an exposed copy budget of 50 ms, a 4,096-token FP16 cache needs at least `1.342 / 0.050 ≈ 26.84 GB/s`. At 32,768 tokens the requirement is eight times larger, about 215 GB/s. Layer pipelining can hide part of the transfer, though the same bytes still traverse the link.
 
 **Deserialization at decode worker:**
 
@@ -590,103 +571,66 @@ flowchart TD
 
 | # | Quantity | Value | Why |
 |---|----------|-------|-----|
-| 1 | Per-token KV, Llama-3 8B (GQA, FP16) | 131 KB | $2 \times 32 \times 8 \times 128 \times 2$ |
-| 2 | Per-token KV, Llama-3 70B (GQA, FP16) | 320 KB | $2 \times 80 \times 8 \times 128 \times 2$ |
-| 3 | Per-token KV, Llama-3 405B (GQA, FP16) | 516 KB | $2 \times 126 \times 8 \times 128 \times 2$ |
-| 4 | Per-token KV, DeepSeek-V3 (MLA, FP16) | 68 KB | $61 \times 576 \times 2$ |
-| 5 | MHA per-token KV, 70B-class (FP16) | 2.5 MB | $2 \times 80 \times 64 \times 128 \times 2$ |
+| 1 | Per-token KV, Llama-3 8B (GQA, FP16) | 128 KiB | $2 \times 32 \times 8 \times 128 \times 2$ |
+| 2 | Per-token KV, Llama-3 70B (GQA, FP16) | 320 KiB | $2 \times 80 \times 8 \times 128 \times 2$ |
+| 3 | Per-token KV, Llama-3 405B (GQA, FP16) | 504 KiB | $2 \times 126 \times 8 \times 128 \times 2$ |
+| 4 | Per-token KV, DeepSeek-V3 (MLA, FP16) | 68.625 KiB | $61 \times 576 \times 2$ |
+| 5 | MHA per-token KV, 70B-class (FP16) | 2.5 MiB | $2 \times 80 \times 64 \times 128 \times 2$ |
 | 6 | GQA reduction vs MHA (Llama-3 70B) | 8x | $H / G = 64 / 8$ |
 | 7 | MLA reduction vs MHA (DeepSeek-V3) | ~57x | $2 H d_h / (r + d_{\text{rope}})$ |
-| 8 | Block size (vLLM default) | 16 tokens | Balance of waste and overhead |
+| 8 | Example block size | 16 tokens | Check backend and model |
 | 9 | Block size (Llama-3 70B, GQA, FP16) | 5.24 MB | $16 \times 327{,}680$ |
-| 10 | Internal fragmentation (block=16) | $\leq$ 6.25% | $(B_s - 1) / B_s$ worst case |
-| 11 | PagedAttention indirection overhead | < 5% | 1 int lookup per 16 tokens |
+| 10 | Maximum unused slots in final block | 15 of 16 | One token in the last block |
+| 11 | Logical block lookups | 256 for 4,096 tokens | 16 tokens per block |
 | 12 | HBM bandwidth (H100 SXM5) | 3.35 TB/s | Decode ceiling |
 | 13 | PCIe Gen5 x16 bandwidth | ~64 GB/s | CPU swap bottleneck |
-| 14 | NVLink P2P bandwidth | ~900 GB/s | Intra-node KV transfer |
+| 14 | Example peer-copy rate | 400 GB/s | Assumed one way |
 | 15 | NVMe read bandwidth | ~10--25 GB/s | Cold prefix tier |
 | 16 | KV budget, 2x H100, FP8 weights | ~85 GB | $160 - 70 - 5$ |
-| 17 | Max tokens, Llama-3 70B, 2x H100 FP8 | ~270K | $85 \text{ GB} / 320 \text{ KB}$ |
-| 18 | KV crossover B (70B FP16, S=4K) | ~107 | $W / (S \cdot c) = 140\text{G} / 1.3\text{G}$ |
-| 19 | Prefix cache TTFT savings (system prompt) | 80--95% | Long shared prefix |
-| 20 | 70B S=4K KV transfer via NVLink | ~1.4 ms | $1.25 \text{ GB} / 900 \text{ GB/s}$ |
-| 21 | 70B S=4K KV transfer via RDMA 200 GB/s | ~6 ms | $1.25 \text{ GB} / 200 \text{ GB/s}$ |
-| 22 | FP8 KV per-token (70B GQA) | 160 KB | $2 \times 80 \times 8 \times 128 \times 1$ |
-| 23 | INT4 KV per-token (70B GQA) | 80 KB | $c_{\text{FP16}} / 4$ |
-| 24 | FP8 KV quality impact | $< 0.1\%$ ppl | E4M3, calibration-free |
+| 17 | Max tokens, Llama-3 70B, 2x H100 FP8 | 259,399 | $85 \text{ GB} / 320 \text{ KB}$ |
+| 18 | KV crossover B (70B FP16, S=4K) | 105 | $W / (S \cdot c) = 140\text{G} / 1.342\text{G}$ |
+| 19 | Projection work saved in Problem 5 | 80% | 2,048 of 2,560 tokens |
+| 20 | 70B, 4,096 tokens, FP16 peer copy | 3.36 ms | At 400 GB/s |
+| 21 | Same payload over RDMA | 6.71 ms | At 200 GB/s |
+| 22 | FP8 KV per-token (70B GQA) | 160 KiB | $2 \times 80 \times 8 \times 128 \times 1$ |
+| 23 | INT4 KV per-token (70B GQA) | 80 KiB | $c_{\text{FP16}} / 4$ |
+| 24 | vLLM 0.36 cache dtype | `auto` | Verify resolved dtype and scales |
 | 25 | CPU swap-in time, 2.5 GB via PCIe | ~39 ms | $2.5 \text{ GB} / 64 \text{ GB/s}$ |
 
 ---
 
 ## 11. Worked Problems
 
-### Problem 1: Concurrent Request Capacity
+### Problem 1: Concurrent request capacity
 
-**Q:** An H100 (80 GB HBM) serves Llama-3 70B (GQA: $n_l=80$, $n_{\text{kv}}=8$, $d_h=128$) with 40 GB reserved for FP16 weights and 5 GB overhead. Average context length is 4K tokens, FP16 KV. How many concurrent requests fit?
+Suppose a worker group has 35 GiB free for KV. Each request has 4,096 tokens using the GQA geometry from §6.3. How many can run?
 
-**A:**
+At FP16 the payload is `327,680 × 4,096 = 1,342,177,280` bytes, or 1.25 GiB. Dividing 35 by 1.25 gives 28 sequences. FP8 gives 56 at 0.625 GiB each. Both fill the budget exactly, leaving no room to decode even one additional block. Reserve growth space before admitting that many requests.
 
-Per-token cost: $c = 2 \times 80 \times 8 \times 128 \times 2 = 327{,}680$ B = 320 KB.
+### Problem 2: MLA vs GQA at long context
 
-Per request: $320 \text{ KB} \times 4096 = 1{,}310{,}720$ KB $\approx 1.25$ GB.
+Keep 61 layers, 65,536 tokens, two-byte elements and 40 GiB of aggregate cache space fixed. Compare the [DeepSeek-V3 latent layout](02_Modern_KV_Compression.md#6-mla-at-serving-time) with a hypothetical eight-head GQA layout.
 
-KV budget: $80 - 40 - 5 = 35$ GB.
+| Layout | Bytes per token | GiB per sequence | Whole sequences |
+|---|---:|---:|---:|
+| MLA | 61 × (512 + 64) × 2 = 70,272 | 4.2890625 | 9 |
+| GQA | 2 × 61 × 8 × 128 × 2 = 249,856 | 15.25 | 2 |
 
-Concurrent requests: $\lfloor 35 / 1.25 \rfloor = 28$.
+The payload ratio is about 3.56. Integer rounding gives a capacity ratio of 9/2 for this particular budget. Changing the budget changes that second ratio.
 
-If we quantize the KV to FP8: per-token cost halves to 160 KB, per-request to 625 MB. Concurrent requests: $\lfloor 35 / 0.625 \rfloor = 56$. A 2x improvement from KV quantization alone.
+### Problem 3: PagedAttention block budget
 
-### Problem 2: MLA vs GQA Capacity at Long Context
+With 85 **GB** free, 16 tokens per block and 163,840 bytes of FP8 KV per token, one block needs 2,621,440 bytes. Divide 85 billion by that number and keep the 32,424 whole blocks. A 4,096-token sequence needs 256 blocks, so 126 sequences fit with 168 blocks left. At 4,097 tokens each needs 257 blocks. The same pool still holds 126 sequences, now with just 42 spare blocks.
 
-**Q:** Compare DeepSeek-V3 (MLA: $n_l=61$, $r=512$, $d_{\text{rope}}=64$) against a hypothetical GQA version ($n_l=61$, $n_{\text{kv}}=8$, $d_h=128$) at $S=64K$ context, FP16, on an 80 GB GPU with 40 GB available for KV.
+### Problem 4: Decode bandwidth budget
 
-**A:**
+A sharded worker group reads 140 GB of weights once per decode iteration. Assume an aggregate 6.7 TB/s memory bandwidth, 64 sequences, 2,048 cached tokens each, and 327,680 bytes per token.
 
-MLA per-token: $61 \times (512+64) \times 2 = 70{,}144$ B $\approx 68$ KB. Per request: $68 \text{ KB} \times 65{,}536 = 4.36$ GB.
+1. KV reads total `64 × 2,048 × 327,680 = 42.95 GB`. KV accounts for 23.5% of the 182.95 GB read.
+2. At peak bandwidth the reads take at least `182.95 / 6,700 = 0.0273 s`, or 27.3 ms per step. Emitting 64 tokens per step gives an ideal ceiling of about 2,344 tokens/s across the batch.
+3. Quadruple context to 8,192. KV now accounts for 171.80 GB, more than the weights. Recheck capacity first. Even 320 GB total would leave only 8.2 GB for other allocations.
 
-GQA per-token: $2 \times 61 \times 8 \times 128 \times 2 = 250{,}624$ B $\approx 245$ KB. Per request: $245 \text{ KB} \times 65{,}536 = 15.67$ GB.
-
-MLA serves $\lfloor 40 / 4.36 \rfloor = 9$ concurrent 64K-context requests. GQA serves $\lfloor 40 / 15.67 \rfloor = 2$. MLA provides 4.5x higher concurrency at identical context length.
-
-### Problem 3: PagedAttention Block Budget
-
-**Q:** A server uses 2x H100 (160 GB) for Llama-3 70B with FP8 weights (70 GB) and 5 GB overhead. Block size is 16 tokens. How many KV blocks fit in the pool? How many 4K-token sequences can be served simultaneously?
-
-**A:**
-
-KV budget: $160 - 70 - 5 = 85$ GB.
-
-Bytes per block: $16 \times 2 \times 80 \times 8 \times 128 \times 1 = 16 \times 163{,}840 = 2{,}621{,}440$ B $\approx 2.5$ MB (FP8 KV, $b=1$).
-
-Total blocks: $85 \times 10^9 / 2{,}621{,}440 \approx 32{,}420$ blocks.
-
-Blocks per 4K sequence: $\lceil 4096 / 16 \rceil = 256$ blocks.
-
-Max concurrent sequences: $\lfloor 32{,}420 / 256 \rfloor = 126$.
-
-Remaining blocks: $32{,}420 - 126 \times 256 = 164$ blocks (safety margin for partial blocks).
-
-### Problem 4: Decode Bandwidth Budget
-
-**Q:** Llama-3 70B FP16 (weights = 140 GB) runs decode on H100 (3.35 TB/s HBM bandwidth). With batch $B=64$ at average context $S=2048$, what fraction of HBM bandwidth goes to KV reads vs weight reads? What is the tokens-per-second estimate?
-
-**A:**
-
-Weight read per step: 140 GB.
-
-KV read per step: $B \times S \times c_{\text{token}} = 64 \times 2048 \times 320{,}640$ B $\approx 64 \times 0.625$ GB $\approx 40$ GB.
-
-Total bytes per step: $140 + 40 = 180$ GB.
-
-KV fraction: $40 / 180 = 22.2\%$. Weight fraction: $77.8\%$.
-
-At 3.35 TB/s: time per step = $180 \text{ GB} / 3350 \text{ GB/s} \approx 53.7$ ms.
-
-Tokens per second per sequence: $1000 / 53.7 \approx 18.6$ tok/s.
-
-Aggregate throughput: $64 \times 18.6 \approx 1{,}191$ tok/s.
-
-Note: at $S=8192$ (KV = 160 GB, exceeding weights), the step time doubles to ~90 ms and throughput drops to ~711 tok/s. **KV cache size directly governs throughput at long context.**
+This ceiling assumes perfect sharding and omits communication, writes and compute stalls.
 
 ### Problem 5: Prefix Caching Savings
 
@@ -694,7 +638,7 @@ Note: at $S=8192$ (KV = 160 GB, exceeding weights), the step time doubles to ~90
 
 **A:**
 
-Prefill FLOPs = $2 N S$.
+Approximate the dense projection work as $2 N S$. This excludes attention score and value products.
 
 Without caching: $S = 2048 + 512 = 2560$. FLOPs = $2 \times 70 \times 10^9 \times 2560 = 358.4$ TFLOP.
 
@@ -702,7 +646,7 @@ With caching: only the 512-token suffix is prefilled. FLOPs = $2 \times 70 \time
 
 Savings: $(358.4 - 71.68) / 358.4 = 80\%$.
 
-TTFT reduction is proportional: if the original TTFT was 60 ms, it drops to ~12 ms. At 1000 requests/second, this saves $1000 \times (0.060 - 0.012) = 48$ seconds of GPU compute per second, effectively freeing one GPU's worth of prefill capacity.
+The suffix still attends to the cached keys and values. Queueing, cache lookup and suffix attention remain on the critical path. A reduction of 80% in projection work alone cannot predict the change in TTFT.
 
 ---
 

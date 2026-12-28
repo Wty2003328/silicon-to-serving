@@ -315,7 +315,7 @@ sequenceDiagram
 
 Remote atomics still need exactly-once recovery. If the destination performed an add but the response was lost, a new add would duplicate the update. End-to-end transaction identity must survive link-local replay and switch reroute.
 
-UALink 200G 1.0 supports high-rate lanes and switched domains; current consortium releases split common/protocol, data-link/physical, chiplet, and management specifications so these layers can evolve independently. The notebook therefore models lane rate, width, switch radix, bisection, and collective support as profile parameters instead of tying the protocol to one announced accelerator.
+[UALink Common 2.0](https://ualinkconsortium.org/specification/) adds in-network compute. The physical and data-link specifications are separate, so check both the implemented collective and the link profile. Suppose two accelerators below one switch each contribute a 4 KiB vector to an upstream sum. If the switch can reduce that datatype and operation locally, one 4 KiB partial sum traverses the uplink in place of 8 KiB. The two input links still carry 8 KiB total. A broadcast of the final result is a separate cost.
 
 #### Accelerator scale-up comparison by semantics
 
@@ -331,7 +331,7 @@ The programmer normally reaches these through CUDA/HIP queues, NCCL/RCCL, SHMEM/
 
 ### 2.4b UCIe and same-package chiplets
 
-UCIe addresses a shorter boundary: die-to-die connections inside a package. It defines physical/link capabilities and mappings for PCIe/CXL and streaming/raw protocols. UCIe 3.0 supports newer rates, multiprotocol operation, enhanced sideband/manageability, and both 2D/2.5D/3D packaging profiles, but the mapped protocol owns the memory semantics.
+UCIe connects dies within a package. A mapped protocol defines what the transferred bytes mean. UCIe 3.0 raised the lane rate to 64 GT/s. [UCIe 4.0](../L1_Packaging_and_Memory/01_Advanced_Packaging.md#71-ucie-universal-chiplet-interconnect-express) adds a memory protocol for a system-on-chip talking to a memory logic die. Check the selected mapping before assuming PCIe or CXL semantics.
 
 ```mermaid
 flowchart LR
@@ -415,36 +415,17 @@ Large collective chunks can cover BDP through streaming, while fine-grained remo
 
 ### 2.6 InfiniBand
 
-InfiniBand remains the dominant scale-out fabric for NVIDIA-based training clusters:
+Compare port line rates in **one direction** before looking at switch or collective capacity.
 
-| Generation | Data Rate | Ports | Typical ToR |
-|---|---|---|---|
-| HDR | 200 Gb/s (2× 100G) | 40 ports | Quantum |
-| NDR | 400 Gb/s | 64 ports | Quantum-2 |
-| NDR400 | 400 Gb/s (8× 50G SerDes) | 64 ports | Quantum-2 X |
-| XDR (proj. 2026) | 800 Gb/s | 64 ports | Quantum-3 |
-
-InfiniBand features:
-- **Lossless fabric**: credit-based flow control (no PFC needed)
-- **Native RDMA**: verbs API, zero-copy kernel bypass
-- **Adaptive routing**: packets can take different paths (packet spraying)
-- **SHARP**: in-network reduction for AllReduce (offloads compute to switches)
-
-An NDR switch provides $64 \times 400$ Gb/s $= 25.6$ Tb/s $= 3.2$ TB/s bidirectional switching capacity. A two-tier fat-tree of NDR switches supports $64^2 / 2 = 2{,}048$ endpoints.
+| Generation | Full port | Raw GB/s | Ideal serialization time for 1 decimal GB |
+|---|---:|---:|---:|
+| HDR | 200 Gb/s | 25 | 40 ms |
+| NDR | 400 Gb/s | 50 | 20 ms |
+| XDR | 800 Gb/s | 100 | 10 ms |
 
 ### 2.7 InfiniBand XDR Architecture
 
-XDR (Extended Data Rate) is the next InfiniBand generation, doubling NDR's per-port bandwidth:
-
-- **Data rate**: 800 Gb/s per port (100 GB/s), doubling NDR's 400 Gb/s.
-- **Signaling**: 100 Gbaud PAM4 per lane, 4 lanes per port. Compare NDR's 4 lanes at 50 Gbaud with NRZ-like PAM4 signaling. The move to 100 Gbaud PAM4 per lane is the key enabling technology.
-- **Switch**: NVIDIA Quantum-X800 switch ASIC with 144 XDR ports, providing ~115.2 Tbps aggregate bandwidth ($144 \times 800$ Gb/s). This is ~4.5× the NDR Quantum-2's 25.6 Tbps.
-- **Cable reach**:
-  - DAC (Direct Attach Copper): ~2 m (limited by insertion loss at 100 Gbaud)
-  - AOC (Active Optical Cable): ~100 m
-  - Transceiver (pluggable optics): ~2–10 km
-- **Relevance to AI**: doubles inter-node bandwidth for distributed training. For tensor parallelism across nodes, AllReduce time is communication-bound; doubling the link rate halves the AllReduce time for bandwidth-limited message sizes. This is particularly impactful for TP across nodes where the activation gradient exchange dominates the critical path.
-- **Timeline**: 2025–2026 production deployment in NVIDIA reference architectures (GB300 / NVL72+ clusters).
+[NVIDIA Quantum-X800](https://www.nvidia.com/en-us/networking/products/infiniband/quantum-x800/) lists 144 ports of 800 Gb/s, adaptive routing and SHARP v4. Multiplying 144 × 800 gives 115.2 Tb/s summed over all ingress ports. In a two-tier network with 72 downlinks and 72 uplinks, one-way traffic leaving for the upper tier can use at most 72 × 800 = 57.6 Tb/s. One sender attached by a single port still has only 100 GB/s before overhead. SHARP can reduce some collective traffic inside the fabric. It cannot compress arbitrary point-to-point messages.
 
 ### 2.8 RoCE v2 (RDMA over Converged Ethernet)
 
@@ -512,7 +493,7 @@ flowchart TB
     classDef host fill:#fde68a,stroke:#b45309,color:#000
 ```
 
-**Cost analysis**: A 65k-host fat-tree needs $\frac{5 \times 64^2}{4} = 5{,}120$ NDR switches. At ~$30k per switch, the network alone costs ~$150M — comparable to the GPU cost. This is why network cost is 30–50% of total cluster capex.
+**Cost example.** A 65,536-host fat-tree with 64-port switches needs 5 × 64² / 4 = 5,120 switches. At an illustrative $30,000 each, switch hardware costs $153.6 million. Account separately for optics, cabling, adapters and spares.
 
 ### 3.2 Dragonfly
 
@@ -609,15 +590,13 @@ flowchart TB
 
 ### 4.1 The Incast Problem
 
-In distributed training, the most communication-intensive collective is All-to-All (used in MoE expert parallelism and sequence parallelism). In an All-to-All of $N$ nodes, every node sends a message to every other node simultaneously. At the receiving ToR switch:
+A synchronized burst can overwhelm one output port even when average traffic fits the fabric. Consider a skewed MoE dispatch where 63 workers briefly send to the same expert.
 
-$$BW_{incast} = (N - 1) \cdot r_{sender}$$
+1. Suppose each worker offers 400 Gb/s = 50 GB/s and no upstream link throttles it. The offered rate is 3,150 GB/s.
+2. The destination drains 50 GB/s, so the hypothetical queue grows at 3,100 GB/s.
+3. At that rate, a 128 MB buffer fills in 0.128 GB / 3,100 GB/s ≈ **41.3 µs**. A 10 µs burst would add 31 MB.
 
-where $r_{sender}$ is each sender's transmission rate. For $N = 64$ nodes each sending at 50 GB/s: $BW_{incast} = 63 \times 50 = 3{,}150$ GB/s $= 25.2$ Tb/s. A single NDR ToR switch has 51.2 Tb/s switching capacity — enough in theory, but the problem is **buffer occupancy**. Shared buffer SRAM in a typical ToR is 32–128 MB. At 400 Gb/s, 128 MB fills in:
-
-$$T_{fill} = \frac{128 \text{ MB}}{50 \text{ GB/s}} = 2.56 \text{ ms}$$
-
-Without congestion control, a single incast burst can overflow the buffer in under 3 ms, causing packet loss and retransmission.
+A balanced all-to-all may never produce this extreme incast. Real switches can share buffers across ports. Measure the hot output, burst duration and feedback delay to tell whether rate control can react in time.
 
 ### 4.2 DCQCN Derivation
 
@@ -669,25 +648,19 @@ This creates a classic additive-increase / multiplicative-decrease (AIMD) behavi
 
 ### 4.3 Ultra Ethernet and Packet Spraying
 
-The Ultra Ethernet Consortium (UEC) specification (targeting 2026 deployment) addresses DCQCN's limitations:
+With flow hashing, two long flows might share one busy path while a parallel path stays idle. Packet spraying can split a message across both. If packet 2 arrives before packet 1, a transport supporting [reliable unordered delivery](https://ultraethernet.org/uec-progresses-towards-v1-0-set-of-specifications/) can place packet 2 at its destination offset while waiting for packet 1. The consumer still needs completion before using the whole message. Both paths eventually share the same final port, so spraying alone cannot cure the incast in §4.1.
 
-1. **Packet spraying**: instead of hashing flows to a single path (ECMP), spray packets across all available paths. This eliminates the "elephant flow" problem where a single large flow saturates one ECMP path while others are idle.
-2. **Selective retransmission**: only lost packets are retransmitted (not the entire message), reducing waste.
-3. **No PFC**: UEC targets PFC-free operation by combining spraying with large switch buffers and intelligent AQM (Active Queue Management).
-4. **In-network telemetry**: INT headers carry real-time queue depth and latency information, allowing senders to make informed rate decisions.
+[Ultra Ethernet 1.1](https://ultraethernet.org/ultra-ethernet-consortium-releases-specification-1-1-advancing-ai-and-hpc-networking/) adds a Unified Local profile for scale-up reads, writes and atomics. A separate change, the Unified Forwarding Header, saves 20 bytes compared with a traditional IP packet.
 
-The key mathematical benefit of spraying: with $K$ equal-cost paths, the maximum utilization of any single path under spraying is $1/K + O(\sqrt{\log K / K})$ by Chernoff bound, vs $1$ under ECMP (one path gets the entire elephant flow).
+**When do those bytes matter?** Suppose a packet carries 64 bytes of total overhead before the change. Hold all other fields constant.
 
-### 4.4 Recent Industry Partnerships and Initiatives (2026)
+1. For a 64-byte payload, useful bytes rise from 64/128 = **50%** of the packet to 64/108 ≈ **59.3%**.
+2. For a 4,096-byte payload the same saving moves 4,096/4,160 ≈ **98.46%** to 4,096/4,140 ≈ **98.94%**.
+3. For a workload dominated by small remote operations, check packet rate and endpoint latency as well as bandwidth. The example assumes no padding and excludes interpacket gaps.
 
-**NVIDIA-Marvell NVLink Fusion ($2B partnership, March 31, 2026):** NVIDIA and Marvell announced a $2B partnership to develop custom NVLink Fusion silicon. NVLink Fusion extends NVLink technology beyond NVIDIA's own GPUs, allowing third-party accelerators (custom ASICs, NPUs) to participate in NVLink coherent domains. This opens NVLink integration to heterogeneous accelerator combinations — e.g., NVIDIA GPUs + Marvell-custom AI accelerators in the same NVLink fabric.
+### 4.4 Measuring multipath recovery
 
-**Multipath Reliable Connection (MRC).** This Ethernet transport spreads traffic over multiple paths while preserving reliable delivery. Measure packet loss, recovery time and collective tails during path failures to establish whether multipathing helps a real training job. [NVIDIA transport description](https://blogs.nvidia.com/blog/spectrum-x-ethernet-mrc/)
-
-**OpenAI-Microsoft "Build A Better Ethernet" Initiative (May 12, 2026):** OpenAI and Microsoft jointly announced an initiative to develop open Ethernet standards optimized for AI training. Goals include:
-- Standardized congestion control profiles for All-to-All collectives at scale
-- Open telemetry (INT) specifications for real-time network-aware training schedulers
-- Target: make Ethernet competitive with InfiniBand for training at 100k+ GPU scale, using open standards instead of proprietary fabrics
+[NVIDIA’s Multipath Reliable Connection](https://blogs.nvidia.com/blog/spectrum-x-ethernet-mrc/) is another example of a transport spreading traffic across multiple paths. To test it, hold message sizes, rank placement and load fixed. Record the median and 99th-percentile collective duration, remove one path in a test fabric, and measure both recovery time and the slowest ranks. A steady-state throughput average can hide a long stall at the next synchronization point.
 
 ---
 
@@ -838,7 +811,7 @@ For a cluster of 256 nodes with 8 GPUs each:
 | Bandwidth per link | ~50 GB/s (400 Gb/s NDR) | ~50 GB/s (400 Gb/s) |
 | Effective bandwidth (after protocol overhead) | ~45 GB/s | ~40 GB/s |
 
-In AI training, the critical metric is **AllReduce latency for typical tensor sizes**. For a 1 GB AllReduce across 64 GPUs on NDR: theoretical minimum is ~20 $\mu$s (limited by bandwidth and ring steps); in practice, NCCL achieves ~50-100 $\mu$s including software overhead.
+For a **ring AllReduce** of 1 GB per GPU across 64 GPUs, reduce-scatter sends 63 chunks of 1/64 GB per rank. All-gather sends another 63. At one 400 Gb/s port per rank, the optimistic send time is (126/64 GB) / (50 GB/s) = **39.375 ms**. A full-duplex link can receive concurrently. Step latency, headers and contention add time. Hierarchical and in-network reductions change the byte count.
 
 ### 5b.8 GPUDirect RDMA
 
@@ -933,14 +906,14 @@ flowchart TD
 - InfiniBand Trade Association, *InfiniBand Architecture Specification*, 2024.
 - PCI-SIG, [PCI Express Base Specification Revision 7.0](https://pcisig.com/PCIExpress/Spec/Base/_7.0), 2025.
 - Compute Express Link Consortium, [CXL Specification 4.0](https://computeexpresslink.org/), 2026.
-- UCIe Consortium, [UCIe Specification 3.0](https://www.uciexpress.org/specifications), 2025.
+- UCIe Consortium, [specifications through 4.0](https://www.uciexpress.org/specifications).
 - UALink Consortium, [UALink Specifications](https://ualinkconsortium.org/specification/) — common/protocol, data-link/PHY, chiplet, and manageability profiles.
 - J. Kim, W. J. Dally, et al., "Technology-Driven, Highly-Scalable Dragonfly Topology," *ISCA 2008*.
 - M. Alizadeh, et al., "CONGA: Distributed Congestion-Aware Load Balancing for Datacenters," *SIGCOMM 2014*.
 - Y. Zhu, et al., "Congestion Control for Large-Scale RDMA Deployments," *SIGCOMM 2015* (DCQCN paper).
 
 **Recent**
-- Ultra Ethernet Consortium, *UEC Transport Specification v1.0*, 2025.
+- Ultra Ethernet Consortium, [UE 1.1 changes](https://ultraethernet.org/ultra-ethernet-consortium-releases-specification-1-1-advancing-ai-and-hpc-networking/) and [specification history](https://ultraethernet.org/specification-history/).
 - NVIDIA, [NVLink/NVSwitch topology and link documentation](https://docs.nvidia.com/datacenter/dcgm/latest/learn/core-services/topology-and-links.html).
 - NVIDIA, [NVLink Network/IMEX architecture](https://docs.nvidia.com/multi-node-nvlink-systems/imex-guide/overview.html).
 - Broadcom, *Memory Fabric Architecture for AI*, Hot Chips 2025.

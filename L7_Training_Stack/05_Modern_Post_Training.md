@@ -22,7 +22,7 @@ This page covers the complete mathematical and engineering landscape of modern p
 
 1. **The KL constraint is inescapable.** Every alignment method implicitly or explicitly penalizes divergence from the reference policy $\pi_{\text{ref}}$. Without it, the policy collapses to reward hacking.
 2. **The reward signal is the bottleneck.** Whether learned (RLHF), implicit (DPO), or rule-based (GRPO for math), reward quality determines alignment quality.
-3. **On-policy data dominates.** Methods using current-policy samples (PPO, GRPO, online DPO) consistently outperform offline methods, at higher infrastructure cost.
+3. **Match the data to the objective.** Sampling from a recent policy can expose new behaviors and requires rollout capacity. Compare held-out quality and total training cost for the same starting checkpoint.
 4. **Compute for post-training is 0.1–5% of pretraining.** But it determines 90% of user-facing quality. The ROI on post-training compute is orders of magnitude higher than on pretraining compute.
 
 ---
@@ -337,7 +337,7 @@ ORPO uses the same preference data format as DPO but requires no reference model
 
 ### 8.1 Motivation: RL for reasoning
 
-DeepSeek-R1 demonstrated that reinforcement learning on reasoning tasks (math, code, logic) with verifiable rewards produces emergent chain-of-thought behavior. PPO is expensive (four models); DPO is offline. GRPO (DeepSeek-AI, 2025) provides a middle ground: on-policy RL with no value function, using group-normalized rewards.
+The 2024 DeepSeekMath report introduced GRPO, which estimates a baseline from a group of sampled responses to the same prompt. This removes the need for a separately trained value function. DeepSeek later used GRPO for reasoning training. [DeepSeekMath §4](https://arxiv.org/html/2402.03300#S4)
 
 ### 8.2 Full GRPO derivation
 
@@ -414,31 +414,19 @@ The key finding: GRPO on verifiable rewards alone produces the "aha moment" — 
 
 ## 9. GRPO in production frameworks and new loss functions (2025–2026)
 
-### 9.1 GRPO in production frameworks
+### 9.1 Tree packing for AsyncGRPO
 
-GRPO has moved beyond research prototypes into production-grade training frameworks:
+Several rollouts for one prompt repeat the same prefix. During training, packing them as a tree lets the learner process that prefix once. Each completion must see only its own ancestors. In TRL 1.20.0, support for Qwen4 and Qwen3.8-Flash-Next extends this rule to n-gram lookups, short convolutions, and the sparse-attention indexer. [TRL 1.20.0 release](https://github.com/huggingface/trl/releases/tag/v1.20.0) · [How Qwen4 selects history](../L6_Algorithms_and_Models/07_Frontier_Models_2025_2026.md#42-qwen4-sparse-attention)
 
-**Megatron Core GRPO (0.16–0.17).** NVIDIA's Megatron-Core now ships with production-grade GRPO support:
+1. Take two toy trajectories `A B C D` and `A B E F`. The packed tree holds six nodes instead of eight. C and E both have B as their parent.
+2. When processing E, construct the trigram `A B E`. A naive shift along the flat storage order `A B C D E F` would construct `C D E` and leak information across siblings.
+3. For F, allow attention selection along `A B E F`. Compute log probabilities for each response against its own sampled history, then apply its own advantage. Compare those probabilities with independently processed sequences at matched precision before measuring the speedup.
 
-| Feature | Description |
-|---|---|
-| **Importance sampling** | Correctly weights samples from old policies during GRPO updates using the probability ratio $\rho_i(\theta) = \pi_\theta(y_i \mid x) / \pi_{\theta_{\text{old}}}(y_i \mid x)$. This is critical for multi-step GRPO where the policy drifts between rollout and update. |
-| **Sequence packing** | Packs multiple short RL trajectories into a single training example, maximizing GPU utilization. Typical packing efficiency: 85–95% of token positions are used (vs. 30–50% without packing for variable-length rollouts). |
-| **Distributed rollout** | Rollout (inference) and training (gradient update) are decoupled across separate GPU groups, following the OpenRLHF/vLLM pattern but integrated natively with Megatron-Core's TP/PP infrastructure. |
-| **Functional tests** | Comprehensive test suite covering convergence on toy problems, gradient correctness via finite differences, and distributed correctness across TP/PP/DP configurations. |
+### 9.2 How stale rollouts change the training data
 
-**OpenRLHF and veRL GRPO.** Both frameworks have added GRPO as a first-class training mode alongside PPO. Key features:
-- Integrated vLLM rollout engine for high-throughput generation (50K+ tok/s for 70B models).
-- Support for verifiable reward functions (math correctness, code pass/fail, format compliance).
-- Multi-node training with FSDP/ZeRO-3 for the policy model and vLLM TP for rollouts.
+A learner may advance while a worker generates a long response. Record the policy version when sampling and when updating, alongside the rollout log probabilities. Version lag is only a proxy for how much probabilities have changed. For generated tokens, sum the difference between the behavior and learner log probabilities. Averaged over samples from the behavior policy, that quantity estimates sequence KL divergence. Individual estimates can be negative.
 
-### 9.2 Liger Kernel GRPO loss (v0.7.0)
-
-Liger Kernel (a collection of Triton-based fused kernels for LLM training) added a GRPO loss implementation in v0.7.0:
-
-- **Triton implementation:** The GRPO loss (group advantage normalization, clipped surrogate objective, KL penalty) is implemented as a single fused Triton kernel, avoiding multiple GPU kernel launches and intermediate memory allocations.
-- **Memory efficiency:** Fused computation eliminates the need to materialize the full advantage tensor or the per-token probability ratios in GPU memory. Peak memory is reduced by ~40% compared to a naive PyTorch implementation.
-- **Integration:** Drop-in replacement for the GRPO loss in TRL, OpenRLHF, and custom training loops. Compatible with FSDP, DeepSpeed, and Megatron-Core.
+**Worked example.** Suppose a batch has four 100-token and four 900-token responses. If only the longer ones exceed a lag cap, dropping them removes half the samples and $3{,}600/4{,}000=90\%$ of the generated tokens. Compare retained token counts and reward by length bucket as well as updates per second. A recent preprint reports that filtering stale samples hurt performance in its emulated eight-actor setting because long responses were preferentially removed. The result depends on the data and update rule. [Gradient-Aware Scheduling §§2 and 4](https://arxiv.org/html/2612.00091)
 
 ### 9.3 CISPO and SAPO policy updates
 
@@ -452,25 +440,9 @@ Both methods operate on sampled rollouts. For a token $a$ in prefix $s$, record 
 
 To compare the methods experimentally, keep the model, reward function, rollout budget, and update-to-rollout ratio fixed. Record task accuracy and the fraction of tokens outside the reference PPO clipping band alongside ratio distributions for positive and negative advantages. MiniMax-M1 Figure 2 studies AIME 2024 accuracy for a Qwen2.5-32B-base run under its own training setup. SAPO §5 reports controlled training and ablations for its own model and settings. [CISPO evaluation](https://arxiv.org/html/2506.13585v1#S3.SS1) · [SAPO evaluation](https://arxiv.org/html/2511.20347v2#S5)
 
-### 9.4 Synthetic data for reasoning model distillation at scale
+### 9.4 Synthetic data for reasoning model distillation
 
-The distillation paradigm (Section 11) has been dramatically scaled up in 2025–2026:
-
-**Production-scale pipelines.** Leading reasoning model training now uses synthetic data pipelines that generate 10M–100M verified reasoning traces from strong teacher models. This goes beyond the simple SFT-on-CoT approach:
-
-| Stage | Description | Scale |
-|---|---|---|
-| **Problem generation** | Teacher model generates novel problems across math, code, science domains | 50M+ problems |
-| **Solution generation** | Reasoning teacher (e.g., R1-671B) produces long CoT solutions | Avg 4K tokens/solution |
-| **Verification** | Rule-based verifiers (symbolic math, code execution, proof checkers) | 60–80% pass rate |
-| **Quality filtering** | Remove incorrect, trivial, or duplicated solutions | 50% of verified solutions survive |
-| **Curriculum design** | Order problems by difficulty, mixing domains to prevent forgetting | Multi-stage training |
-| **Iterative refinement** | After initial distillation, run GRPO on the student to refine reasoning | Additional 5–10K RL steps |
-
-**Key results from scaled distillation:**
-- Distillation + GRPO on a 32B model from R1-671B teacher achieves MATH-500 > 89%, comparable to models 10x its size.
-- The cost of distillation (SFT on synthetic data) is ~$500–$2,000 for a 32B model, versus $50,000+ for training a 671B teacher from scratch.
-- Synthetic data quality is the bottleneck: verified, diverse, and non-trivial reasoning traces are more valuable than raw quantity. 1M high-quality traces outperform 10M low-quality ones.
+A rollout can also become a supervised example. Generate several solutions, run correctness checks, filter unreadable or repeated responses, then count how many distinct prompts remain. For example, 100 prompts with four candidates each yield 400 candidates. If 120 pass verification but they cover just 50 prompts, a one-solution-per-prompt policy retains at most 50 examples. Track coverage and difficulty alongside pass rate. [DeepSeek-R1 Appendix B.3](https://arxiv.org/html/2501.12948#A2.SS3)
 
 ---
 
@@ -516,20 +488,9 @@ flowchart TD
 | CISPO | G rollouts | Prompt + sampled outputs + rewards | Online RL with rollout reuse | Group-relative reward | Cap the detached token importance weight | Stabilize updates on reused rollouts |
 | SAPO | G rollouts | Prompt + sampled outputs + rewards | Online RL | Group-relative reward | Smoothly gate token updates in the policy ratio | Reduce sensitivity to hard clipping |
 
-### 10.2 Performance comparison (AlpacaEval 2.0, 70B models)
+### 10.2 Compare training methods at a fixed budget
 
-| Method | Win Rate | Avg. Length | Training GPU-hours | Preference Data |
-|---|---|---|---|---|
-| SFT only | 22.4 | 185 | 200 | 10K examples |
-| PPO (RLHF) | 39.1 | 240 | 4,000 | 100K pairs + RM |
-| DPO | 36.7 | 225 | 600 | 100K pairs |
-| IPO | 34.2 | 210 | 600 | 100K pairs |
-| KTO | 35.8 | 218 | 600 | 200K binary |
-| SimPO | 37.3 | 230 | 400 | 100K pairs |
-| ORPO | 33.9 | 205 | 350 | 100K pairs |
-| GRPO (reasoning) | N/A | 800+ | 3,000 | 150K prompts + rules |
-
-Note: GRPO targets reasoning tasks where AlpacaEval is not the right benchmark. Its evaluation is on math (MATH, AIME) and code (LiveCodeBench), where it achieves state-of-the-art among open models.
+Use the same base weights, held-out prompts, answer checker, and generation budget. Report student training, online sampling, and judge costs separately. In a toy comparison, method A gains six percentage points on held-out tasks with 600 GPU-hours. Method B gains eight with 500 training and 500 rollout GPU-hours. Their gains per 100 GPU-hours are 1.0 and 0.8 points. A minimum quality threshold of seven points would still select B.
 
 ---
 
@@ -547,20 +508,11 @@ The rollout phase is typically the bottleneck, as it requires the full model for
 
 ### 11.2 Framework comparison
 
-| Framework | Developer | PPO | GRPO | DPO | vLLM Rollouts | FSDP/ZeRO | Multi-node | Active (2026) |
-|---|---|---|---|---|---|---|---|---|
-| TRL | HuggingFace | Yes | Yes | Yes | via HF generate | via Accelerate | Limited | Yes |
-| OpenRLHF | OpenRLHF team | Yes | Yes | Yes | Integrated | via DeepSpeed | Yes | Yes |
-| veRL | Volcano Engine | Yes | Yes | Yes | Integrated | Ray-based | Yes | Yes |
-| NeMo-Aligner | NVIDIA | Yes | Yes | Yes | via TensorRT-LLM | via Megatron | Yes | Yes |
+Compare the actual rollout engine, training backend, and policy synchronization point for a pinned configuration. A separate inference pool can keep generating while the learner advances, introducing the version lag discussed in §9.2.
 
 ### 11.3 TRL (Transformer Reinforcement Learning)
 
-TRL integrates with HuggingFace Transformers. The PPO trainer manages the four-model setup:
-
-- Actor and critic share the same base model with different heads, reducing memory.
-- Rollouts use `model.generate()` — simple but slow compared to vLLM.
-- Best for: research, prototyping, models up to ~30B parameters.
+For a concrete example of work shared across trajectories, follow [tree packing in AsyncGRPO](#91-tree-packing-for-asyncgrpo). Measure unique prefix nodes, response tokens, and learner wall time. Reducing repeated nodes can leave rollout generation as the dominant cost.
 
 ### 11.4 OpenRLHF
 
@@ -588,18 +540,9 @@ Rollout GPUs run vLLM for fast batch generation. Training GPUs run DeepSpeed ZeR
 
 veRL (by ByteDance/Volcano) uses Ray for orchestration and supports Megatron-style tensor parallelism for both rollout and training. Key innovation: the **weight-reserved rollout** keeps the inference engine warm and patches in updated weights via in-place updates, avoiding the overhead of reloading the full model every step.
 
-### 11.6 NeMo-Aligner
+### 11.6 Measure the complete loop
 
-NVIDIA's NeMo-Aligner integrates with Megatron-LM and TensorRT-LLM for maximum throughput on NVIDIA GPUs. Supports FP8 rollouts and FP8 training for the PPO loop. Highest throughput but most hardware-specific.
-
-### 11.7 Throughput comparison (70B PPO, 64×H100)
-
-| Framework | Rollout throughput | Training throughput | Total tokens/sec |
-|---|---|---|---|
-| TRL + Accelerate | ~2K tok/s | ~5K tok/s | ~2K (bottleneck: rollout) |
-| OpenRLHF + vLLM | ~50K tok/s | ~15K tok/s | ~15K (bottleneck: training) |
-| veRL + Ray | ~45K tok/s | ~20K tok/s | ~20K |
-| NeMo-Aligner + TRT-LLM | ~80K tok/s | ~25K tok/s | ~25K |
+Suppose rollout, verification, learning, and weight synchronization take 12, 2, 8, and 1 seconds per batch. A serial schedule takes 23 seconds. If rollout for the next batch overlaps all verification and learning for the previous one, and synchronization is a one-second barrier, the steady-state interval could reach $\max(12,2+8)+1=13$ seconds. Check whether those earlier samples remain useful under the changed policy, and count discarded rollouts when reporting throughput.
 
 ---
 

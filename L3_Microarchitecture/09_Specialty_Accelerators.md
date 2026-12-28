@@ -6,180 +6,109 @@
 
 ---
 
-## 0. Why specialty chips exist
+## 0. Which bytes move on every token?
 
-Three architectural niches that GPUs/TPUs structurally can't fill:
+A model has more possible placements than the label on the accelerator suggests. Ask where the weights live, where the key-value (KV) state grows, and which link has to carry data on each step. This page follows three designs.
 
-1. **Wafer-scale** (Cerebras) — eliminate inter-die signaling entirely by not dicing the wafer. Get ~21 PB/s on-die bandwidth.
-2. **SRAM-only deterministic** (Groq) — eliminate HBM, run everything from SRAM, hit microsecond-precise latency.
-3. **NoC-coupled tile mesh** (Tenstorrent) — eliminate the warp-scheduler/operand-collector overhead by giving each tile its own RISC-V baby cores and per-tile NoC routing.
-
-Each chip flips the roofline in a way GPUs/TPUs cannot. None has GPU-class ecosystem maturity, but each occupies a market niche where the architectural advantage is decisive.
+- Cerebras can stream weights during training and keep different layers resident on different wafers during inference.
+- Groq schedules data movement and computation together. A decode step can also divide work between LPUs and GPUs.
+- Tenstorrent exposes a mesh of compute tiles. A programmer or compiler moves tiles of data between local memory and math units.
 
 ---
 
-## 1. Cerebras WSE-3 — wafer-scale integration
+## 1. Cerebras WSE-3 and WSE-3T
 
-### 1.1 Scale
+### 1.1 Start with the memory boundary
 
-- **Die size:** 46 225 mm² — an entire 300 mm wafer.
-- **Transistors:** 4 trillion.
-- **Cores:** 900 000 (lightweight; each ~50 KB SRAM + 1 FMA).
-- **On-die SRAM:** 44 GB total, distributed across cores.
-- **TDP:** 23 kW per CS-3 system (one wafer + power + cooling).
-- **No HBM** — model weights live in on-die SRAM.
+On WSE-3, **44 GB of SRAM** is distributed across 900,000 cores. Each core operates on its local portion. The quoted 21 PB/s is the sum of local memory bandwidths. A computation can approach that rate only by spreading work across many cores and reading data locally. Traffic between wafers takes another path. [Cerebras WSE-3 deployment description](https://www.cerebras.ai/blog/how-cerebras-serves-gpt-5-6-sol-at-up-to-750-tokens-per-second)
 
-### 1.2 The roofline inversion
+**A roofline sanity check.** A hypothetical dense projection reading a two-byte weight once for one multiply-add performs two FLOPs per two weight bytes. That is just 1 FLOP/B before accounting for activations. Reuse each weight across eight independent rows and the weight-only intensity rises to 8 FLOP/B. The same wafer can therefore face very different limits in small-batch decode and prefill. Match the arithmetic peak to the actual precision, then compare against the rate at each memory or fabric boundary.
 
-```mermaid
-%%{init: {"flowchart": {"defaultRenderer": "elk", "nodeSpacing": 60, "rankSpacing": 60, "htmlLabels": false}}}%%
-xychart-beta
-    title "Ridge points compared (log-scale conceptual)"
-    x-axis "Chip" ["Cerebras WSE-3", "TPU v7", "B200 (FP4)", "B200 (FP8)", "MI355X (FP4)"]
-    y-axis "Ridge point (FLOP/B)" 0 --> 3000
-    bar [6, 626, 1125, 562, 2513]
-```
+### 1.2 Training with weight streaming
 
-A ridge point of **6 FLOP/B** means almost every AI kernel is compute-bound. Decode (which on a GPU runs at <5% of peak) runs near peak on Cerebras — the structural cost is that compute density is lower per dollar than a GPU, so peak FLOPS are lower in absolute terms.
+In [Cerebras’s documented training mode](https://training-api.cerebras.ai/en/rel-2.3.1/wsc/Concepts/cerebras-execution-modes.html), the MemoryX servers hold the model parameters. Follow a three-layer network across two CS systems.
 
-### 1.3 Memory hierarchy
+1. **Split the batch.** Each wafer receives different training examples. The wafers execute the same layer.
+2. **Forward pass.** SwarmX broadcasts the first layer’s weights from MemoryX to both wafers. Each computes its local activations. Continue with the second and third layers.
+3. **Backward pass.** Traverse the layers in reverse order. MemoryX supplies the needed weights again where they are no longer resident. Each wafer computes a local weight gradient.
+4. **Combine and update.** SwarmX sums corresponding gradients and sends the result to MemoryX for the optimizer update. Both wafers use the updated parameters on the next step.
+
+**Worked traffic example.** Suppose each of three layers has 2 GB of weights. One wafer receives 6 GB in the forward pass and up to another 6 GB in the backward pass if nothing is retained. Keeping the final layer resident for its backward computation saves 2 GB per wafer. With two wafers, the two receiving endpoints see 20 GB in total after that saving. A broadcast tree can share the upstream transfer. Gradient traffic is additional.
+
+### 1.3 Inference with layers resident in SRAM
+
+In [Cerebras’s multi-CS-3 inference example](https://www.cerebras.ai/blog/how-cerebras-serves-gpt-5-6-sol-at-up-to-750-tokens-per-second), consecutive groups of layers sit on different wafers. Each stage keeps its own weights and passes the hidden state to the next stage. The next generated token reuses those weights. This changes the inter-wafer traffic from layer parameters to activations.
 
 ```mermaid
-%%{init: {"flowchart": {"defaultRenderer": "elk", "nodeSpacing": 60, "rankSpacing": 60, "htmlLabels": false}}}%%
-flowchart TB
-    subgraph WSE["WSE-3 wafer"]
-        direction TB
-        SRAM[44 GB on-die SRAM<br/>21 PB/s aggregate<br/>distributed across 900K cores]:::sram
-        CORES[900 000 cores<br/>each ~50 KB SRAM + 1 FMA + 1 router]:::core
-        SRAM <--> CORES
+flowchart LR
+    subgraph Train["Training one layer"]
+        M["MemoryX"] --> S["SwarmX broadcast"]
+        S --> A["Wafer A · batch shard 1"]
+        S --> B["Wafer B · batch shard 2"]
+        A --> R["SwarmX gradient sum"]
+        B --> R
+        R --> M
     end
-    MEMX[MemoryX cabinets<br/>~PB-scale external memory<br/>~1.2 TB/s SwarmX bandwidth]:::ext
-    WSE <--> MEMX
-    classDef sram fill:#fde68a,stroke:#b45309,color:#000
-    classDef core fill:#bbf7d0,stroke:#15803d,color:#000
-    classDef ext fill:#bae6fd,stroke:#0369a1,color:#000
+    subgraph Infer["Inference for one token"]
+        I["Wafer A · early layers"] -->|activation| J["Wafer B · later layers"]
+        J --> O["Output"]
+    end
 ```
 
-For models <44 GB (anything ≤22 B parameters in FP16): everything fits on-wafer, throughput is exceptional.
+**Worked capacity and placement example.** Consider a hypothetical 70B model in BF16, simplified to 80 equal layers. Use decimal GB for the wafer capacities.
 
-For larger models (70 B, 405 B): weights stream from MemoryX via SwarmX fabric. SwarmX uses a *broadcast tree* topology — when a weight is loaded, it's broadcast to all wafer cores that need it, amortizing bandwidth. Effective MemoryX bandwidth: ~1.2 TB/s, similar to what an 8-GPU NVLink server gets across 8 HBM stacks.
+1. **Start with an optimistic floor.** Two bytes per weight give 140 GB. Dividing by 44 GB and rounding up gives four wafers. This ignores KV, code, activations and workspace.
+2. **Budget by stage.** Reserve 10 GB per wafer for all other state. Each layer needs 140 / 80 = 1.75 GB, so 34 GB holds 19 complete layers. Four wafers now hold at most 76 layers. Five wafers with 16 layers each fit the example.
+3. **Count a stage transfer.** One 8,192-element BF16 hidden vector takes 16,384 bytes. Crossing four stage boundaries sends 64 KiB per token in this simple pipeline. Additional routing, parallel branches and synchronization would change the total.
+4. **Check the latency objective.** Independent requests can occupy different stages at once. A single token still traverses every stage. Measure the sum of stage times for latency and the busiest stage for pipeline throughput.
 
-### 1.4 Programming model
+### 1.4 What changed with CS-4?
 
-No CUDA equivalent. User submits a PyTorch / TensorFlow graph; Cerebras compiler partitions onto the wafer mesh. **No kernel API** — you cannot hand-tune at the assembly level.
+Cerebras announced CS-4 in August 2026. One rack contains three WSE-3 Turbo wafers. Each WSE-3T still has 44 GB of SRAM, with a quoted 43.2 PB/s local aggregate bandwidth. Across the three wafers that gives 132 GB and 129.6 PB/s. The 140 GB example still exceeds the rack’s total SRAM, even before reserving space. [Cerebras CS-4 announcement](https://investors.cerebras.ai/news-releases/news-release-details/cerebras-unveils-cs-4-30-times-faster-gpu-based-solutions)
 
-Tradeoff: data scientists never need to write low-level code; ML systems engineers cannot squeeze the last 5% out.
+The [October placement study](https://www.cerebras.ai/blog/how-we-deploy-trillion-parameter-frontier-models-on-cerebras) shows why equal layers are an approximation. Full-attention layers need room for KV state, so the example assigns fewer of those layers to a wafer. To plan for a longer context, recalculate the KV budget on each affected wafer.
 
-### 1.5 Where Cerebras wins
+### 1.5 Programming the wafer
 
-- **Long-context inference** — 1M+ token context on Llama-3 because all weights stay on-wafer; KV cache also lives in fast SRAM.
-- **High-throughput training of small/mid models** — weight-streaming MemoryX architecture gives perfect compute utilization.
-- **Sparse models** — random sparsity is handled gracefully because the 2D mesh routes around zeros.
-
-### 1.6 Where Cerebras loses
-
-- **Frontier-model dense pretraining** — TPU pods or NVL72 clusters + standard transformers wins on $/parameter at the largest scale.
-- **Ecosystem** — no PyTorch native, custom toolchain.
-- **Per-system cost** — a CS-3 is ~$3 M; comparable to ~10 GB200 superchips. Throughput for typical workload is ~5× a B200, so ~50% per-FLOPS premium for the architectural advantages.
+The training stack can compile a framework graph into per-layer mappings. For custom kernels the [Cerebras SDK](https://sdk.cerebras.ai/) exposes the Cerebras Software Language (CSL), processing-element layout and host data transfers. An instructive first kernel is a matrix-vector product. Place a block of rows on each processing element, distribute the input vector, and measure when distributing that vector becomes slower than the local dot products.
 
 ---
 
-## 2. Groq LPU — deterministic SRAM-only
+## 2. Groq tensor streaming and NVIDIA Groq 3 LPX
 
-### 2.1 Architecture
+### 2.1 What the compiler schedules
 
-A Groq **LPU (Language Processing Unit)** is a single chip with:
+The original [Groq Tensor Streaming Processor paper](https://groq.com/wp-content/uploads/2024/02/2020-Isca.pdf) describes 220 MiB of SRAM, about 231 decimal MB. Its execution model places data and operations on a timeline. To see why this matters, consider a toy pipeline.
 
-- ~230 MB on-chip SRAM, multi-ported, compiler-managed.
-- ~750 TFLOPS INT8 / ~150 TFLOPS BF16.
-- **No HBM, no caches, no warp scheduler.**
-- VLIW instruction stream — every cycle's behavior is set at compile time.
-- ~300 W TDP.
+1. A memory unit launches a vector at cycle 0. Its route to a matrix unit takes four cycles.
+2. The compiler schedules the corresponding matrix operation for cycle 4. If computation takes three cycles and the output route takes two, the consumer can use the result at cycle 9.
+3. A second transfer needing the same route at the same time would conflict. The compiler can move it to another slot or choose another route if available.
 
-### 2.2 The deterministic-latency claim
+These cycle counts are illustrative. Scheduling the device work still leaves variable queueing, prompt processing, network traffic and sampling outside that schedule. For example, a 4 ms execution preceded by either 1 ms or 20 ms in a queue finishes after 5 ms or 24 ms even if execution time is identical.
 
-Because every memory access is to compiler-managed SRAM and every functional unit fires on a known cycle, the wall-clock latency of any workload is *exactly predictable* — to the picosecond. For a transformer decode step with $N$ sequential operations:
+### 2.2 Count the resources in a Groq 3 LPX rack
 
-$$
-L_{\text{decode}} \;=\; \sum_{i=1}^{N} \frac{T_i}{f_{\text{clock}}}
-$$
+Use [NVIDIA’s Groq 3 LPX architecture tables](https://developer.nvidia.com/blog/inside-nvidia-groq-3-lpx-the-low-latency-inference-accelerator-for-the-nvidia-vera-rubin-platform/) for the newer design. The original paper describes a different chip.
 
-with all $T_i$ known at compile time. This gives Groq:
-
-- Sub-millisecond TTFT on chat workloads.
-- Consistent token-generation rates regardless of system load.
-- Zero performance variance between runs.
-
-### 2.3 The cost: chip count for big models
-
-A 70 B-param model in FP16 = 140 GB. Each LPU has 230 MB. So:
-
-$$
-N_{\text{chips}} \;\ge\; \frac{140\,000}{230} \;\approx\; 610\ \text{chips}
-$$
-
-Groq deploys 600+ LPU "GroqRack" systems for 70 B-class serving. Connected via **GroqLink** — a high-bandwidth optical fabric that moves activations between chips while weights stay stationary in SRAM. Each chip holds a fraction of the total weight; activations flow through the fabric like a giant pipelined GEMM.
-
-### 2.4 Where Groq wins
-
-- **Latency-critical inference** — sub-300 µs TTFT, 500+ tokens/s/user.
-- **Predictable SLA** — every request runs in N±0% time.
-- **Energy per token** — ~30% lower than equivalent GPU at iso-throughput (no scheduler overhead).
-
-### 2.5 Where Groq loses
-
-- **Large models** — $/inference is dominated by chip count; 600 chips × $20K = $12M for one 70B-server replica.
-- **Long context** — KV cache adds to working-set; doesn't fit easily in SRAM.
-- **Training** — Groq is inference-only; no backward-pass support.
-
-### 2.6 Comparison with TPU on inference
-
-Both are systolic + VLIW. Differences:
-
-| | Groq LPU | TPU v7 |
+| Scope | Published resource | What to count |
 |---|---|---|
-| Memory | SRAM only (230 MB) | HBM (192 GB) |
-| Latency variance | ~0% | ~10% |
-| TTFT | <1 ms | 5–20 ms |
-| $/inference (Llama-3 70B) | High (chip count) | Low (single chip can host) |
+| Groq 3 LPU | About 500 MB on-chip SRAM | Local working set placed by the compiler and runtime |
+| LPX tray | 16 LPUs and 8 GB aggregate SRAM | The tray also has host and fabric-attached DRAM with separate access paths |
+| LPX rack | 16 trays, 256 LPUs and 128 GB aggregate SRAM | Sum of the local stores |
+| LPX rack bandwidth | 40 PB/s on-chip SRAM and 640 TB/s scale-up | Local reads and inter-LPU transfers use different resources |
 
-Groq is the latency play; TPU is the cost play.
+**Capacity test.** A 7B model at one byte per weight needs 7 GB. Using the rounded 500 MB figure gives a lower bound of 14 LPUs just for weights. A 70B model at two bytes per weight needs 140 GB and cannot reside entirely in one rack’s SRAM. If only 60% of the weights are assigned to LPUs in a hypothetical split, they take 84 GB, leaving 44 GB in aggregate. The busiest LPU must still fit its own assigned weights, scales and intermediate data.
 
-### 2.7 Groq LPU II — next-generation deterministic inference
+### 2.3 Follow a split decode step
 
-Groq's LPU II is the successor to the original LPU, preserving the deterministic execution model while roughly doubling on-chip capacity and throughput.
+NVIDIA describes several [LPX serving configurations](https://developer.nvidia.com/blog/how-nvidia-groq-3-lpx-unlocks-ultrafast-interactivity-at-long-context-on-nvidia-vera-rubin/). In the attention and feed-forward network (FFN) split, the GPU keeps the KV cache and computes attention. The LPU runs the FFN or selected experts. These devices exchange data within a layer, so transfer time recurs as the token passes through the model.
 
-**Key improvements over LPU I:**
+1. Start with a batch of 16 tokens and hidden width 8,192. One BF16 activation tensor occupies 16 × 8,192 × 2 = 262,144 bytes.
+2. Assume one transfer to the LPU and one equally sized result back. At 50 GB/s effective one-way payload bandwidth and 3 µs startup per transfer, a round trip costs 2 × (3 + 5.24) ≈ **16.5 µs**.
+3. If 80 layers each expose that full cost, the extra communication is about **1.32 ms per decode step**. Saving 2 ms of FFN work would save about 0.68 ms overall. Saving 1 ms would slow the step down.
+4. Repeat with the observed routing fan-out, backing-memory accesses and amount of overlap. Profile the actual GPU-to-LPU path. The 640 TB/s rack-wide scale-up rating cannot substitute for that measurement.
 
-| | LPU I | LPU II |
-|---|---|---|
-| On-chip SRAM | ~230 MB | ~460 MB |
-| INT8 throughput | ~750 TFLOPS | ~1,500 TFLOPS |
-| BF16 throughput | ~150 TFLOPS | ~300 TFLOPS (est.) |
-| Inter-chip fabric | GroqLink | GroqLink 2 (higher BW) |
-| TDP | ~300 W | ~400–500 W (est.) |
-
-**Architecture changes:**
-
-- **Larger SRAM** (~460 MB vs ~230 MB) enables either larger models per chip or larger batch sizes within the same chip count. A 7 B-parameter model at FP8 (~7 GB) can now fit across ~15 LPU II chips vs ~30 LPU I chips, halving the cost and power per inference replica.
-- **Higher INT8 throughput** (~1.5 TFLOPS per chip) comes from a wider functional-unit array and higher clock, maintaining the same cycle-accurate determinism.
-- **GroqLink 2** provides higher inter-chip bandwidth for activation streaming, reducing pipeline bubble overhead in multi-chip deployments.
-- **Deterministic execution model preserved**: software still schedules every cycle at compile time. No caches, no HBM, no dynamic scheduling — every operation's latency is known exactly before the chip runs.
-
-**Target workloads:**
-
-- **Single-chip inference for 7 B-class models at FP8**: ~7 GB weights fit comfortably across a small LPU II pod (~15 chips), with room for KV cache in SRAM.
-- **Multi-chip for 70 B-class models**: chip count drops from ~600 (LPU I) to ~300 (LPU II) for a 70 B FP16 model, significantly improving $/inference.
-
-**Timeline**: announced 2025, production 2026.
-
-**Revised 70 B estimate:**
-
-$$
-N_{\text{chips,II}} \;\ge\; \frac{140\,000}{460} \;\approx\; 305\ \text{chips}
-$$
-
-Halving the chip count roughly halves the capital cost per replica (from ~$12M to ~$6M at $20K/chip), narrowing the cost gap with GPU-based serving while preserving the sub-millisecond TTFT advantage.
+The transfer assumptions here are deliberately hypothetical. [The rack-scale example](../L4_Systems_and_Interconnects/02_Rack_Scale_Design.md#33-nvidia-groq-3-lpx) gives the next level of the placement problem.
 
 ---
 
@@ -187,12 +116,7 @@ Halving the chip count roughly halves the capital cost per replica (from ~$12M t
 
 ### 3.1 Architecture overview
 
-Tenstorrent's chips (Wormhole, Blackhole, Quasar) are **2D meshes of Tensix tiles**. Each Tensix tile contains:
-
-- **5 RISC-V "baby cores"** for control and irregular work.
-- A **dense math engine** for tensor ops (~32×32 systolic-ish FMA array).
-- **~1 MB scratchpad SRAM**.
-- **4 directional NoC links** (1.6 TB/s aggregate per tile).
+The [Blackhole p150 PCIe card](https://docs.tenstorrent.com/aibs/blackhole/) exposes 120 Tensix cores, 180 MB total SRAM and 32 GB of GDDR6. The card also has 16 larger RISC-V cores. Distinguish these from the small control processors inside a Tensix tile. [Firmware 19.5.0](https://docs.tenstorrent.com/tt-system-firmware/release/release-notes-19.5.html) standardized the exposed p150 grid at 120 Tensix cores. Check the runtime grid before hard-coding a layout.
 
 ```mermaid
 %%{init: {"flowchart": {"defaultRenderer": "elk", "nodeSpacing": 60, "rankSpacing": 60, "htmlLabels": false}}}%%
@@ -215,145 +139,94 @@ flowchart TB
         T00 --- T10 --- TMD --- TM0
         T0L --- T1L --- TML
     end
-    HBM[HBM3]:::hbm
-    BH <--> HBM
+    DRAM["32 GB GDDR6 on p150"]:::hbm
+    BH <--> DRAM
     classDef t fill:#fde68a,stroke:#b45309,color:#000
     classDef hbm fill:#fca5a5,stroke:#991b1b,color:#000
 ```
 
 ### 3.2 NoC programming
 
-The differentiator: instead of warp-scheduling threads to access shared memory, each Tensix tile *explicitly routes* its activations to neighboring tiles via the NoC. The programmer (or a higher-level compiler) writes simple data-movement code in C++ on the baby cores; the math engine autonomously runs the FMAs.
+A Tensix program can split a kernel into a reader, a compute stage and a writer. The reader brings tiles over the network-on-chip (NoC) into local buffers. The compute stage waits for the input and publishes the result. The writer forwards that result to another tile or stores it. A slow writer eventually fills the output queue and prevents the math engine from making progress.
 
-This is **closer to a CPU programming model than a GPU one**. Trade off: less parallel-thread overhead, more manual data movement.
+### 3.3 Worked tile budget
 
-### 3.3 Where Tenstorrent wins
+Dividing 180 MB by 120 cores gives an average of 1.5 MB per core. A 256 × 256 BF16 tile occupies 131,072 bytes. Double-buffering two input tiles takes 524,288 bytes. One FP32 output tile adds another 262,144 bytes. The resulting 786,432 bytes pass the raw capacity check. Verify the actual local space available after code, queues, alignment and other reservations.
 
-- **Per-watt cost-effectiveness** — NoC mesh is more energy-efficient than warp scheduler at scale.
-- **Spatial dataflow with HBM** — combines Cerebras-style mesh with conventional HBM for unbounded model size.
-- **Open architecture** — RISC-V ISA is documented; less vendor lock-in.
-- **Sparse / irregular workloads** — RISC-V cores handle dynamic routing well.
-
-### 3.4 Where Tenstorrent loses
-
-- **Smaller dense GEMM throughput** — per-tile math engine is smaller than NVIDIA tensor core; fewer tiles than CUDA cores total.
-- **Less software maturity** — TT-NN library is good but lacks ecosystem breadth.
-- **Smaller scale-up domain** — no NVL72/Helios equivalent yet.
+Overlapping the next tile’s transfer with the current tile’s computation can improve throughput. If the compute time is 8 µs and the next transfer takes 12 µs, a serial schedule takes 20 µs per tile. With independent resources and perfect overlap, steady state approaches 12 µs, plus the initial fill and final drain.
 
 ---
 
 ## 4. FPGA-based AI Acceleration
 
-FPGAs fill the niche between GPU flexibility and ASIC efficiency: lower volume deployments, custom data types, and ultra-low latency inference where the NRE cost of a full custom ASIC cannot be justified.
+A field-programmable gate array (FPGA) lets the designer configure a hardware pipeline for a model or operation. The comparison with a scheduled LPU is useful. Both can have repeatable execution for fixed inputs. The FPGA designer can also change the datapath itself.
 
-### 4.1 Current FPGA AI platforms
+### 4.1 Select the implementation
 
-| Platform | Vendor | AI Performance | Key Feature |
-|---|---|---|---|
-| Versal AI Core (V70) | AMD/Xilinx | ~130 TOPS INT8 | Adaptive AI engine array with INT8/BF16 support, programmable via Vitis AI |
-| Agilex 7 | Intel | up to 40 TOPS | DSP blocks with AI-optimized BF16/FP8 support, oneAPI programmable |
+[AMD’s V70 example](https://docs.amd.com/r/en-US/ug1354-xilinx-ai-sdk/V70-Versal-Development-Card) specifies an INT8 peak for a particular Vitis AI 3.5 configuration. The [Agilex 7 documentation](https://docs.altera.com/r/docs/683458/current/agilex-7-fpgas-and-socs-device-overview/variable-precision-dsp-in-agilex-7-fpgas-and-socs) describes configurable arithmetic blocks. Compare the model, precision, achieved clock frequency and amount of available parallel hardware before comparing rates.
 
-### 4.2 Programming model
+### 4.2 Program the data path
 
-- **Vitis AI** (AMD/Xilinx): high-level flow that quantizes, compiles, and deploys ML models onto Versal AI engines. Supports TensorFlow, PyTorch, and ONNX as frontends.
-- **Intel oneAPI for FPGAs**: SYCL-based programming with FPGA-specific pragmas for pipeline parallelism and memory banking.
-- **HLS (High-Level Synthesis)**: C/C++ input that generates RTL. The standard entry point for custom FPGA kernels; requires understanding of pipeline initiation interval (II), loop unrolling, and on-chip memory banking.
+A deployment toolchain can map supported operators onto an existing accelerator design. For a custom design, high-level synthesis turns C or C++ into register-transfer logic. Choose how many loop iterations to execute in parallel and arrange memory banks to feed the resulting arithmetic units. If four multipliers need four values per cycle but a memory bank supplies only two, adding multipliers alone leaves half of them idle.
 
-### 4.3 Use cases where FPGAs win
+### 4.3 Check the use case
 
-- **Financial inference** (ultra-low latency): FPGA-based inference achieves < 1 us end-to-end latency for small models (e.g., options pricing, order-book prediction) — below what any GPU or even Groq can deliver because the FPGA eliminates scheduler overhead entirely and implements the inference graph as a spatial pipeline with zero-latency inter-stage communication.
-- **Custom quantization formats**: FPGAs can implement arbitrary fixed-point or floating-point formats (e.g., log-quantized, block-FP with non-standard block sizes) without waiting for GPU tensor-core support in future silicon.
-- **Early-stage hardware prototyping**: FPGA prototyping of novel AI accelerator architectures (e.g., analog compute, spiking neural networks) before tape-out.
+- **Streaming inference.** A 30-stage pipeline at 300 MHz has a first-result latency of 100 ns. If it accepts an input each cycle, subsequent outputs can arrive 3.33 ns apart. Include host and transport delays before promising an end-to-end latency.
+- **Custom quantization.** Try unusual block sizes and fixed-point widths, then measure accuracy, area and throughput.
+- **Prototyping.** Validate the control and dataflow of a new digital accelerator before fabrication.
 
-### 4.4 Tradeoffs
+### 4.4 Compare costs
 
-- **5-10x lower FLOPS/Watt** than an equivalent ASIC: FPGAs pay a reconfigurability tax in routing overhead, larger configuration SRAM, and suboptimal DSP placement.
-- **Higher development cost than GPU**: FPGA development cycles are measured in weeks-to-months (HLS compilation, timing closure, floorplanning) vs hours-to-days for GPU kernel development in CUDA/Triton.
-- **Throughput ceiling**: even the highest-end FPGA (Versal V70 at ~130 TOPS INT8) is ~10x below a B200 at FP8 (~4,500 TOPS). FPGAs compete on latency and customizability, not throughput.
+Measure latency, accepted inputs per second and power for the same task and precision. Include time spent synthesizing, placing, routing and checking timing when comparing development effort.
 
 ---
 
 ## 5. Comparison summary
 
-| | Cerebras WSE-3 | Groq LPU | Groq LPU II | Tenstorrent Blackhole |
-|---|---|---|---|---|
-| Form factor | Wafer (1 chip = 1 wafer) | Single chip | Single chip | Single chip |
-| On-die SRAM | 44 GB | 230 MB | ~460 MB | ~120 MB (1 MB × 120 tiles) |
-| HBM | none | none | none | HBM3 |
-| Peak FLOPS | ~125 PF FP16 | ~150 TF BF16 | ~300 TF BF16 (est.) | ~1 PF FP8 |
-| INT8 throughput | — | ~750 TF | ~1,500 TF | — |
-| Ridge point | ~6 FLOP/B | ~5 FLOP/B (SRAM) | ~5 FLOP/B (SRAM) | ~50 FLOP/B (HBM-bound) |
-| Determinism | ~1% variance | ~0% variance | ~0% variance | normal |
-| Programming | graph-only, no kernel | VLIW compiler | VLIW compiler | RISC-V + ML compiler |
-| Domain | Wafer = 1 system | 600+ chips per Llama-70B replica | ~300 chips per Llama-70B replica | rack-scale via Ethernet NoC |
-| Best workload | long-context + dense small models | latency-critical chat | latency-critical chat (larger models) | per-watt inference |
-| TDP per chip/system | 23 kW (system) | 300 W | ~400–500 W (est.) | 300 W |
-| Timeline | shipping | shipping | announced 2025, prod 2026 | shipping |
+| Mapping | Where values persist | What moves repeatedly | What to measure |
+|---|---|---|---|
+| Cerebras training with weight streaming | Parameters on MemoryX | Broadcast weights and reduced gradients | Time exposed after overlap with compute |
+| Cerebras pipelined inference | Layer weights and local state on each wafer | Hidden vectors across stage boundaries | Stage time and remaining KV capacity |
+| Groq 3 LPX with Rubin attention | GPU KV and LPU-resident FFN weights in the example | Activations and FFN outputs | Round trips per layer and FFN time saved |
+| Tenstorrent Blackhole p150 | Local SRAM tiles backed by GDDR6 | Tile loads, outputs and any neighbor exchange | Transfer overlap and hot mesh links |
 
 ---
 
 ## 6. End-to-end cause / effect
 
 ```mermaid
-%%{init: {"flowchart": {"defaultRenderer": "elk", "nodeSpacing": 60, "rankSpacing": 60, "htmlLabels": false}}}%%
 flowchart TD
-    A[Eliminate one structural GPU<br/>constraint] --> B[Cerebras: no inter-die signaling]
-    A --> C[Groq: no HBM, no scheduler]
-    A --> D[Tenstorrent: no warp scheduler]
-
-    B --> B1[21 PB/s on-die BW]
-    B --> B2[Ridge point ~6 FLOP/B]
-    B --> B3[Compute-bound on every workload]
-    B3 --> B4[Long-context inference uniquely<br/>viable]
-
-    C --> C1[Sub-ms TTFT, 0% variance]
-    C --> C2[Need ~600 chips per 70B replica]
-    C --> C3[Cost-effective only for<br/>latency-sensitive workloads]
-
-    D --> D1[NoC + RISC-V baby cores]
-    D --> D2[Lower per-watt for irregular<br/>workloads]
-    D --> D3[Smaller per-chip throughput than<br/>GPU]
-
-    B4 & C1 & D2 --> E["Each fills a niche GPU/TPU structurally cannot"]
-    B4 & C3 & D3 --> F["None has GPU-class ecosystem; specialty deployments only"]
+    A["Choose an operation and batch size"] --> B["Place weights, KV and temporary buffers"]
+    B --> C{"Fits each local store?"}
+    C -->|No| D["Repartition, compress or plan explicit streaming"]
+    D --> B
+    C -->|Yes| E["Count bytes crossing each link per step"]
+    E --> F["Add startup and synchronization on the critical path"]
+    F --> G["Compare predicted step time with a trace"]
 ```
 
 ---
 
-## 7. Numbers to memorize
+## 7. Numbers to check
 
-| Quantity | Value | Why |
+| Quantity | Value | Scope |
 |---|---|---|
-| Cerebras WSE-3 die area | 46 225 mm² | full wafer |
-| Cerebras WSE-3 cores | 900 000 | mesh tiles |
-| Cerebras WSE-3 SRAM | 44 GB | on-die |
-| Cerebras aggregate SRAM BW | 21 PB/s | derived |
-| Cerebras ridge point | ~6 FLOP/B | flips roofline |
-| Cerebras peak | ~125 PFLOPS FP16 | per wafer |
-| Cerebras CS-3 system TDP | ~23 kW | full system |
-| Groq LPU SRAM | ~230 MB | per chip |
-| Groq LPU INT8 peak | ~750 TFLOPS | per chip |
-| Groq LPU TDP | ~300 W | per chip |
-| Groq LPU II SRAM | ~460 MB | per chip (2× LPU I) |
-| Groq LPU II INT8 peak | ~1,500 TFLOPS | per chip (2× LPU I) |
-| Groq LPU II TDP | ~400–500 W (est.) | per chip |
-| Groq LPU II chips for 70 B FP16 | ~305 | halved vs LPU I |
-| Groq variance | ~0% | deterministic (both generations) |
-| Groq chips for 70 B FP16 | ~600 | spread weights across SRAM (LPU I) |
-| Tenstorrent Tensix tiles per Blackhole | ~120 | 2D mesh |
-| Tensix tile SRAM | ~1 MB | per tile |
-| Tensix RISC-V baby cores | 5 per tile | control |
-| Tensix NoC bandwidth | ~1.6 TB/s | per tile |
+| WSE-3 local SRAM | 44 GB, about 21 PB/s | One wafer, distributed across cores |
+| CS-4 SRAM | 132 GB, 129.6 PB/s | Sum over three WSE-3T wafers |
+| Original Groq TSP SRAM | 220 MiB | Historical design in the 2020 paper |
+| Groq 3 SRAM | About 500 MB | One LPU |
+| Groq 3 LPX SRAM | 128 GB | 16 trays × 8 GB |
+| Groq 3 LPX scale-up bandwidth | 640 TB/s | Aggregate interconnect rating |
+| Blackhole p150 | 120 Tensix cores, 180 MB SRAM, 32 GB GDDR6 | One PCIe card under the documented 2026 configuration |
 
 ---
 
 ## 8. References
 
-- Lie, *Scaling Deep Learning to Wafer Scale*, Hot Chips 2024 (Cerebras WSE-3).
-- Abts et al., *Think Fast: A Tensor Streaming Processor (TSP)*, ISCA 2020 (Groq).
-- *The Tenstorrent Blackhole Architecture*, Hot Chips 2024.
-- Cerebras CS-3 product brief.
-- *Wafer-Scale Models for Long-Context Inference*, Cerebras blog, 2024.
+- Cerebras, [weight streaming during training](https://training-api.cerebras.ai/en/rel-2.3.1/wsc/Concepts/cerebras-execution-modes.html) and [mapping large inference models across wafers](https://www.cerebras.ai/blog/how-we-deploy-trillion-parameter-frontier-models-on-cerebras).
+- Groq, [Think Fast, ISCA 2020](https://groq.com/wp-content/uploads/2024/02/2020-Isca.pdf) and [software-defined tensor streaming across processors, ISCA 2022](https://groq.com/wp-content/uploads/2023/05/GroqISCAPaper2022_ASoftwareDefinedTensorStreamingMultiprocessorForLargeScaleMachineLearning-1.pdf).
+- NVIDIA, [Groq 3 LPX architecture and resource tables](https://developer.nvidia.com/blog/inside-nvidia-groq-3-lpx-the-low-latency-inference-accelerator-for-the-nvidia-vera-rubin-platform/).
+- Tenstorrent, [Blackhole PCIe card specifications](https://docs.tenstorrent.com/aibs/blackhole/).
 
 ---
 

@@ -68,7 +68,7 @@ Memory-bound ops are *linear* in traffic, so fusing a `mul + add + gelu + dropou
 
 ## 2. torch.compile — the three-stage pipeline
 
-`torch.compile(model)` is three separate systems chained together (PyTorch 2.x; current stable 2.12):
+The standard Inductor path through `torch.compile(model)` involves three systems. The deployment example below uses PyTorch 2.16.
 
 ```mermaid
 %%{init: {"flowchart": {"defaultRenderer": "elk", "nodeSpacing": 60, "rankSpacing": 60, "htmlLabels": false}}}%%
@@ -104,7 +104,7 @@ Dynamo hooks CPython frame evaluation (PEP 523) and **symbolically interprets th
 | **Dynamo** | bytecode interception + guards | falls back to eager *per-fragment* (graph break) — never wrong, sometimes slow |
 | `jax.jit` | tracing with abstract values | pure-functional requirement; control flow must use `lax.cond/scan` |
 
-**Guards.** Every capture records the assumptions that make the graph valid: input shapes/dtypes/devices, `nn.Module` identity, global flags, closure variables. On every subsequent call the guards are checked (fast C++ checks); if any fails → **recompile** for the new property set. Guard sets are cached per code object (default cache limit 8 entries, then fall back to eager).
+**Guards.** Each captured path records assumptions about inputs, model state and the Python environment. Dynamo can reuse a compiled variant if its guards pass. A miss across all cached variants can trigger a new compilation. Trace the cause with `TORCH_LOGS=recompiles`. [Dynamo core concepts](https://docs.pytorch.org/docs/2.16/user_guide/torch_compiler/compile/programming_model.dynamo_core_concepts.html)
 
 **Graph breaks.** When Dynamo hits something it cannot trace (a `print`, `.item()` data-dependent branch, an unsupported C extension, dynamic list mutation), it splits: compiles the fragment before the break, runs the offending op in eager, resumes capture after. Each break costs you fusion opportunities across the boundary and re-entry overhead. Debug with `torch._dynamo.explain(model)(input)` or `TORCH_LOGS=graph_breaks`. `fullgraph=True` turns breaks into hard errors — what vLLM and serious deployments use.
 
@@ -131,7 +131,19 @@ Inductor lowers the ATen graph into a **define-by-run loop-level IR** (each op =
 
 ### 2.4 Dynamic shapes
 
-First call compiles shape-specialized; if a dimension changes across calls, PyTorch marks it **symbolic** (`s0`) and recompiles once with a symbolic-shape graph guarded by constraints (e.g., `s0 > 1`). `torch._dynamo.mark_dynamic(x, dim)` pre-declares dynamism and skips the specialize-then-generalize dance. The cost of symbolic shapes: some fusions/tilings can't assume divisibility, so peak perf is slightly lower than a static-shape compile — which is exactly why **vLLM compiles a fixed menu of batch sizes** instead (§6.1).
+With default automatic dynamic shapes, a changed dimension can trigger recompilation with a more general symbolic shape. The program can still specialize on branches, such as a decode path for a single token. Count actual guard failures in a trace before predicting the number of variants. [PyTorch 2.16 compile options](https://docs.pytorch.org/docs/2.16/generated/torch.compile.html)
+
+### 2.5 Precompiling a serving path in PyTorch 2.16
+
+A new replica can spend its first requests compiling graphs or tuning kernels. In PyTorch 2.16, `torch.compiler.precompile` uses `DynamoTracer` by default. Capture can follow multiple invocations, graph breaks and branches that depend on input shape. The artifact can carry its compiled C++ and Triton kernels into a new process. [PyTorch 2.16 release, December 17](https://pytorch.org/blog/pytorch-2-16-release-blog/) · [Versioned release notes](https://github.com/pytorch/pytorch/releases/tag/v2.16.0)
+
+1. **Capture the production paths.** Suppose the model branches on query length. One token selects decode and several tokens select prefill. Exercise both branches, including the keyword arguments and dtypes used by the service.
+2. **Load in a fresh worker.** Install the artifact with `precompile.load()`. Check outputs against the eager reference. Exercise the worker under `precompile.no_compilation()` to surface paths that would require graph or Triton compilation.
+3. **Test a miss.** Capture only decode and try the prefill branch. If it needs its own compilation, the guard against compilation exposes the coverage gap. Add a prefill example and repeat. A new batch size may already satisfy a symbolic guard, so examine the actual guard report.
+
+**Worked deployment budget.** Assume separate cold workers, 24 s of compilation per worker, 30 s to build one reusable artifact, and 2 s to load it per worker. With eight compatible workers the compilation path costs 192 worker-seconds, versus 46 for capture plus loads. With only one worker the estimate favors local compilation, 24 versus 32. These figures count aggregate work. Parallel starts, storage and machine compatibility determine wall-clock readiness.
+
+Compilation selects the work and generates kernels. CUDA graph replay addresses another cost, submitting repeated GPU operations. Measure both cold start and warmed-up step time.
 
 ---
 
@@ -215,7 +227,7 @@ Production engines treat the compiler as **a tool applied to regions**, not a wh
 | torch.compile typical training speedup | 1.3–2× (HF benchmark suite) | fusion + overhead removal |
 | `reduce-overhead` decode gain | 10–30% at small batch | the vLLM/SGLang small-batch story |
 | Fused elementwise chain of k ops | ~k× traffic reduction | roofline arithmetic |
-| Dynamo recompile cache limit | 8 (default) | guard-thrash → silent eager fallback |
+| Dynamo variants | Count actual misses in `TORCH_LOGS=recompiles` | Batch sizes can share a symbolic graph |
 | ATen → core decomposition | ~2000 → ~250 ops | backend implementation surface |
 | Inductor max-autotune compile time | minutes (cached after) | why serving warms up slowly once |
 | XLA big-model compile time | minutes–tens of minutes | the AOT tax JAX users pay |
@@ -226,15 +238,15 @@ Production engines treat the compiler as **a tool applied to regions**, not a wh
 
 **Problem 1 — CUDA graph payoff.** A 8B model decodes at batch 4 on one H100. Per step: 450 kernels, mean launch cost 3 µs, GPU compute 7.2 ms, and the serving CPU thread is 60% busy with scheduling. Estimate decode-step latency eager vs with CUDA graphs, assuming launches serialize with scheduling on the CPU.
 
-*Solution.* Eager CPU work per step = 450 × 3 µs = 1.35 ms of launch time; with the CPU only 40% available to issue launches, wall-clock contribution ≈ 1.35/0.4 ≈ 3.4 ms, partially overlapped with the 7.2 ms GPU compute. If launch issue can't stay ahead of the GPU, exposed overhead ≈ 3.4 − (7.2 − 1.35) ≈ 0 in steady state *only if* perfectly pipelined; realistically bubbles expose ~1–2 ms → step ≈ 8.2–9.2 ms. With graphs: one ~30 µs replay + 7.2 ms compute ≈ 7.23 ms, and the CPU is freed for scheduling. Gain ≈ 12–21%. This is why every serious engine captures decode graphs.
+*Solution.* Eager launches need 450 × 3 µs = 1.35 ms of CPU time. At 40% availability, that takes 3.375 ms of elapsed time. With ideal overlap, the GPU determines the 7.2 ms step. With serialization, the sum is 10.575 ms. A 30 µs replay needs 0.075 ms at the same availability, giving a corresponding range of 7.2–7.275 ms. A timeline shows how much launch time was actually exposed.
 
 **Problem 2 — fusion traffic.** `y = dropout(gelu(x @ W + b))` with x: [8192, 4096], W: [4096, 4096], BF16. Compare HBM traffic for the epilogue (bias-add → GeLU → dropout) unfused vs fused into the GEMM, on a 3.35 TB/s H100.
 
-*Solution.* Output tensor = 8192×4096×2 B = 64 MiB. Unfused epilogue: bias-add (R 64 + W 64), GeLU (R 64 + W 64), dropout (R 64 + W 64 + mask W 32 MiB int8... take 8-bit mask = 32 MiB) ≈ 416 MiB ≈ 0.41 GiB → ≈ 130 µs at peak BW. Fused into GEMM epilogue: one write of y (64 MiB) + mask (32 MiB) ≈ 96 MiB → ≈ 30 µs. Saves ~100 µs per layer; × 2 MLP GEMMs × 32 layers ≈ 6.4 ms per forward at batch 8192 tokens — material. (GEMM itself: 2·8192·4096·4096 = 0.55 TFLOP → ~0.6 ms at 900 dense BF16 TFLOPS; the epilogue was ~20% overhead before fusion.)
+*Solution.* The output uses 8192 × 4096 × 2 B = 64 MiB. Starting at the GEMM output, the unfused path writes it once, reads and writes it in three pointwise kernels, and writes a 32 MiB byte mask. This totals 480 MiB. The fused path writes the result and mask once, totaling 96 MiB. At 3.35 TB/s, the 384 MiB difference corresponds to about 120 µs of idealized streaming time. Cache residency, fusion feasibility and register pressure determine the observed savings.
 
-**Problem 3 — guard thrash.** A retrieval service calls a compiled encoder with batch sizes {1..64} uniformly. Default compile specializes shapes; cache limit 8. What happens, and name two fixes.
+**Problem 3 — guard thrash.** An encoder receives batches from 1 to 64. Does it need 64 separately compiled graphs?
 
-*Solution.* >8 distinct batch sizes → cache eviction churn; Dynamo gives up and the function silently runs eager (plus recompile stalls of seconds each along the way). Fixes: (a) `mark_dynamic` on the batch dim (one symbolic-shape graph), (b) bucket-and-pad to a small set of sizes (what inference engines do — pairs naturally with per-bucket CUDA graphs), (c) raise the cache limit only if the size set is truly small.
+*Solution.* A symbolic dimension can cover a range of sizes. A branch used only at batch one can introduce another graph. Replay the trace and inspect the guard failures. Compare declaring a dynamic batch dimension with padding to fixed buckets, measuring both compile time and extra computation on padded rows.
 
 ---
 

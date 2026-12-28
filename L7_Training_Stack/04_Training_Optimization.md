@@ -376,7 +376,7 @@ $$
 
 ## 5. Transformer Engine: FP8 GEMM with delayed scaling
 
-> This section covers the FP8 delayed-scaling foundation. The TE v2 extension — FP6/FP4 support, MXFP block scaling, and per-tensor current scaling — is in [Modern_Quantization_Frontier](../L6_Algorithms_and_Models/06_Modern_Quantization_Frontier.md) §6.
+> The [Transformer Engine recipe walkthrough](../L6_Algorithms_and_Models/06_Modern_Quantization_Frontier.md#6-transformer-engine-v2) compares history, current-tensor, and blockwise scaling.
 
 ### 5.1 Architecture overview
 
@@ -468,15 +468,11 @@ TE fuses multiple operations into single GPU kernels to eliminate memory round-t
 
 Each kernel launch incurs ~5–10 $\mu$s of driver overhead and requires writing intermediate results to HBM (1–2 TB/s bandwidth, but the latency matters for small tensors). Fusing eliminates both the launch overhead and the intermediate writes.
 
-### 5.5 Throughput comparison: TE vs manual FP8
+### 5.5 Tracking a precision change
 
-| Configuration | H100 FP8 TFLOPS | MFU | Notes |
-|---|---|---|---|
-| BF16 baseline (no TE) | 989 (peak BF16) | 45–50% | Standard PyTorch AMP |
-| FP8 with manual quantization | 1,979 (peak FP8) | 35–40% | Quantization overhead kills MFU |
-| FP8 with Transformer Engine | 1,979 (peak FP8) | 55–60% | Overlapped stats + fused kernels |
-| FP8 TE + selective checkpointing | 1,979 (peak FP8) | 55–60% | Compute-bound, checkpointing is free |
-| FP8 TE + FlashAttention-2 | 1,979 (peak FP8) | 60–65% | Attention is no longer memory-bound |
+Time the full forward, backward, and optimizer step after warm-up. Include format conversion and scale handling. For example, if matmuls fall from 10 to 6 ms, conversions grow from 1 to 3 ms and other work stays at 5 ms with no overlap, the step changes from 16 to 14 ms. The measured speedup for this toy case is $16/14=1.14\times$. Check validation loss at the same token budget.
+
+Transformer Engine 2.22.0 adds experimental sparse attention components for DeepSeek-V4, including compression and indexing, and adds context-parallel support for Gated DeltaNet attention. When tracing a packed batch, keep the cost of sequence partitioning and state movement visible alongside the low-precision matmuls. [Transformer Engine 2.22.0](https://github.com/NVIDIA/TransformerEngine/releases/tag/v2.22.0)
 
 ---
 
@@ -484,22 +480,9 @@ Each kernel launch incurs ~5–10 $\mu$s of driver overhead and requires writing
 
 ### 6.1 Multi-Token Prediction (MTP)
 
-Standard language model training predicts one future token per position. Multi-Token Prediction (MTP) predicts $n$ future tokens simultaneously, improving the training signal density per forward pass.
+A next-token objective trains one prediction per input position. MTP adds supervision at further offsets. DeepSeek-V3 uses a **sequential** module. For a training sequence `A B C`, the main hidden state at A predicts B. The MTP module combines that state with the known embedding of B, passes the result through an additional transformer block, and uses the shared output head to predict C. The extra module can serve as a drafter at inference. [DeepSeek-V3 §2.2](https://arxiv.org/html/2412.19437#S2.SS2)
 
-**Mechanism.** At each position $t$, the model produces not only the logits for token $t+1$ but also for $t+2, \ldots, t+n$. This is implemented via $n$ output heads that share the transformer backbone but have separate linear projections. The loss becomes:
-
-$$
-\mathcal{L}_{\text{MTP}} = \sum_{i=1}^{n} \lambda_i \cdot \mathcal{L}_{\text{CE}}(y_{t+i}, \hat{y}_{t+i})
-$$
-
-where $\lambda_i$ is a weighting term (typically $\lambda_i = 1/i$ or uniform). The additional heads add negligible parameter count ($n \times d \times V$ where $V$ is vocab size, versus $L \times 12d^2$ for the transformer body).
-
-**Benefits:**
-- **Denser training signal.** Each forward pass produces $n$ gradient signals per position instead of 1, improving sample efficiency by 10–20% (measured in tokens-to-convergence).
-- **Better representation learning.** Predicting further into the future forces the model to learn more robust intermediate representations, which improves downstream performance on reasoning tasks.
-- **Supported in Megatron Core 0.15+.** Production-grade implementation with the loss weights and head architectures used in Meta's original MTP paper.
-
-**Cost:** The forward pass is ~5–10% slower due to the additional output projections and loss computation. The backward pass overhead is similar. Net MFU impact is minimal because the output projections are small relative to the transformer backbone.
+Megatron Core 0.21.0 supports separate weights for supervised cross-entropy and distillation from the base model's distribution when training MTP heads. An illustrative auxiliary objective with weights 0.75 and 0.25, cross-entropy 1.2, and KL divergence 0.4 contributes $0.75(1.2)+0.25(0.4)=1.0$. Match the teacher distribution to the same prediction position. [Megatron Core 0.21.0](https://github.com/NVIDIA/Megatron-LM/releases/tag/core_v0.21.0)
 
 ### 6.2 LatentMoE
 
@@ -511,19 +494,13 @@ $$
 
 where $W_{\text{in}} \in \mathbb{R}^{d_{\text{latent}} \times d}$ projects down, $d_{\text{latent}} \ll d$ (e.g., $d_{\text{latent}} = d/4$), and $W_{\text{out}} \in \mathbb{R}^{d \times d_{\text{latent}}}$ projects back up. The routing decision is made on the latent representation.
 
-**Benefits:**
-- Expert FLOPs are reduced by $(d_{\text{latent}} / d)^2$ (the matmul cost scales quadratically with dimension). For $d_{\text{latent}} = d/4$: 16x reduction in expert FLOPs.
-- The projection matrices $W_{\text{in}}$ and $W_{\text{out}}$ add $2 \cdot d \cdot d_{\text{latent}}$ parameters per MoE layer — negligible compared to the expert parameters saved.
-- Supported in Megatron Core 0.17+.
+For a fixed expert intermediate width, reducing just the input and output width by four divides the expert projection work by four. Reducing both dimensions by four divides it by sixteen. Include the two additional projections and the selected expert count when estimating savings.
 
 ### 6.3 NVFP4 quantization for MoE training
 
-NVIDIA's NVFP4 (4-bit floating-point) format, originally designed for inference on Blackwell GPUs, has been applied to MoE weight storage during training:
+Distinguish the stored master parameters, the GEMM operands, and the tensors exchanged between ranks. In Megatron Core 0.21.0, the NCCL EP backend can use NVFP4 for forward dispatch and backward combine in FP4 models with fused grouped GEMM. The forward dispatch carries activations to the selected experts. Backward combine returns the corresponding input gradients. [Megatron Core 0.21.0](https://github.com/NVIDIA/Megatron-LM/releases/tag/core_v0.21.0)
 
-- **Weight storage only:** Expert weights are stored in FP4 (1 bit sign, 2 bit exponent, 1 bit mantissa) with block-wise scaling factors. All compute remains in BF16 or FP8; weights are dequantized before the GEMM.
-- **Memory reduction:** Expert parameter storage is halved relative to FP8 and quartered relative to BF16. For a 256-expert MoE model, this saves hundreds of GB of GPU memory.
-- **Quality impact:** Negligible (< 0.1% perplexity degradation) when combined with appropriate block sizes (16–32 elements per scaling block) and mixed-precision accumulation during the dequantize-GEMM step.
-- **Supported in Megatron Core 0.17+.**
+**Worked payload.** With 2,048 elements, BF16 uses 4,096 bytes. A one-dimensional NVFP4 layout needs 1,024 packed data bytes plus 128 one-byte scales for groups of 16. That gives 1,152 bytes before any additional tensor scales, padding, or routing metadata. Record the bytes sent and the time spent converting before estimating the gain. [Transformer Engine 2.22 recipe source](https://github.com/NVIDIA/TransformerEngine/blob/v2.22.0/transformer_engine/common/recipe/__init__.py)
 
 ### 6.4 Synthetic data pipelines at scale
 
@@ -536,7 +513,7 @@ A major trend in 2025–2026 training is using LLM-generated reasoning traces as
 4. **Quality filtering:** Remove solutions with errors, inconsistencies, or trivially short reasoning chains.
 5. **Deduplication:** Remove near-duplicate problems and solutions to prevent memorization.
 
-**Scale:** Production pipelines generate 10M–100M verified reasoning traces. These are mixed with traditional pretraining data (web text, code) at ratios of 5–20% synthetic content. Models trained on this mixed data show significant improvements on reasoning benchmarks (MATH, AIME, LiveCodeBench) even without RL fine-tuning.
+For one documented recipe, [DeepSeek-R1 Appendix B.3](https://arxiv.org/html/2501.12948#A2.SS3) describes approximately 600K reasoning and 200K non-reasoning examples. Measure retention after filtering and the final token mix across domains.
 
 **Key insight:** The value of synthetic data is not in the final answers (which are often extractable from existing datasets) but in the *reasoning traces* — the step-by-step problem-solving process that teaches the student model how to think.
 
@@ -600,7 +577,7 @@ flowchart TD
 | 14 | INT8 gradient compression | 4$\times$ | FP32 $\to$ INT8 |
 | 15 | Error feedback convergence | Same $O(1/\sqrt{T})$ rate | With unbiased compression |
 | 16 | TE amax smoothing $\alpha$ | 0.001 | EMA over ~1000 steps |
-| 17 | TE MFU on H100 FP8 | 55–60% | vs 45–50% BF16 without TE |
+| 17 | End-to-end training speedup | 1.14× in §5.5 | includes conversion overhead in a toy step |
 | 18 | Fused kernel savings | 10–20% latency | Eliminates intermediate HBM writes |
 | 19 | Delayed scaling staleness | 1 step | $<$1% scale drift per step |
 | 20 | PowerSGD compression | 30–100$\times$ | Low-rank approximation with $<$0.1% convergence loss |

@@ -14,13 +14,22 @@ L8 covers **inference and serving systems** for large language models.
 4. **Speculative decoding** — vanilla, self-speculation, Medusa, EAGLE, acceptance rate math.
 5. **Prefill/decode disaggregation** — motivation, architecture, KV transfer, benchmarks.
 6. **Long context engineering** — YaRN, LongRoPE, iRoPE, NSA, MoBA, ring attention, chunked prefill.
-7. **Multimodal inference** — VLMs, audio, video gen, unified any-to-any.
+7. **Multimodal inference** — image token budgets, Janus-Pro, Molmo 3 grounding, audio and video.
 8. **Inference frameworks** — vLLM, SGLang, TensorRT-LLM, NVIDIA Dynamo, llm-d, TGI feature comparison.
 9. **vLLM internals** — engine architecture, scheduler, workers, executor, block manager, APC.
-10. **Disaggregated serving 2025** — Mooncake, DistServe, Splitwise, Sarathi-Serve, NVIDIA Dynamo, llm-d.
-11. **Kubernetes and orchestration** — GPU operator, device plugin, MIG, topology-aware scheduling, HPA/KEDA.
-12. **Observability and debugging** — TTFT/ITL/TPOT metrics, DCGM, Nsight, debugging flow.
-13. **Production architecture** — reference stack, capacity planning, cost modeling, failure modes.
+10. **Disaggregated serving** — Mooncake, DistServe, Splitwise, Sarathi-Serve, NVIDIA Dynamo, llm-d.
+11. **Agentic inference** — multi-turn traces, cache misses, tool calls, task-level objectives.
+12. **GPU multi-tenancy** — MIG, MPS, time slicing, isolation and interference.
+13. **Kubernetes and orchestration** — device plugins, DRA, topology-aware scheduling and autoscaling.
+14. **Observability and debugging** — TTFT, ITL, TPOT, Prometheus, DCGM and Nsight.
+15. **Production architecture** — capacity planning, cost modeling and failure modes.
+
+## December 2026 exercises
+
+1. [Calculate a compressed cache](02_Modern_KV_Compression.md#6-mla-at-serving-time), then [check whether it fits](06_Long_Context_Engineering.md#9-memory-math-at-extreme-sequence-lengths).
+2. [Amortize a host fetch with Coda](01_KV_Cache.md#68-coda-and-the-cost-of-one-verification) and [check the cost of MoE verification](04_Speculative_Decoding.md#76-how-many-experts-does-verification-touch).
+3. [Trace four scheduling iterations](03_Batching_and_Scheduling.md#13-complete-worked-example-with-arrivals), [find the exposed handoff delay](05_Prefill_Decode_Disaggregation.md#11-slo-accounting-with-transfer-overhead) and [size prefill replicas](10_Disaggregated_Serving_2025.md#how-many-prefill-pods-do-we-need).
+4. [Check framework versions](08_Inference_Frameworks.md#release-snapshot-for-2026-12-27), [diagnose prefix misses](11_Agentic_Inference.md#24-diagnose-a-miss-before-adding-memory) and [interpret bundled output events](14_Observability_and_Debugging.md#14-worked-example-with-bundled-tokens).
 
 ---
 

@@ -64,7 +64,7 @@ The practical rule: start at the highest level that could work. Escalate only wh
 
 > **Moved:** the full Triton 3.x feature survey now lives in [Triton_and_Kernels](04_Triton_and_Kernels.md) §2, next to the Triton programming model it extends.
 >
-> One-paragraph summary: the 3.x line (through **Triton 3.6.0**, 2026) added Hopper TMA, async `wgmma` dispatch, block pointers, FP8/FP4, `num_stages` pipelining, and — in 3.6.0 — production warp specialization, Blackwell TMEM and ragged-TMA support, AMD GFX950/GFX1250 backends, the Gluon IR framework, and MXFP scaled-dot support. Remaining gaps vs. CUTLASS: custom `mbarrier` patterns, fine-grained CuTe layout control, and full NVFP4 epilogue fusion.
+> Triton 3.9 removed the old block-pointer path. Follow the [matrix tail example](04_Triton_and_Kernels.md#22-walk-the-edge-of-a-matrix) to choose between tensor descriptors and masked pointer loads.
 
 ---
 
@@ -267,62 +267,25 @@ Rule of thumb: GEMM-shaped with a standard epilogue → Triton first; TMA/warp-s
 
 ---
 
-## 4. CUTLASS-Python / CuteDSL
+## 4. CuTe DSL in CUTLASS 4.9
 
-NVIDIA has released a Python frontend for CUTLASS that compiles CuTe primitives into kernels without manual C++ template programming.
+The preceding examples use the C++ collective design introduced in CUTLASS 3.x. CuTe DSL lets a kernel author describe layouts, copies, matrix instructions and the operations that consume accumulators in Python. In CUTLASS 4.9, the extension APIs work directly with `@cute.jit`, `@cute.kernel` and `cute.compile`. [CUTLASS 4.9 release and examples](https://github.com/NVIDIA/cutlass/releases/tag/v4.9.0)
 
-### 4.1 CuteDSL kernel example
+### 4.1 Follow a gated epilogue
 
-```python
-import cutlass
-from cutlass import *
+A gated MLP computes two projections of the same input. One produces values, the other produces gates. A separate activation kernel usually reads both projections from memory. The 4.9 dense GEMM examples can apply a gated activation to paired accumulator columns before storing.
 
-# Define a GEMM with FP16 inputs, FP32 accumulation
-plan = cutlass.op.Gemm(
-    element=cutlass.float16,
-    layout=cutlass.LayoutType.RowMajor,
-    element_accumulator=cutlass.float32,
-    arch=90,  # Hopper SM90
-)
+1. Arrange the weight columns so that the two products appear interleaved along the output dimension. The example's `accum_split(2)` interprets that dimension as two parts. The packing order determines which part is the gate.
+2. For a toy row, take (up, gate) pairs (3, −2) and (5, 4). Use ReGLU, which computes the positive part of each gate times its up value. The results are 0 and 20. Swapping the roles gives −6 and 20, so this row also tests the packing convention.
+3. Store two outputs for four accumulator entries. At 128 rows and 256 accumulator columns, the BF16 intermediate would occupy 64 KiB. Fusion can avoid writing and rereading those 64 KiB, leaving a 32 KiB final store. Actual HBM traffic depends on cache hits and spilling.
 
-# Configure the mainloop with TMA + wgmma
-plan.mainloop = cutlass.gemm.collective.MainloopSm90(
-    tile_shape=(128, 256, 64),
-    stage_count=3,
-    scheduler=cutlass.gemm.kernel.TileScheduler.StreamK,
-)
-
-# Fuse bias + activation into epilogue
-plan.epilogue = cutlass.epilogue.collective.EpilogueSm90(
-    bias=True,
-    activation=cutlass.epilogue.thread.ReLU,
-)
-
-# Compile and run
-plan.compile()
-plan.run(A, B, C, bias=bias_tensor)
-```
-
-CuteDSL provides Python-level ergonomics while generating CUTLASS-quality PTX. Adoption is growing in teams that need CUTLASS performance without C++ template expertise.
-
-### 4.2 CUTLASS-Python vs Triton
-
-| Dimension | CUTLASS-Python | Triton |
-|---|---|---|
-| Backend | CUTLASS C++ templates | LLVM → PTX |
-| TMA / wgmma control | Full | Partial |
-| Epilogue fusion | Built-in | Manual |
-| Autotuning | Manual or external | Built-in |
-| Learning curve | Medium (need CuTe mental model) | Low |
-| Typical perf | 95-100% peak | 85-95% peak |
-
-CUTLASS-Python excels when the kernel structure is GEMM-like (tile load, matmul, epilogue). Triton excels for non-GEMM patterns (reductions, sorting, element-wise operations with complex control flow).
+A reduction over a whole output row, such as RMSNorm, adds a dependency across tiles if multiple blocks own that row. Verify how the partial results meet before scheduling a fused store. [4.9 epilogue examples](https://github.com/NVIDIA/cutlass/tree/v4.9.0/examples/python/CuTeDSL/helpers/efc)
 
 ---
 
 ## 5. FlashInfer — Attention Kernels for Inference
 
-FlashInfer (Yu et al., 2024-2025, CMU) is the dominant attention-kernel library for LLM inference. It complements FlashAttention (training-focused) with serving-specific features that no other library provides in a unified interface.
+FlashInfer v0.7.8 adds a variable-length block-sparse indexer on Rubin and sparse MLA decode paths for Hopper. An indexer ranks candidate KV blocks, then the attention kernel reads the selected blocks. Check the release's model, hardware and precision support for each operation. [FlashInfer v0.7.8](https://github.com/flashinfer-ai/flashinfer/releases/tag/v0.7.8)
 
 ### 5.1 Architecture
 
@@ -401,63 +364,23 @@ The [FlashAttention-4 walkthrough](05_FlashAttention_Deep_Dive.md#6-flashattenti
 
 ---
 
+**Paper and package scope.** The FA4 paper benchmarks B200. The December 23 beta also includes SM90 kernels, and vLLM 0.36.0 added a Hopper FA4 path for FP8 KV. A Hopper deployment uses its own supported instructions and needs its own measurements. [FA4 beta45](https://github.com/Dao-AILab/flash-attention/releases/tag/fa4-v4.0.0.beta45) · [vLLM 0.36.0](https://github.com/vllm-project/vllm/releases/tag/v0.36.0)
+
+---
+
 ## 7. DeepEP — MoE All-to-All
 
-DeepSeek's open-source Expert Parallelism communication library (2025). DeepEP provides hand-tuned Hopper/Blackwell kernels for the all-to-all dispatch and combine operations fundamental to Mixture-of-Experts models.
+### 7.1 Follow a routed token
 
-### 7.1 Why not NCCL
+A router produces expert IDs and weights for each token. Dispatch moves tokens to the ranks that own the selected experts. Each rank batches received rows by expert for matrix multiplication. Combine returns contributions to the source token and applies the routing weights exactly once across the computation.
 
-Standard NCCL all-to-all is optimized for uniform message sizes. MoE routing produces **non-uniform, small messages** to many peers: each token goes to 1-8 of 256+ experts. This pattern underperforms on NCCL by 5-10x due to:
+Suppose rank 0 holds experts A and B, rank 1 holds C and D. A token on rank 0 selects B and D with weights 0.75 and 0.25. One branch is local and one crosses the link. If the expert outputs for a single coordinate are 4 and 12, the source receives a combined value of 6. Moving D to rank 0 eliminates this token's remote branch but changes the load on both ranks.
 
-- Per-message startup overhead dominating transfer time.
-- Suboptimal NVLink/IB path selection for small payloads.
-- Lack of fusion between gating computation and dispatch.
+### 7.2 Which cost does DeepEP change?
 
-### 7.2 DeepEP design
+The DeepEP V2 family uses NCCL Gin for device-side communication and exposes high-throughput and low-latency dispatch through `EPBuffer`. V2.6 adds a mapping helper for redundant experts. The training system can place an extra copy of a busy expert, dispatch some rows there, and reduce replica gradients back to the owner. Copying weights, synchronizing gradients and running communication kernels each cost resources. [DeepEP release notes](https://github.com/deepseek-ai/DeepEP#news) · [MoonEP placement example](../L7_Training_Stack/01_Parallelism_Strategies.md#45-temporary-expert-replicas-with-moonep)
 
-```mermaid
-%%{init: {"flowchart": {"defaultRenderer": "elk", "nodeSpacing": 60, "rankSpacing": 60, "htmlLabels": false}}}%%
-flowchart TD
-    subgraph FWD["MoE Forward Pass"]
-        GATE["Gating Network<br/>top-K expert selection"]
-        DISPATCH["DeepEP Dispatch<br/>persistent all-to-all"]
-        EXPERT["Expert Compute<br/>GEMM on received tokens"]
-        COMBINE["DeepEP Combine<br/>reverse all-to-all"]
-    end
-
-    GATE --> DISPATCH --> EXPERT --> COMBINE
-
-    subgraph DEEP_INTERNALS["DeepEP Internals"]
-        PERSIST["Persistent kernels<br/>hold NVLink connections open"]
-        FUSED["Fused gating + dispatch<br/>top-K + pack + send"]
-        ASYM["Asymmetric paths<br/>NVLink intra-node / IB inter-node"]
-    end
-
-    DISPATCH -. uses .-> PERSIST
-    DISPATCH -. uses .-> FUSED
-    DISPATCH -. uses .-> ASYM
-```
-
-Key techniques:
-
-- **Persistent kernels**: a long-running kernel maintains NVLink connections across dispatch calls, eliminating per-call setup overhead.
-- **Fused gating + dispatch**: the top-K expert selection and token packing happen in the same kernel that initiates the all-to-all, avoiding intermediate materialization.
-- **Asymmetric paths**: intra-node uses direct NVLink memcpy (bypassing NCCL); inter-node uses IB with pre-posted receives.
-
-### 7.3 Performance
-
-DeepSeek reports 5-10x speedup over NCCL all-to-all for typical MoE shapes (e.g., DeepSeek-V3 with 256 experts, top-8 routing, 7K tokens per microbatch). This makes MoE communication no longer the bottleneck; expert compute GEMM dominates.
-
-### 7.4 Integration
-
-DeepEP plugs into Megatron-LM, vLLM, and SGLang as a selectable all-to-all backend:
-
-```yaml
-# vLLM config
-moe_all_to_all_backend: deepep   # or nccl, mscclpp
-```
-
-Alternatives: MSCCL++ (Microsoft, collective algorithm synthesis), NVSHMEM (GPU-native shared-memory primitives), and NCCL native all-to-all (still the default fallback).
+For a comparison, replay identical routing indices, tensor widths, precisions and rank placement. Measure dispatch, expert computation, combine and the elapsed time of their overlapping schedule. Repeating with skewed routes reveals whether a hot rank limits the step.
 
 ---
 
@@ -725,13 +648,13 @@ The VMEM-to-MXU pipeline is analogous to the SMEM-to-tensor-core pipeline on NVI
 | Hardware target | Google TPU | NVIDIA GPU | AWS Trainium |
 | Maturity | Experimental (JAX) | Stable, production | Stable |
 
-Pallas is the only kernel DSL that integrates natively with a host ML framework (JAX) rather than being a standalone compilation target. This means Pallas kernels compose seamlessly with JAX's autodiff, `jax.jit`, and `jax.vmap` transformations — a significant ergonomic advantage for research use cases. However, it is currently limited to TPU and is experimental for GPU backends.
+Pallas integrates kernel programming with JAX. The project documents both TPU and Mosaic GPU backends. A TPU memory-space or scheduling choice can require a different mapping on GPU. [JAX Pallas documentation](https://docs.jax.dev/en/latest/pallas/index.html)
 
 ---
 
 ## 10. Liger Kernel — Production Training Kernels
 
-Liger Kernel (LinkedIn, 2024+) is an open-source library of fused Triton kernels targeting the LLM training critical path. It provides drop-in replacements for standard transformer operations. The latest release, **v0.7.0** (2026), expands hardware support and adds new loss types and attention kernels.
+Liger Kernel is a library of fused Triton operations for model training. See the [v0.8.7 release](https://github.com/linkedin/Liger-Kernel/releases/tag/v0.8.7) for the version checked here.
 
 ### 10.1 Kernels and impact
 
@@ -747,17 +670,9 @@ Liger Kernel (LinkedIn, 2024+) is an open-source library of fused Triton kernels
 | Fused Neighborhood Attention | local window attention in Triton | KV intermediates | 5-10% |
 | Sparsemax | sparse attention activation | intermediate tensors | 5-10% |
 
-### 10.2 New in v0.7.0
+### 10.2 Check the integration
 
-| Feature | Description |
-|---|---|
-| Transformers v5 support | Compatible with HuggingFace Transformers v5 API |
-| Policy loss variants | See the [worked token updates](../L7_Training_Stack/05_Modern_Post_Training.md#93-cispo-and-sapo-policy-updates) for the difference between weighted and gated gradients |
-| GRPO loss in Triton | Group Relative Policy Optimization loss implemented as a fused Triton kernel |
-| NPU (Huawei Ascend) support | Runs on Huawei Ascend NPUs via TorchNPU backend |
-| XPU (Intel) support | Runs on Intel GPUs via Intel Extension for PyTorch |
-| Fused Neighborhood Attention | Triton kernel for local/sliding-window attention patterns |
-| Sparsemax kernel | Differentiable sparse alternative to softmax for attention sparsification |
+Select a supported model and compare forward loss, gradients, temporary memory and step time against the unfused path at the same batch, sequence length and vocabulary size. Include padding and ignored labels in the numerical check.
 
 ### 10.3 The linear + cross-entropy fusion
 
@@ -786,7 +701,7 @@ from liger_kernel.ops.grpo_loss import LigerGRPOLoss
 grpo_loss = LigerGRPOLoss()
 ```
 
-Liger is de facto required in production pretraining stacks for models with vocabulary >64K. It supports Llama, Mistral, Mixtral, Qwen, and Gemma architectures. As of v0.7.0, it runs on NVIDIA GPUs, Huawei Ascend NPUs, and Intel XPUs, making it the only fused-kernel library with cross-vendor GPU/NPU coverage.
+Whether this saves peak memory depends on when the logits and other activations would have been live. Check the measured peak during both forward and backward.
 
 ---
 
@@ -998,26 +913,13 @@ The data flows through GEMM kernels (CUTLASS or Triton), attention kernels (FA-v
 | B200 FP4 tensor-core peak | ~9,000 TFLOPS (dense) | NVFP4 on 5th-gen cores; ~4,500 is FP8 peak |
 | H100 HBM bandwidth | 3.35 TB/s | HBM3, 80 GB |
 | DGX B200 HBM bandwidth | 8 TB/s per GPU | 180 GB HBM3e per GPU |
-| Triton matmul vs cuBLAS | 85-95% of peak | Autotuned |
-| CUTLASS GEMM vs peak | 95-100% | Hand-tuned, TMA + wgmma |
-| FA-v3 on H100 | ~75% of FP16 peak | Training attention |
-| FA-v4 on Hopper/Blackwell | Improved over FA-v3 | 2CTA, paged KV, MLA |
-| FlashInfer decode throughput | ~65-70% of peak | Paged KV overhead |
-| DeepEP vs NCCL all-to-all | 5-10x faster | MoE dispatch shapes |
-| Liger memory savings (linear+CE) | 50% at V=128K | Eliminates logits tensor |
-| Marlin INT4 vs FP16 matmul | 80-90% throughput | 4x less weight BW |
-| ThunderKittens FA lines of code | <200 lines | >90% peak |
-| BitNet CPU speedup vs FP16 | 1.37-6.17x | ARM/x86, 1-bit weights |
-| BitNet 100B model on single CPU | 5-7 tokens/sec | Ternary weight model |
-| BitNet energy reduction vs FP16 | 55-82% | Addition replaces multiplication |
-| EAGLE-3 speculative decoding | 2.0-3.5x latency reduction | Production in vLLM/SGLang/TRT-LLM |
-| TMA vs cp.async bandwidth | ~20-30% higher on Hopper | Bulk tile transfer |
-| wgmma vs mma.sync throughput | ~2x per instruction | 128 threads vs 32 |
+| Gated epilogue in §4.1 | 64 KiB intermediate | 128 rows × 256 BF16 entries |
+| DeepEP in §7.1 | One remote expert branch | top-2 routing, one expert local |
 | Shared memory per SM (Hopper) | 228 KB | Limits tile sizing |
 | Registers per SM (Hopper) | 64K (256 KB) | Limits occupancy |
 | L2 cache (Hopper) | 50 MB | Tile reuse |
 | NVLink 4 bandwidth | 900 GB/s bidirectional (450 GB/s per direction) | Intra-node MoE dispatch |
-| NCCL all-to-all efficiency | 10-20% of NVLink BW | For small MoE messages |
+| All-to-all comparison | Measure dispatch and combine separately | include route skew, payload and topology |
 
 ---
 
@@ -1028,9 +930,9 @@ The data flows through GEMM kernels (CUTLASS or Triton), attention kernels (FA-v
 | FlashAttention (Tri Dao) | `github.com/Dao-AILab/flash-attention` | Reference FA-v1/v2/v3/v4, training-grade attention |
 | FlashInfer | `github.com/flashinfer-ai/flashinfer` | Inference attention: paged KV, GQA, spec decode |
 | CUTLASS (NVIDIA) | `github.com/NVIDIA/cutlass` | Reference GEMM, CuTe layout, all variants |
-| Triton (OpenAI) | `github.com/openai/triton` | Triton 3.6.0 compiler + reference kernels |
+| Triton | [v3.9.0](https://github.com/triton-lang/triton/releases/tag/v3.9.0) | Compiler, breaking changes and tutorials |
 | vLLM kernel source | `github.com/vllm-project/vllm/csrc/` | Paged attention, sampling, fused ops |
-| Liger Kernel (LinkedIn) | `github.com/linkedin/Liger-Kernel` | Fused training kernels v0.7.0 (RMSNorm, RoPE, CE, GRPO) |
+| Liger Kernel (LinkedIn) | [v0.8.7](https://github.com/linkedin/Liger-Kernel/releases/tag/v0.8.7) | Fused training kernels |
 | ThunderKittens (Hazy) | `github.com/HazyResearch/ThunderKittens` | Educational tile DSL kernels |
 | TileLang | `github.com/tile-ai/tilelang` | Tile DSL examples and compiler |
 | DeepEP (DeepSeek) | `github.com/deepseek-ai/DeepEP` | MoE all-to-all kernels |
@@ -1046,9 +948,9 @@ For interview preparation: read FlashAttention-v4 source (CuTe DSL patterns, 2CT
 
 ## 17. Common Pitfalls
 
-- **Reaching for CUTLASS prematurely**: the complexity tax is real. Start with Triton; escalate only with measured evidence of a gap. Triton 3.6.0's warp specialization and TMEM support cover more ground than before.
+- **Choosing by reputation.** Compare equivalent kernels on representative shapes and check numerical agreement first.
 - **Re-implementing what FlashInfer ships**: before writing a new attention kernel, check FlashInfer's growing API.
-- **NVCC version mismatch**: CUTLASS 3.x requires CUDA 12.4+. Older toolchains produce compile errors or silent miscompilation.
+- **NVCC version mismatch.** Match the release, targeted architecture and kernel features to the documented toolchain requirements.
 - **Using FA-v2 on Hopper instead of FA-v3/v4**: leaves 30%+ performance on the table. FA-v4's 2CTA optimization and Blackwell support make it the right choice on new hardware.
 - **Skipping TMA on Hopper**: porting Ampere-style kernels without TMA wastes register slots and instruction bandwidth on address computation.
 - **Ignoring NCCL fallback**: DeepEP wins for MoE shapes but is not universal. Always have NCCL as a correct fallback path.
@@ -1071,9 +973,9 @@ For interview preparation: read FlashAttention-v4 source (CuTe DSL patterns, 2CT
 7. DeepSeek-AI, "DeepEP: Efficient Expert Parallelism for Mixture-of-Experts," 2025.
 8. TileLang team (BitMagic / OSU), "TileLang: A Tile-Level DSL for Hopper/Blackwell," 2024-2025.
 9. Hazy Research (Stanford), "ThunderKittens: Header-Only Hopper Tile Library," 2024.
-10. LinkedIn, "Liger Kernel v0.7.0: Fused Triton Kernels for LLM Training," 2024-2026.
+10. [LinkedIn, Liger Kernel v0.8.7](https://github.com/linkedin/Liger-Kernel/releases/tag/v0.8.7).
 11. IST-DASLab, "Marlin: Fast INT4 GEMM for LLM Inference," 2024.
-12. OpenAI, "Triton 3.6.0: A Language and Compiler for Efficient Deep Learning," 2022-2026.
+12. [Triton 3.9.0 release notes](https://github.com/triton-lang/triton/releases/tag/v3.9.0).
 13. NVIDIA, "Hopper Tuning Guide: wgmma, TMA, Warp Specialization," 2024.
 14. NVIDIA, "Blackwell Tuning Guide: NVFP4, TMEM, 5th-Gen Tensor Cores," 2025.
 15. NVIDIA, "PTX ISA Reference," version 8.5+, 2024-2026.

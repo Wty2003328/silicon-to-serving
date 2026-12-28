@@ -1,6 +1,6 @@
 # Kubernetes and Orchestration — GPU Scheduling, MIG, and Autoscaling
 
-> **Layer:** L8.
+> **Layer** L8. **DRA and serving release review** 2026-12-27.
 > **Prerequisites:** [Rack_Scale_Design](../L4_Systems_and_Interconnects/02_Rack_Scale_Design.md), [Inference_Frameworks](08_Inference_Frameworks.md), [Production_Architecture](15_Production_Architecture.md).
 > **Hands off to:** [Observability_and_Debugging](14_Observability_and_Debugging.md).
 
@@ -12,10 +12,10 @@ Every concept in the preceding layers — NVLink topology, HBM bandwidth, tensor
 
 Four invariants frame the discussion:
 
-1. **GPUs are not default-schedulable in Kubernetes** — the NVIDIA device plugin and GPU operator must be installed before any pod can request `nvidia.com/gpu`.
-2. **Topology ignorance is catastrophic** — a tensor-parallel group split across PCIe instead of NVLink suffers 10–15× collective slowdown, invisible to the scheduler without explicit topology hints.
-3. **LLM cold starts are 10–100× slower than web-app cold starts** — autoscaling must be supplemented with warm pools and pre-staged weights.
-4. **GPU memory is the primary scheduling constraint** — not CPU, not RAM, but HBM capacity determines which models can be colocated, how many replicas fit per node, and whether MIG partitioning is worthwhile.
+1. A device plugin or DRA driver exposes GPUs and other specialized hardware to Kubernetes.
+2. The network topology can change collective latency even with an identical GPU count.
+3. Weight loading and warm-up delay the response to an increase in demand.
+4. The working set includes weights, KV and runtime allocations. Check whether all three fit at the target concurrency.
 
 ---
 
@@ -100,30 +100,21 @@ spec:
         nvidia.com/gpu: 1
 ```
 
-After allocation, the container sees exactly the assigned GPUs. Running `nvidia-smi` inside the container shows only those devices. This is **exclusive allocation** — no other pod on the same node can use those GPUs until the owning pod terminates.
+In the exclusive device-plugin configuration, the runtime makes the allocated GPU visible to the container. Configured sharing changes the meaning of an advertised replica. This manifest uses a GPU limit. Kubernetes uses it as the request when the request is omitted. [Kubernetes GPU scheduling](https://kubernetes.io/docs/tasks/manage-gpus/scheduling-gpus/)
 
-### 1.4 NVIDIA K8s Device Plugin v0.17--0.19 (2025--2026)
+### 1.4 Device allocation and container injection
 
-The v0.17--0.19 release series brings substantial changes for Blackwell architecture support and multi-device injection:
+Device allocation selects a device for the workload. Container Device Interface (CDI) can then describe the edits needed to expose that device inside the container. With the NVIDIA device plugin, inspect the configured `deviceListStrategy` to see how allocated device identifiers reach the runtime. The Pod can still request an integer GPU count. [NVIDIA device plugin v0.20.2](https://github.com/NVIDIA/k8s-device-plugin/releases/tag/v0.20.2) · [Plugin configuration](https://github.com/NVIDIA/k8s-device-plugin)
 
-**GPU product labels.** Match scheduling constraints to GPU models or profiles reported by the installed discovery plugin. For capacity planning, map those labels to the physical SKU and verify memory with the device inventory.
+### 1.5 DRA in Kubernetes 1.38
 
-**CDI (Container Device Interface) support.** CDI is becoming the standard mechanism for injecting devices into containers in Kubernetes, replacing the older device plugin `Allocate()` gRPC approach for multi-device scenarios. In the CDI model:
+Dynamic Resource Allocation (DRA) lets drivers publish device inventory through `ResourceSlice` objects. A `DeviceClass` describes eligible devices. A `ResourceClaim` records a workload's requirements and its allocation. Since 1.37 a class can also specify an `extendedResourceName` so a matching integer resource request can use DRA. [Kubernetes DRA updates](https://kubernetes.io/blog/2026/09/03/kubernetes-v1-37-dra-updates/)
 
-1. The device plugin generates CDI specification files (JSON) describing available devices.
-2. The container runtime (containerd v2.0+, CRI-O v1.30+) reads CDI specs and injects devices directly into the container's OCI spec.
-3. Pods request devices using CDI names: `nvidia.com/gpu=GPU-abcdef01-...`.
+Two scheduling mechanisms became stable with Kubernetes 1.38 on December 16, 2026. Consider separate toy driver configurations. [Release announcement](https://kubernetes.io/blog/2026/12/16/kubernetes-v1-38-release/) · [Capacity and partitioning semantics](https://kubernetes.io/docs/concepts/resource-management/dynamic-resource-allocation/capacity-sharing/)
 
-CDI solves several problems with the legacy device plugin approach:
-- **Multi-device scenarios.** A pod requesting 8 GPUs, RDMA HCAs, and IMEX channels requires coordinated injection across multiple device types. CDI provides a unified mechanism; the legacy approach requires each plugin to independently modify the container spec, which can conflict.
-- **Reproducibility.** CDI specs are declarative and inspectable. The exact device configuration for any container can be reconstructed from the CDI files, simplifying debugging.
-- **Runtime-level enforcement.** Device isolation is enforced by the container runtime, not the device plugin. This is more robust than environment-variable-based approaches (`CUDA_VISIBLE_DEVICES`), which can be overridden or misconfigured.
-
-CDI is now the recommended injection mode for production clusters. The device plugin v0.18+ defaults to CDI when the container runtime supports it. Legacy mode remains available as a fallback.
-
-**IMEX channel injection.** Blackwell introduces IMEX (Inter-Module Exchange) channels for high-bandwidth communication between GPU complexes within a rack. The device plugin v0.18+ exposes IMEX channels as CDI devices, enabling pods to request them alongside GPUs. IMEX is critical for NVL72 disaggregated deployments where prefill and decode instances communicate over the rack-scale fabric.
-
-**Integrated GPU Feature Discovery.** Previously a separate DaemonSet, GFD is now integrated into the device plugin binary (v0.17+). This reduces the number of DaemonSets the GPU Operator must manage and eliminates version skew between the plugin and GFD. Labels are now emitted by the same process that discovers and allocates devices, ensuring consistency.
+1. **Partitionable devices.** The driver advertises a whole GPU and two half-device alternatives. All three draw from the same eight memory units. The whole consumes eight and each half consumes four. Allocating the first half leaves four, so only the second half can fit. Releasing both halves permits the whole-device choice again.
+2. **Consumable capacity.** A driver exposes a shareable device with 24 GiB available to claims. Under a policy accepting 1 GiB increments, claims for 10 GiB and 12 GiB leave 2 GiB. A third claim for 4 GiB must wait or select another device. The scheduler enforces the count. The driver and runtime determine how allocations are isolated.
+3. **Check the installed driver.** The GPU Operator 26.7 guide for NVIDIA DRA driver v0.5.1 lists dynamic MIG creation and consumable shares as Alpha options. A cluster can thus have a stable scheduling API while requiring opt-in driver features. Kubernetes also has a separate Alpha extension for **shared consumable capacity** across logical devices. [NVIDIA driver support](https://docs.nvidia.com/datacenter/cloud-native/gpu-operator/26.7/dra-intro-install.html) · [Shared counters](https://kubernetes.io/docs/concepts/resource-management/dynamic-resource-allocation/capacity-sharing/)
 
 ---
 
@@ -138,16 +129,7 @@ A100, H100, and B200 GPUs support Multi-Instance GPU (MIG), which partitions a s
 - **L2 cache** — partitioned so one instance cannot evict another's data.
 - **NVDEC/NVJPG** — media engines, shared or partitioned by profile.
 
-H100 SXM MIG profiles:
-
-| Profile | SMs | HBM | Memory BW fraction | Typical use |
-|---|---|---|---|---|
-| `1g.10gb` | 14 | 10 GB | 12.5% | Small models (< 8B), embeddings, LoRA adapters |
-| `1g.20gb` | 14 | 20 GB | 25% | Medium models (8B–14B FP16) |
-| `2g.20gb` | 28 | 20 GB | 25% | Medium models with larger KV cache |
-| `3g.40gb` | 42 | 40 GB | 50% | 70B models in FP8 / INT4 |
-| `4g.40gb` | 60 | 40 GB | 50% | 70B models with room for KV cache |
-| `7g.80gb` | 132 | 80 GB | 100% | Full GPU (no partitioning) |
+For an H100 80 GB, the `3g.40gb` and `4g.40gb` profiles each have four of eight memory slices, but the second has an additional compute slice. A model with 70 billion one-byte weights requires about 70 GB before KV and runtime reserves, so either 40 GB profile would require a different weight layout or sharding strategy. See the [profile and packing calculation](12_GPU_Multitenancy.md#2-mig-mechanics) and [NVIDIA profile reference](https://docs.nvidia.com/datacenter/tesla/mig-user-guide/latest/supported-mig-profiles.html).
 
 The GPU operator's MIG manager configures profiles declaratively per node via a `ConfigMap`:
 
@@ -167,11 +149,11 @@ data:
             1g.10gb: 7
 ```
 
-This creates 7 MIG devices of 10 GB each on every H100. The device plugin then advertises 7 `nvidia.com/mig-1g.10gb` resources instead of 1 `nvidia.com/gpu`.
+When this configuration is selected for compatible H100 80 GB devices and MIG Manager has applied it, each GPU has seven instances. Under the device plugin’s `mixed` strategy the corresponding extended resource is `nvidia.com/mig-1g.10gb`. [MIG Manager configuration](https://docs.nvidia.com/datacenter/cloud-native/gpu-operator/latest/gpu-operator-mig.html)
 
 ### 2.2 MIG Throughput Analysis
 
-For a decode-only workload that is memory-bandwidth-bound, the throughput of a MIG slice scales linearly with the memory bandwidth fraction:
+For a toy single-stream decode that reads all weights once per generated token, assume a bandwidth share proportional to the profile’s memory fraction. This gives a weight-read ceiling.
 
 $$
 \text{Tokens/s}_{\text{slice}} = \frac{\text{BW}_{\text{fraction}} \times \text{HBM BW}_{\text{peak}}}{\text{Model size (bytes)}}
@@ -189,14 +171,14 @@ $$
 \text{Tokens/s}_{\text{full}} = \frac{3{,}350}{8} \approx 418.8 \text{ tokens/s}
 $$
 
-Seven `1g.10gb` slices deliver $7 \times 52.3 = 366$ tokens/s aggregate, or 87.4% of the full GPU. The 12.6% overhead comes from SM partitioning granularity and per-slice scheduler overhead. This is an excellent trade-off when you need throughput for many independent small-model requests rather than throughput for a single large model.
+Under this model seven slices have a combined ceiling of $7/8$ of the full-device bandwidth, around 366 tokens/s. Real throughput depends on cache traffic, batching, kernel efficiency and whether the runtime fits in the remaining memory.
 
 ### 2.3 MIG vs. Time-Slicing vs. MPS
 
 | Property | MIG | Time-slicing | MPS |
 |---|---|---|---|
-| Isolation | Hardware (SM + HBM + L2) | None (temporal multiplex) | Partial (shared address space) |
-| Performance predictability | Deterministic | Unpredictable, noisy-neighbor | Good for cooperative workloads |
+| Isolation | Dedicated SM, HBM and L2 partitions | Shared device over time | Concurrent execution with shared bandwidth |
+| Performance predictability | Test under shared power and host load | Depends on co-tenants | Depends on contention and client limits |
 | Configuration | Static (requires planning) | Dynamic (per-pod) | Dynamic |
 | Over-subscription | No (fixed slices) | Yes (time-quantum sharing) | Yes (cooperative multiprocess) |
 | NVLink access | No inter-slice NVLink | Full GPU access | Full GPU access |
@@ -208,7 +190,7 @@ Seven `1g.10gb` slices deliver $7 \times 52.3 = 366$ tokens/s aggregate, or 87.4
 
 ### 2.4 MIG Scheduling in Kubernetes
 
-The device plugin advertises MIG slices as distinct resource types. A pod requests a specific profile:
+With `migStrategy=mixed`, the device plugin advertises distinct profile names. A Pod can request one such profile.
 
 ```yaml
 resources:
@@ -224,37 +206,13 @@ The scheduler matches this to nodes that have the requested MIG profile configur
 
 ### 3.1 The Problem: Invisible Topology Mismatch
 
-Kubernetes' default scheduler places pods based on resource requests (CPU, memory, GPU count) without considering *where* those resources are physically located. For LLM inference, this creates a silent catastrophe: a tensor-parallel group of 8 GPUs may be split across two PCIe switches, or across NUMA domains, with no error and no warning — just a 10–15× collective slowdown.
+A request for eight GPUs describes a count. It leaves open which switches and links connect those ranks. Collect the GPU topology and benchmark the collective at the message sizes the model actually uses.
 
-The bandwidth difference is stark:
-
-| Interconnect | Bandwidth | Latency |
-|---|---|---|
-| NVLink 4 (H100) | 900 GB/s bidirectional | ~1 $\mu$s |
-| PCIe Gen5 x16 | 64 GB/s bidirectional | ~500 ns + switch hops |
-| NUMA remote (cross-socket) | 40–80 GB/s | ~100–200 ns additional |
-| NUMA local | 200+ GB/s | ~50 ns |
-
-For TP = 8 where every forward and backward pass requires an all-reduce across all 8 GPUs, the collective time scales inversely with the bottleneck link bandwidth:
-
-$$
-T_{\text{allreduce}} \propto \frac{\text{Message size}}{\min(\text{link BW across group})}
-$$
-
-An NVLink-connected group completes the all-reduce in $\sim$2 ms. A PCIe-split group takes $\sim$28 ms. For a decode step that should take 15 ms total, the PCIe-split group spends 28 ms in communication alone — throughput drops to near zero.
+**Worked bandwidth estimate.** If a communication step moves 64 MB per rank over a measured 32 GB/s bottleneck, the payload takes 2 ms before start-up or synchronization costs. At 128 GB/s the same bytes take 0.5 ms. Use a consistent direction convention and account for the bytes sent by the selected collective algorithm.
 
 ### 3.2 Topology Discovery
 
-Node Feature Discovery (NFD) labels each node with its GPU topology. Combined with NVIDIA's GPU Feature Discovery, nodes receive labels such as:
-
-```text
-labels:
-  nvidia.com/gpu.count: "8"
-  nvidia.com/gpu.product: "NVIDIA-H100-80GB-HBM3"
-  nvidia.com/gpu.topology: "NV12"  # all-to-all NVLink
-  topology.kubernetes.io/zone: "us-west-2a"
-  node.kubernetes.io/instance-type: "p5.48xlarge"
-```
+Use the node labels exposed by your discovery tools to select candidate nodes. Validate the actual device topology on those nodes before assigning a fabric-domain label.
 
 The `nvidia-smi topo -m` command reveals the actual topology:
 
@@ -265,7 +223,7 @@ GPU1  NV12     X    NV12   NV12   NV12   NV12   NV12   NV12
 ...
 ```
 
-All-to-all NV12 means every GPU pair is connected via NVLink with 12 links (900 GB/s). If even one entry shows `SYS` (cross-socket PCIe) or `NODE` (same-socket PCIe), a TP group spanning that pair will bottleneck.
+`NV12` denotes a path traversing a bonded set of twelve NVLinks. `SYS` and `NODE` denote different host-interconnect paths. Confirm link generation and measured throughput before inferring a bandwidth.
 
 ### 3.3 Topology-Aware Scheduling Strategies
 
@@ -281,123 +239,21 @@ affinity:
       topologyKey: kubernetes.io/hostname
 ```
 
-This ensures all 8 replicas land on the same node — the only topology that guarantees full NVLink connectivity for TP = 8.
-
-**NUMA-aware cPU and GPU pinning.** For workloads that are sensitive to NUMA locality (e.g., GPUDirect RDMA, data-loading pipelines), the device plugin supports NUMA-aware allocation. When enabled, the plugin assigns GPUs that share a NUMA node with the requested CPUs:
-
-$$
-\text{Allocation score} = \text{match}(\text{GPU NUMA node}, \text{CPU NUMA node})
-$$
-
-This is critical for training pods where the data-loading pipeline runs on CPU and feeds the GPU via pinned host memory. A cross-NUMA allocation adds 100–200 ns per memcpy, which compounds across millions of minibatch transfers.
-
-**Custom topology scheduler.** NVIDIA provides a topology-aware scheduling plugin that extends the K8s scheduler with NVLink-aware scoring. Each node receives a topology score:
-
-$$
-\text{Score}(n, G) = \min_{i,j \in G} \text{BW}(n_i, n_j)
-$$
-
-where $G$ is the set of GPUs requested and $\text{BW}(n_i, n_j)$ is the interconnect bandwidth between GPUs $i$ and $j$ on node $n$. The scheduler picks the node with the highest score — the node where the worst-case link in the group is still fast.
+Hostname affinity constrains placement relative to matching pods. Verify the assigned GPU IDs and their connectivity within the node. CPU, NIC and GPU NUMA placement also affects host-to-device transfers and RDMA.
 
 ### 3.4 Gang Scheduling for Distributed Workloads
 
-A distributed inference or training job requires all pods to start simultaneously. Without gang scheduling, partial allocations deadlock: 4 of 8 TP workers start but cannot proceed because the all-reduce requires all 8. Meanwhile, they hold 4 GPUs idle.
+A distributed job may need several workers before it can make progress. Admitting part of a group may strand capacity while the remaining workers wait. Track resource quota, placement, and worker readiness independently.
 
-**Kueue** (Kubernetes SIG-scheduling) and **Volcano** provide gang scheduling as first-class primitives:
+### 3.5 Grove topology constraints
 
-```yaml
-apiVersion: kueue.x-k8s.io/v1beta1
-kind: LocalQueue
-metadata:
-  name: inference-queue
-spec:
-  clusterQueue: gpu-cluster-queue
----
-apiVersion: jobset.x-k8s.io/v1alpha2
-kind: JobSet
-metadata:
-  name: llama-70b-tp8
-spec:
-  replicatedJobs:
-  - name: workers
-    replicas: 1
-    template:
-      spec:
-        parallelism: 8
-        completions: 8
-        template:
-          spec:
-            containers:
-            - name: vllm
-              resources:
-                limits:
-                  nvidia.com/gpu: 1
-```
+Grove represents a distributed workload as a `PodCliqueSet` with groups of related pods. A cluster administrator maps named topology domains to node labels. The workload specifies its placement constraint, and Grove passes the translated requirement to a compatible scheduler. [Grove topology guide](https://github.com/ai-dynamo/grove/blob/main/docs/user-guide/topology-aware-scheduling.md)
 
-Kueue's `ClusterQueue` enforces fair sharing across tenants, supports preemption, and guarantees all-or-nothing allocation. If 8 GPUs are not available in the right topology, the job waits rather than partially allocating.
+Suppose two fabric domains have six and four free GPUs. An eight-GPU group constrained to one domain must wait even though ten GPUs are free in aggregate. Releasing two more in the first domain makes the placement feasible if the workers also fit the individual nodes.
 
-### 3.5 Dynamo Grove Operator — Topology-Aware Gang Scheduling on NVL72
+### 3.6 Routing after placement
 
-Dynamo Grove is a Kubernetes operator from the NVIDIA Dynamo 1.0 ecosystem, purpose-built for topology-aware gang scheduling on NVL72 racks. NVL72 racks contain 72 GPUs connected by a full NVLink fabric, and placing workloads correctly within this fabric is critical for both training and disaggregated inference.
-
-**Problem.** A standard Kubernetes scheduler sees 72 GPUs on an NVL72 node and treats them as interchangeable. But NVL72 topology has NUMA domains, PCIe switches, and NVLink hops that affect performance. A disaggregated inference deployment placing prefill instances on one NVLink domain and decode instances on another domain within the same rack suffers higher inter-domain latency than intra-domain placement.
-
-**Grove's approach.** Grove maintains a topology model of each NVL72 rack:
-
-1. **Discovery.** On startup, Grove queries NVML topology for all 72 GPUs, their NVLink connectivity matrix, NUMA affinity, and PCIe switch hierarchy.
-2. **Topology scoring.** When a gang-scheduled workload requests N GPUs, Grove scores all possible placements by the minimum inter-GPU bandwidth across the allocation: $\text{Score}(G) = \min_{i,j \in G} \text{BW}(i, j)$.
-3. **Gang reservation.** Grove creates a `GrovePlacement` CRD that atomically reserves the selected GPUs. The reservation is all-or-nothing: if the optimal placement is not available, the job waits.
-4. **Inter-workload awareness.** Grove tracks all active placements on the rack and scores new placements to minimize interference with existing workloads (e.g., avoiding placing a bandwidth-intensive training job on GPUs that share a PCIe switch with latency-sensitive inference).
-
-```yaml
-apiVersion: grove.dynamo.nvidia.com/v1alpha1
-kind: GrovePlacement
-metadata:
-  name: llama-70b-pd-disagg
-spec:
-  gpuCount: 16
-  topologyConstraint: "min-bottleneck"
-  minBandwidth: "900GB/s"  # require full NVLink within allocation
-  workloadType: "inference-pd"
-  prefillPool:
-    gpuCount: 4
-    placement: "compact"  # minimize inter-prefill hops
-  decodePool:
-    gpuCount: 12
-    placement: "compact"
-```
-
-Grove is particularly important for disaggregated serving where prefill and decode pools share an NVL72 rack. Without topology-aware placement, the KV transfer between pools may traverse a suboptimal path within the NVLink fabric, adding latency that is invisible to standard monitoring.
-
-### 3.6 Dynamo K8s Inference Gateway Plugin
-
-Dynamo 1.0 includes a native Kubernetes Gateway API plugin for inference traffic management. The Gateway API (SIG-NETWORK) is the successor to Ingress, providing a more expressive, role-oriented API for L7 traffic routing. The Dynamo plugin extends the standard Gateway API with inference-specific features:
-
-**SLO-aware routing.** The gateway plugin tracks per-model TTFT and TPOT metrics via Prometheus and routes traffic to the replica (or pool) most likely to satisfy the client's SLO. If a decode pool is experiencing elevated TPOT, the gateway redirects new requests to a less-loaded pool, even if that requires a fresh prefill on the new pool.
-
-**Prefix-aware request affinity.** For disaggregated deployments with global KV pools, the gateway hashes incoming prompt prefixes and routes to the prefill replica with the highest cache locality. This is the gateway-level analog of the application-level routing described in [Disaggregated_Serving_2025](10_Disaggregated_Serving_2025.md).
-
-**Priority and preemption.** The gateway supports per-tenant priority levels. When a high-priority tenant's queue grows, the gateway can preempt low-priority in-flight requests (returning a retryable error to the client) to free decode capacity.
-
-```yaml
-apiVersion: gateway.networking.k8s.io/v1
-kind: HTTPRoute
-metadata:
-  name: inference-route
-spec:
-  parentRefs:
-  - name: dynamo-inference-gateway
-  rules:
-  - backendRefs:
-    - name: llama-70b-prefill
-      port: 8000
-    filters:
-    - type: ExtensionRef
-      extensionRef:
-        group: inference.dynamo.nvidia.com
-        kind: InferenceRoutingPolicy
-        name: slo-aware-policy
-```
+Once the pods are ready, a request router can choose among eligible replicas using load and prefix locality. See the [Dynamo 1.8.0 routing calculation](08_Inference_Frameworks.md#73-what-is-a-prefix-in-cpu-memory-worth).
 
 ---
 
@@ -609,90 +465,13 @@ The vanilla K8s scheduler has no awareness of model size. It sees `nvidia.com/gp
 
 ### 5.2 llm-d — LLM-Disaggregated Orchestrator
 
-llm-d (part of the llm-d open-source project) is a Kubernetes scheduler extender purpose-built for LLM inference. It adds:
+Kubernetes schedules the worker pods. The llm-d endpoint picker then chooses where an inference request should go among available workers. In a split deployment, the coordinator and sidecar manage the prefill/decode handoff. Version 1.1.0 supports the upstream vLLM and SGLang gRPC protocols in this path. The sidecar holds a streaming response until the prefill outcome is known. [llm-d 1.1.0 release](https://github.com/llm-d/llm-d/releases/tag/v1.1.0)
 
-1. **Model-aware placement.** The scheduler knows the HBM requirements of each model variant and packs replicas to maximize GPU utilization.
-2. **Prefill/decode disaggregation awareness.** Prefill and decode pods have different resource profiles (prefill needs compute, decode needs memory bandwidth). The scheduler places them on appropriate hardware.
-3. **KV cache transfer topology.** Prefers placements where prefill and decode pods share NVLink or high-BW network for KV cache transfer.
-4. **Autoscaling with model-aware metrics.** Scaling decisions account for per-model throughput characteristics rather than generic queue depth.
+**Trace a request.** The gateway receives a prompt, the endpoint picker applies flow-control limits, and the accepted request is routed to workers. Compare the [worked queue limit](08_Inference_Frameworks.md#82-bound-the-queue-by-count-and-bytes). If prefill fails, the sidecar can act on that outcome before committing a successful stream. A fleet can therefore need separate dashboards for pending pods, queued requests and in-flight handoffs.
 
-#### 5.2.1 llm-d CNCF Sandbox (March 2026)
+### 5.3 Open Model Engine
 
-In March 2026, llm-d was accepted as a CNCF Sandbox project, founded by Red Hat, Google Cloud, IBM Research, CoreWeave, and NVIDIA. This marks llm-d's transition from a single-vendor project to a vendor-neutral, community-governed standard for LLM inference orchestration on Kubernetes. Key aspects of the CNCG-hosted llm-d:
-
-**Kubernetes Gateway API integration.** llm-d uses the standard Kubernetes Gateway API (not a custom CRD) for inference traffic management. This means llm-d works with any conformant Gateway API implementation (Envoy Gateway, Istio, Kong) rather than requiring a proprietary proxy. The llm-d scheduler extender integrates with the gateway via `HTTPRoute` filters that provide SLO-aware routing, prefix-aware affinity, and priority-based preemption.
-
-**SLO-aware cost optimization.** llm-d's autoscaling controller optimizes for cost subject to SLO constraints. The objective function:
-
-$$
-\min \sum_{i} C_i \cdot R_i \quad \text{subject to} \quad \text{TPOT}_{m} \le \text{SLO}_{m},\; \text{TTFT}_{m} \le \text{SLO}_{m} \quad \forall m \in M
-$$
-
-where $C_i$ is the cost per replica of model $i$ and $R_i$ is the number of replicas. This produces the cheapest deployment that meets all SLO targets, rather than a fixed-ratio or heuristic-based approach.
-
-**Wide expert parallelism for MoE.** llm-d adds native support for wide expert parallelism (EP) in Mixture-of-Experts models. MoE models like Mixtral and DeepSeek-V3 have 128+ experts, and EP degrees of 64--256 are common. llm-d's scheduler understands the expert-to-GPU mapping and places pods to minimize the all-to-all communication overhead between expert groups. This is critical for MoE models where the expert all-to-all can dominate decode latency if pods are poorly placed.
-
-```mermaid
-%%{init: {"flowchart": {"defaultRenderer": "elk", "nodeSpacing": 60, "rankSpacing": 60, "htmlLabels": false}}}%%
-flowchart TB
-    subgraph K8s["Kubernetes Cluster"]
-        subgraph Scheduler["llm-d Scheduler Extender"]
-            MA[Model-Aware<br/>Placement Engine]:::engine
-            KV[KV Transfer<br/>Topology Scorer]:::scorer
-            AS[Autoscaling<br/>Controller]:::as
-        end
-        subgraph Node1["Node 1: 8× H100"]
-            P1[Prefill Pod<br/>Llama-70B TP=4]:::prefill
-            D1[Decode Pod<br/>Llama-70B TP=4]:::decode
-        end
-        subgraph Node2["Node 2: 8× H100"]
-            P2[Prefill Pod<br/>Llama-70B TP=4]:::prefill
-            D2[Decode Pod<br/>Llama-70B TP=4]:::decode
-        end
-    end
-    MA -->|places| P1
-    MA -->|places| D1
-    MA -->|places| P2
-    MA -->|places| D2
-    KV -->|scores NVLink proximity| MA
-    AS -->|scales replicas| MA
-    P1 <-->|"KV transfer<br/>NVLink / IB"| D1
-    P2 <-->|"KV transfer<br/>NVLink / IB"| D2
-    classDef engine fill:#fde68a,stroke:#b45309,color:#000
-    classDef scorer fill:#bae6fd,stroke:#0369a1,color:#000
-    classDef as fill:#bbf7d0,stroke:#15803d,color:#000
-    classDef prefill fill:#c7d2fe,stroke:#4338ca,color:#000
-    classDef decode fill:#fca5a5,stroke:#991b1b,color:#000
-```
-
-### 5.3 OME (Orchestration for Model Execution)
-
-NVIDIA's OME (Orchestration for Model Execution) provides a higher-level abstraction: declare *what* model to serve and *how* (SLOs, throughput targets, model spec), and OME determines *where* to place replicas and *how many* to run.
-
-OME's scheduling loop:
-
-1. **Model registration.** Register a model with its HBM requirement, compute profile, and SLO targets.
-2. **Capacity planning.** Given cluster state (available GPUs, current placements), compute the minimum replica set that satisfies all registered models' SLOs.
-3. **Placement optimization.** Pack replicas to minimize GPU waste while respecting topology constraints.
-4. **Continuous rebalancing.** As traffic shifts, OME dynamically reassigns GPUs between models.
-
-This is analogous to a bin-packing problem with multiple bin sizes (different GPU types) and items of varying sizes (model memory footprints). The objective function:
-
-$$
-\min \sum_{i=1}^{N_{\text{nodes}}} \mathbb{1}[\text{node } i \text{ has any allocation}] \cdot C_{\text{node}}
-$$
-
-subject to:
-
-$$
-\sum_{m \in M} R_{m} \cdot \text{HBM}_{m} \le \text{HBM}_{\text{node}} \quad \forall \text{ nodes}
-$$
-
-$$
-R_{m} \cdot \text{throughput}_{m} \ge \text{RPS}_{m}^{\text{target}} \quad \forall m \in M
-$$
-
-where $R_m$ is the number of replicas for model $m$, $\text{HBM}_m$ is HBM per replica, $C_{\text{node}}$ is the cost of using a node, and $\text{RPS}_m^{\text{target}}$ is the target throughput for model $m$.
+OME is a Kubernetes operator that manages model lifecycle and inference deployments. For a capacity estimate, use measured per-replica throughput at the latency objective. A model sustaining six requests/s per replica needs at least four replicas for 19 requests/s before spare capacity. If each requires two GPUs, this is eight GPUs across feasible topology domains. [OME project](https://github.com/ome-projects/ome)
 
 ---
 
@@ -705,10 +484,10 @@ where $R_m$ is the number of replicas for model $m$, $\text{HBM}_m$ is HBM per r
 | Vanilla K8s + GPU Operator | Pod/Deployment | Device plugin / CDI | None | Simple single-model deploys |
 | KServe | InferenceService CRD | GPU resources, autoscaling | Canary, transformers | Platform teams, multi-model |
 | KubeRay | RayCluster CRD | Ray-native GPU management | Ray Serve, RLHF pipelines | RLHF, multi-stage pipelines |
-| llm-d (CNCF Sandbox) | Scheduler extender + Gateway API | Model-aware, topology-aware, MoE EP-aware | Prefill/decode disaggregation, SLO-aware cost optimization | High-throughput LLM fleets |
-| OME (NVIDIA) | Model-level intent | Full capacity planning | SLO-driven auto-placement | Enterprise GPU fleet management |
+| llm-d | Gateway and endpoint picker | Selects among deployed backends | Request routing and split inference | Multi-replica serving |
+| Open Model Engine | Model operator | GPU scheduling | Model lifecycle and inference deployment | Kubernetes model serving |
 | Run:ai (NVIDIA) | Queue + quota layer | GPU sharing, MIG, fairness | Dynamic quota, oversubscription | Shared multi-tenant clusters |
-| Dynamo Grove | Rack-level placement | NVL72 topology-aware | Gang scheduling for NVL72 disaggregation | NVL72 inference racks |
+| Grove | PodCliqueSet | Configured topology domains | Grouped workers and placement constraints | Distributed inference |
 
 ### 6.2 Decision Framework
 
@@ -929,7 +708,7 @@ flowchart TD
     C --> D["Pod requests GPU, gets exclusive allocation"]
 
     E["TP=8 on random nodes"] --> F["GPUs split across PCIe"]
-    F --> G["All-reduce: 2ms -> 28ms"]
+    F --> G["Collective time can increase"]
     G --> H["TPOT SLO violated, no error logged"]
     H --> I["Topology-aware scheduling required"]
 
@@ -940,11 +719,11 @@ flowchart TD
 
     O["Many small models"] --> P["Full GPU per model wastes HBM"]
     P --> Q["MIG partitions GPU into slices"]
-    Q --> R["7x more throughput per GPU"]
+    Q --> R["Multiple independently allocated instances"]
 
     S["Multiple model variants"] --> T["Vanilla scheduler blind to model size"]
     T --> U["OOMs or GPU waste"]
-    U --> V["Model-aware scheduler (llm-d / OME)"]
+    U --> V["Size each model deployment before routing traffic"]
 ```
 
 ---
@@ -953,46 +732,21 @@ flowchart TD
 
 | Quantity | Value | Why it matters |
 |---|---|---|
-| NVLink 4 BW (H100) | 900 GB/s bidirectional | TP group *must* stay on NVLink domain |
-| PCIe Gen5 x16 BW | 64 GB/s bidirectional | 14× slower than NVLink — catastrophic for TP |
-| H100 HBM | 80 GB | Determines model/replica packing |
-| H100 HBM BW | 3,350 GB/s | Decode throughput bound |
-| H100 MIG `1g.10gb` slice | 14 SMs, 10 GB, 12.5% BW | 7 slices at 87% aggregate efficiency |
-| Cold start (70B FP8, NVMe) | ~10 s | Minimum scale-up reaction time |
-| Cold start (70B FP8, S3) | ~140 s | Unacceptable without pre-staging |
-| Warm pool heuristic | 20–30% of peak replicas | Covers typical traffic spikes |
-| HPA scale-down stabilization | 300–600 s | Prevents flapping from LLM cold starts |
-| TP=8 all-reduce (NVLink) | ~2 ms | Normal, expected |
-| TP=8 all-reduce (PCIe) | ~28 ms | 14× degradation — invisible without topology check |
-| GPU failure rate | ~0.1%/day/GPU | 64% chance per day in 1024-GPU cluster |
-| Checkpoint size (70B, AdamW) | ~700 GB | Storage planning for training |
-| Model weight load (70B, local NVMe) | ~10 s | Cold-start lower bound |
-| Istio sidecar overhead | 1–3 ms/hop, 5–15% CPU | Disable on inference data plane |
-| CDI device injection overhead | < 100 ms per pod | vs legacy Allocate() gRPC; negligible in practice |
-| IMEX channel bandwidth (Blackwell) | ~800 GB/s per channel | NVL72 inter-complex communication |
-| Dynamo Grove topology scoring | ~50 ms per placement decision | Trivial vs cold-start time |
-| llm-d CNCF founding members | 5 (Red Hat, Google, IBM, CoreWeave, NVIDIA) | Sandbox since March 2026 |
+| Kubernetes DRA extended resources | Stable in 1.37 | A driver-backed class can satisfy a matching integer resource request |
+| DRA partitionable devices and consumable capacity | Stable in 1.38 | Check driver support and gates separately (§1.5) |
+| H100 80 GB, `1g.10gb` | Up to seven instances | Each has one of eight memory slices |
+| 70 GB at a sustained 7 GB/s | 10 s | Lower bound for reading a weight checkpoint before preparation |
 | DGX B200 HBM3e capacity | 180 GB per GPU | [DGX system specification](https://docs.nvidia.com/dgx/dgxb200-user-guide/introduction-to-dgxb200.html) |
-| B300 HBM3e capacity | 288 GB | Largest GPU memory tier; dense model hosting |
 
 ---
 
 ## 13. Common Pitfalls
 
-- **Wrong resource name.** Use `nvidia.com/gpu`, not `nvidia/gpu`. Pods schedule but receive no GPUs.
-- **MIG enabled but workload expects full GPU.** Tensor parallelism will not work on MIG slices — no inter-slice NVLink.
-- **No topology pinning for TP.** TP=8 scattered across PCIe links causes 5–15× slowdown, invisible until p99 latency explodes.
-- **HPA on CPU utilization.** LLM inference is GPU-BW-bound, not CPU-bound. CPU% is meaningless; use queue depth or TPOT.
-- **Missing `terminationGracePeriodSeconds`.** Default 30 s is too short for an LLM server draining in-flight requests. Set 120–300 s.
-- **Liveness probe too aggressive.** A long prefill can block the probe, triggering a kill loop. Use startup probes with longer timeouts.
-- **No resource requests (only limits).** The scheduler cannot bin-pack without requests; GPUs are wasted on under-utilized nodes.
-- **Shared HCA contention.** Two pods on the same HCA halve bandwidth silently. Pin HCAs per pod.
-- **Baking weights into OCI images.** A 70 GB image layer takes 60–300 s to pull. Use init containers with multi-stream S3 downloads instead.
-- **Forgetting hugepages.** CUDA performance suffers without 2 MB hugepages enabled on the host kernel.
-- **Legacy device plugin mode with multi-device pods.** When a pod requests GPUs + RDMA HCAs + IMEX channels, the legacy device plugin `Allocate()` gRPC path can produce conflicting or incomplete container specs. Use CDI mode (device plugin v0.18+) to get coordinated, declarative device injection.
-- **Ignoring NVL72 topology for disaggregated inference.** Placing prefill and decode pods on GPUs within an NVL72 rack without considering the NVLink fabric topology (which GPUs share which NVLink switches) can result in suboptimal inter-pool KV transfer paths. Use Grove or a topology-aware scheduler.
-- **Assuming Gateway API is just Ingress v2.** The Kubernetes Gateway API provides extension points (filters, backend refs) that are essential for inference-specific routing (SLO-aware, prefix-aware). Treating it as a drop-in Ingress replacement misses the key features that llm-d and Dynamo leverage.
-- **Not updating container runtime for CDI.** CDI requires containerd v2.0+ or CRI-O v1.30+. Running an older runtime silently falls back to legacy device plugin mode, losing the multi-device coordination benefits. Verify runtime version before enabling CDI in the device plugin.
+- **Mismatched resource names.** Use the advertised resource name or a matching DRA class. Inspect the allocation and verify the GPU visible inside the container.
+- **Misreading GPU limits.** For extended GPU resources, an omitted request defaults to the limit. When both fields are present they must match. [GPU scheduling guide](https://kubernetes.io/docs/tasks/manage-gpus/scheduling-gpus/)
+- **Unverified topology.** Test collectives and host transfers on the actual assigned devices. Check for a shared NIC or fabric bottleneck under concurrent load.
+- **Slow readiness.** Include checkpoint load, graph capture and warm-up when sizing the startup probe. Record request drain time when setting termination grace.
+- **Scaling on CPU alone.** Compare queue depth and time-to-first-token with worker utilization to identify whether more model replicas can help.
 
 ---
 
@@ -1004,12 +758,9 @@ flowchart TD
 - NVIDIA MIG User Guide: profiles, partitioning, and constraints.
 
 **Recent**
-- llm-d CNCF Sandbox project (March 2026): model-aware scheduling, Gateway API integration, SLO-aware cost optimization, wide EP for MoE.
-- NVIDIA K8s Device Plugin v0.17--0.19: Blackwell labels, CDI support, IMEX channel injection, integrated GPU Feature Discovery.
-- NVIDIA Dynamo Grove operator: NVL72 topology-aware gang scheduling.
-- NVIDIA Dynamo K8s Inference Gateway plugin: Gateway API extension for inference routing.
-- Container Device Interface (CDI) specification: tag-rs/cdi project, Kubernetes CRI integration.
-- Kueue documentation (Kubernetes SIG-scheduling): gang scheduling, fair sharing, Cohorts.
+- [Kubernetes 1.38 changes](https://kubernetes.io/blog/2026/12/16/kubernetes-v1-38-release/) · [NVIDIA DRA support](https://docs.nvidia.com/datacenter/cloud-native/gpu-operator/26.7/dra-intro-install.html).
+- [NVIDIA device plugin v0.20.2](https://github.com/NVIDIA/k8s-device-plugin/releases/tag/v0.20.2).
+- [Grove topology constraints](https://github.com/ai-dynamo/grove/blob/main/docs/user-guide/topology-aware-scheduling.md) · [llm-d 1.1.0](https://github.com/llm-d/llm-d/releases/tag/v1.1.0).
 - KServe documentation: InferenceService CRD, canary rollouts, autoscaling.
 - KubeRay documentation: Ray Serve on Kubernetes, autoscaling internals.
 - NVIDIA OME (Orchestration for Model Execution): capacity planning, SLO-driven placement.

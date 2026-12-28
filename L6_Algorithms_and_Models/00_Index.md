@@ -14,7 +14,7 @@ L6 covers the **model-level algorithms and architectures** used in modern large 
 4. **State-space models and hybrids** — Mamba/Mamba-2 SSM derivation, RWKV-7, Jamba/Zamba hybrid stacks, serving tradeoffs vs transformers.
 5. **Quantization** — INT8/INT4 quantization, PTQ, GPTQ, AWQ, SmoothQuant. Per-tensor / per-channel / per-group. Quantization error bounds.
 6. **Modern quantization frontier** — FP8 (E4M3/E5M2), FP6, FP4 (E2M1), MXFP4, NVFP4, SpinQuant, calibration pipelines, Transformer Engine v2.
-7. **Frontier models 2025-2026** — survey: Llama-4, DeepSeek V3/R1, Qwen-3, Gemma-3, GPT-5/o3, Claude-4, Gemini-2.5. Key innovations per model.
+7. **Frontier models 2025–2026** — compare published checkpoint designs and dated hosted API features. The December 27, 2026 review covers Qwen4, GPT-6.3 Astra, Claude Opus 5.6, and Gemini Helium.
 
 L6 explicitly does **not** cover kernel implementations (→ L5), training infrastructure (→ L7), or serving systems (→ L8).
 
@@ -30,7 +30,7 @@ Note: Reasoning_Models has been moved to L7 (it is primarily a post-training sto
 4. [State_Space_Models_and_Hybrids](04_State_Space_Models_and_Hybrids.md) — Mamba SSM, RWKV-7, hybrid architectures.
 5. [Quantization](05_Quantization.md) — integer quantization methods: PTQ, GPTQ, AWQ, SmoothQuant, error bounds.
 6. [Modern_Quantization_Frontier](06_Modern_Quantization_Frontier.md) — FP8, FP4, NVFP4, MX formats, Transformer Engine.
-7. [Frontier_Models_2025_2026](07_Frontier_Models_2025_2026.md) — architectural survey of production models, key innovations per model.
+7. [Frontier models](07_Frontier_Models_2025_2026.md) — work through [Qwen4 block selection](07_Frontier_Models_2025_2026.md#42-qwen4-sparse-attention), hybrid state growth, and API timing.
 
 ---
 
@@ -38,13 +38,13 @@ Note: Reasoning_Models has been moved to L7 (it is primarily a post-training sto
 
 | L6 fact | Higher-layer consequence |
 |---|---|
-| MLA cuts KV cache ~30x vs MHA | DeepSeek-V3 decode is less memory-bound (L8) |
-| MoE top-k routing with EP | All-to-All communication dominates MoE training (L7) |
-| FP8 (E4M3) has 3.6% dynamic range of FP16 | Calibration is critical; bad scales -> 5%+ accuracy loss (L7, L8) |
-| RoPE enables length extrapolation via YaRN | Long-context serving becomes feasible (L8) |
-| GQA reduces KV heads 8x | Multi-query serving fits more batch in same HBM (L8) |
-| Mamba-2 has O(1) inference recurrence | Linear-time decode for SSM layers (L8) |
-| Frontier models converge on similar architectures | Standardized serving paths (L8) |
+| DeepSeek-V3 MLA uses 70,272 bytes per token at two bytes per element | Include both the latent and the positional key before accounting for sharding |
+| MoE top-k routing | Expert parallelism can require dispatch and combine traffic between ranks |
+| FP8 E4M3 has a maximum finite magnitude of 448 | Choose a scaling recipe and measure clipping on the intended distribution |
+| RoPE scaling changes positional phases | Validate retrieval at the intended context length |
+| GQA uses fewer KV heads | The raw KV ratio relative to MHA is the query-to-KV head ratio for matched widths |
+| A recurrent layer maintains state of fixed shape | Hybrid models also retain the history needed by their attention layers |
+| Qwen4 selects token groups before fine attention | Measure indexer work and KV residency alongside the selected token count |
 
 ---
 

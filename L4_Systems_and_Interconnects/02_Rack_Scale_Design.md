@@ -8,14 +8,14 @@
 
 ## 0. Why this page exists
 
-A single B300 GPU draws 1,200 W. An NVL72 rack with 72 GPUs, 9 NVSwitch ASICs, 36 Grace CPUs, and associated memory draws 120–140 kW. This is 10–15× the power density of a traditional data center rack (8–12 kW). The rack is no longer a convenient housing for servers — it is a carefully engineered system with its own power distribution, liquid cooling loops, mechanical constraints, and cabling architecture. Every design choice (48 V vs 12 V distribution, copper backplane vs optical, air vs liquid) cascades into the economics and reliability of the entire cluster.
+A DGX GB200 rack puts 72 GPUs, 36 Grace CPUs, nine switch trays and their power and cooling infrastructure in one cabinet. Trace the copper and network paths separately, then size distribution and cooling for the actual power envelope. The 120 kW rack and 1,200 W device examples below are engineering assumptions.
 
-The four invariants:
+Ask four questions before selecting a rack design.
 
-1. **48 V distribution is mandatory above ~40 kW/rack** — I²R losses at 12 V would melt copper busbars.
-2. **Direct-to-chip liquid cooling is mandatory above ~60 kW/rack** — air cooling cannot remove heat fast enough.
-3. **Copper backplane length limits topology** — NVL72's copper spine forces NVSwitch trays to the rack center, dictating the physical layout.
-4. **Rack mass and floor loading constrain density** — a fully loaded NVL72 weighs ~3,000 kg, requiring reinforced concrete floors rated at 2,500+ kg/m².
+1. What current does each distribution voltage require, and how much power is lost in the busbar?
+2. At the available airflow, what fraction of the heat must go to liquid?
+3. Can the chosen copper paths meet the link budget at their routed length?
+4. How does the loaded rack distribute its mass over the floor and support points?
 
 ---
 
@@ -43,7 +43,7 @@ $$I_{48V} = \frac{120{,}000}{48} = 2{,}500 \text{ A}$$
 
 $$P_{loss,48V} = 2{,}500^2 \times R = 6.25 \times 10^6 \times R = 625 \text{ W}$$
 
-Reduction factor: $\left(\frac{12}{48}\right)^2 = 16\times$. Losses drop from 10 kW to 625 W — a savings of 9.375 kW per rack. Across a 10,000-rack cluster: 93.75 MW saved, worth ~$82M/year at $0.10/kWh.
+For the same load and busbar resistance, the new loss is (12/48)² = 1/16 of the original. The difference is 10,000 − 625 = 9,375 W per rack. At 10,000 continuously loaded racks and $0.10/kWh, this idealized difference is 93.75 MW × 8,760 hours, worth about $82 million per year. A real comparison includes converter efficiency and the actual load profile.
 
 ```mermaid
 %%{init: {"flowchart": {"defaultRenderer": "elk", "nodeSpacing": 60, "rankSpacing": 60, "htmlLabels": false}}}%%
@@ -73,35 +73,21 @@ flowchart TB
 
 ### 1.2 Point-of-Load (PoL) Voltage Regulation
 
-At the GPU, 48 V must be stepped down to the core voltage $V_{dd} \approx 0.7$ V — a ratio of 68:1. A single B300 GPU at 1,200 W and 0.7 V draws:
+For a simplified regulator example, assume a device takes 1,200 W entirely from a 0.7 V rail. A 48 V input requires a step-down ratio of about 69 to 1. The output current is
 
 $$I_{core} = \frac{1{,}200}{0.7} \approx 1{,}714 \text{ A}$$
 
-Delivering 1,714 A requires multiphase buck converters (VRMs) placed within millimeters of the die. A typical VRM design uses 16–24 phases, each carrying ~70–100 A. The key constraint is **di/dt voltage droop**:
+First allocate the 5% voltage tolerance. A 700 mV rail has 35 mV available. If 15 mV is reserved for DC loss, a path carrying the full current needs a resistance no greater than 15 mV / 1,714 A ≈ 8.75 µΩ.
 
-$$\Delta V = L \cdot \frac{di}{dt} + R_{trace} \cdot I$$
+**Can a board trace carry the entire current step?** Suppose the load increases by 1,614 A in 10 ns. Forcing that slope through 0.5 nH would demand 0.5 × 10⁻⁹ × 1.614 × 10¹¹ = **80.7 V**. This exceeds the supply. A model that forces the load waveform through the board inductance misses local current sources.
 
-A GPU executing a kernel can ramp from idle (~100 A) to full load (~1,714 A) in ~10 ns:
-
-$$\frac{di}{dt} = \frac{1{,}614}{10 \times 10^{-9}} = 1.614 \times 10^{11} \text{ A/s}$$
-
-With PCB trace inductance $L \approx 0.5$ nH and resistance $R \approx 0.1\,m\Omega$:
-
-$$\Delta V = 0.5 \times 10^{-9} \times 1.614 \times 10^{11} + 0.1 \times 10^{-3} \times 1{,}714 = 80.7 \text{ mV} + 0.17 \text{ mV}$$
-
-The inductive term dominates: 80.7 mV of droop on a 700 mV rail is 11.5%. Modern GPUs tolerate ±5%, so decoupling capacitors (tens of mF of MLCCs) are placed on the package substrate to supply the transient current. The capacitors must provide charge for the duration of the transient (~100 ns) before the VRM can respond:
-
-$$Q = I \cdot \Delta t = 1{,}714 \times 100 \times 10^{-9} = 171 \text{ μC}$$
-
-$$C_{min} = \frac{Q}{\Delta V_{max}} = \frac{171 \times 10^{-6}}{0.05 \times 0.7} = \frac{171 \times 10^{-6}}{0.035} \approx 4.9 \text{ mF}$$
-
-This is why AI accelerator packages have massive decoupling capacitor arrays on the substrate — the interposer and package together carry ~5–10 mF of MLCCs.
+**How much charge is needed locally?** In a separate sizing example, let a constant 1,000 A deficit persist for 100 ns until the regulator responds. For 20 mV of allowable discharge, the ideal capacitance is 100 µC / 0.020 V = **5 mF**. A real design must allocate some of that margin to parasitic resistance and inductance. See the [charge balance](../L0_Silicon_and_Process/01_Silicon_For_AI.md#74-sizing-local-decoupling).
 
 ---
 
 ## 2. Thermal Engineering
 
-### 2.1 Why Air Cooling Fails Above 40 kW
+### 2.1 How much air would a rack need?
 
 Air cooling removes heat via forced convection. The heat transfer rate:
 
@@ -113,7 +99,7 @@ For a 120 kW rack with $\Delta T = 15$°C:
 
 $$\dot{V}_{air} = \frac{120{,}000}{1.2 \times 1{,}005 \times 15} \approx 6.63 \text{ m³/s} = 14{,}000 \text{ CFM}$$
 
-A typical CRAC (Computer Room Air Conditioning) unit delivers ~10,000 CFM. A single NVL72 rack needs more air than one CRAC unit can provide. With 10 racks per row, the facility needs dedicated HVAC larger than most commercial buildings. Air cooling is physically and economically infeasible.
+If the facility allows 10,000 CFM per rack at that temperature rise, the available airflow can remove only 10,000 / 14,000 ≈ 71% of the heat. Capture at least the remaining 29% through another path or increase the air budget.
 
 ### 2.2 Direct-to-Chip Liquid Cooling
 
@@ -173,15 +159,9 @@ Above 200 kW per rack, the required single-phase coolant flow depends on the all
 
 $$Q = \dot{m}_{evap} \cdot h_{fg} + \dot{m}_{total} \cdot C_p \cdot \Delta T$$
 
-For water at 1 atm: $h_{fg} \approx 2{,}260$ kJ/kg — 540× more energy per kg than a 10°C sensible heat rise ($C_p \cdot \Delta T = 4{,}184 \times 10 = 41.8$ kJ/kg).
+For water near its boiling point at 1 atm, vaporizing one kilogram takes about 2,260 kJ. Raising the temperature of one kilogram of liquid by 10 °C takes about 4.18 × 10 = 41.8 kJ. The ratio is 2,260 / 41.8 ≈ **54**.
 
-For a 200 kW rack with 90% evaporation:
-
-$$\dot{m}_{evap} = \frac{0.9 \times 200{,}000}{2{,}260 \times 10^3} \approx 0.08 \text{ kg/s}$$
-
-$$\dot{m}_{sensible} = \frac{0.1 \times 200{,}000}{4{,}184 \times 10} \approx 0.48 \text{ kg/s}$$
-
-Total flow: ~0.56 kg/s = 8.9 GPM — 5× less than single-phase at 120 kW. However, two-phase introduces engineering challenges:
+**Compare at the same 200 kW heat load.** A single-phase stream with a 10 °C rise needs 200 kJ/s ÷ 41.8 kJ/kg ≈ 4.78 kg/s. In a separate idealized loop, saturated liquid enters and 10% of the entering mass boils. Each kilogram of incoming water absorbs 0.10 × 2,260 = 226 kJ, so the required inlet flow is 200 / 226 ≈ 0.885 kg/s. About 0.0885 kg/s leaves as vapor. This is a heat balance. Sizing a two-phase loop also requires checking the following constraints.
 
 1. **Vapor quality management**: partial boiling creates two-phase flow regimes (bubbly, slug, annular) with very different heat transfer coefficients
 2. **Pressure containment**: vapor pressure increases exponentially with temperature; system must be rated for peak pressure
@@ -195,90 +175,28 @@ Common two-phase coolants: R-1234ze (low GWP refrigerant), Novec 7100 (3M dielec
 
 ### 3.1 NVIDIA GB200 NVL72
 
-The NVL72 is the reference AI rack for 2025–2026.
+Start with the [DGX GB hardware guide](https://docs.nvidia.com/dgx/dgxgb200-user-guide/hardware.html). A tray, a switch chip and a network adapter are three different things.
 
-**Compute**: 72 B200/B300 GPUs + 36 Grace CPUs (2 GPUs per Grace CPU, 18 compute trays × 2 GPUs each).
-
-**Interconnect**: 9 NVSwitch ASICs in a copper backplane spine.
+1. **Compute.** Each of 18 compute trays contains four GPUs and two Grace CPUs. That yields 72 GPUs and 36 CPUs. [NVIDIA lists 13.4 TB of GPU memory](https://www.nvidia.com/en-us/data-center/gb200-nvl72/) distributed across the rack.
+2. **Scale up.** Nine NVLink switch trays each contain two 72-port switches. Count 9 × 2 × 72 = 1,296 switch ports. The other side of the copper connections has [72 GPUs × 18 links](../L3_Microarchitecture/04_Blackwell_Architecture.md#61-nvlink-5-signaling-and-lane-architecture), also 1,296.
+3. **Scale out.** Each compute tray has four single-port 400 Gb/s ConnectX-7 adapters on the cluster network. Across 18 trays the 72 ports can inject at most 28.8 Tb/s = 3.6 TB/s in one direction before overhead. The DGX GB300 configuration uses four 800 Gb/s ConnectX-8 adapters per tray, doubling that ceiling.
 
 ```mermaid
-%%{init: {"flowchart": {"defaultRenderer": "elk", "nodeSpacing": 60, "rankSpacing": 60, "htmlLabels": false}}}%%
-flowchart TB
-    subgraph NVL72["NVL72 Rack (side view)"]
-        direction TB
-        subgraph Upper["Upper GPU Trays (0-3)"]
-            UT0["Tray 0: 2× B300 + 1× Grace"]:::tray
-            UT1["Tray 1: 2× B300 + 1× Grace"]:::tray
-            UT2["Tray 2: 2× B300 + 1× Grace"]:::tray
-            UT3["Tray 3: 2× B300 + 1× Grace"]:::tray
-        end
-        subgraph Spine["NVSwitch Spine (center)"]
-            NS0["NVSwitch 0-4"]:::nvs
-            NS1["NVSwitch 5-8"]:::nvs
-        end
-        subgraph Lower["Lower GPU Trays (4-7)"]
-            LT0["Tray 4: 2× B300 + 1× Grace"]:::tray
-            LT1["Tray 5: 2× B300 + 1× Grace"]:::tray
-            LT2["Tray 6: 2× B300 + 1× Grace"]:::tray
-            LT3["Tray 7: 2× B300 + 1× Grace"]:::tray
-        end
+flowchart LR
+    subgraph Rack["DGX GB200 rack"]
+        G["Source GPU"] <--> S["NVLink switch trays"]
+        S <--> L["Local peer GPU"]
+        G <--> C["Compute tray ConnectX-7"]
     end
-    Upper -->|"Cu backplane ≤ 1m"| Spine
-    Spine -->|"Cu backplane ≤ 1m"| Lower
-    classDef tray fill:#fde68a,stroke:#b45309,color:#000
-    classDef nvs fill:#bae6fd,stroke:#0369a1,color:#000
+    C <--> F["Cluster switches"]
+    F <--> P["Remote rack NIC and GPU"]
 ```
 
-**Key numbers**:
-- Total GPU compute (FP4): $72 \times 4.5 = 324$ PFLOP/s
-- Total GPU HBM3e on GB200 NVL72: 13.4 TB for the rack, per the [NVIDIA rack specification](https://www.nvidia.com/en-us/data-center/gb200-nvl72/). Use the per-system spec when estimating model residency.
-- Total NVLink BW: 129.6 TB/s (non-blocking)
-- TDP: ~120–140 kW (depending on B200 vs B300 mix)
-- Power: 48 V distribution, ~10 PSUs × 15 kW
-- Cooling: D2C liquid, ~45 GPM
-- Mass: ~3,000 kg fully loaded
-- Network uplinks: 9 × NDR400 (3.6 Tb/s per NVSwitch × 9 = 32.4 Tb/s total scale-out BW)
+### 3.2 Scale-up and scale-out
 
-### 3.2 NVIDIA NVL36x2 — Split-Rack Alternative
+Suppose one GPU sends 900 MB to one peer. A [1.8 TB/s bidirectional NVLink rating](https://www.nvidia.com/en-us/data-center/nvlink/) corresponds to at most 900 GB/s one way on symmetric links. Even with perfect striping, 0.9 GB / 900 GB/s = **1 ms**. Put the peer in another rack and assume just one 400 Gb/s NIC at the sender. Serialization alone now takes 0.9 GB / 50 GB/s = **18 ms**. Sharding the transfer across several NICs changes the bound only if the source, destination and intervening switches can exploit those paths.
 
-NVL36x2 is an alternative deployment configuration that splits the 72-GPU NVLink domain into two independent 36-GPU half-racks. It targets customers whose facilities cannot support a full 120 kW single-rack deployment.
-
-**Architecture:**
-
-- Each half-rack contains 36 GPUs, 18 Grace CPUs, and its own NVSwitch tray (9 NVSwitch ASICs per half).
-- The two halves are connected via extended NVLink cables routed through the NVSwitch ASICs, maintaining a single 72-GPU NVLink domain.
-- Each half-rack draws ~60–70 kW — within reach of facilities provisioned for 40–80 kW/rack.
-
-**Tradeoffs vs. full NVL72:**
-
-| Property | NVL72 (full rack) | NVL36x2 (split rack) |
-|---|---|---|
-| GPUs | 72 in one cabinet | 72 across two cabinets |
-| NVSwitch location | Single spine (9 ASICs) | Two spines (9 + 9 ASICs) |
-| Intra-half NVLink latency | ~1× baseline | ~1× baseline |
-| Cross-half NVLink latency | N/A (all local) | ~2× intra-half (extended cables) |
-| Per-rack TDP | ~120–140 kW | ~60–70 kW per half |
-| Cooling per rack | D2C liquid (45 GPM) | D2C liquid (~22 GPM per half) |
-| Floor loading | ~3,000 kg / ~4,167 kg/m² | ~1,500 kg per half — more manageable |
-| Mechanical flexibility | Requires reinforced floor, 120 kW feed | Two standard 60 kW positions |
-
-**Key implications:**
-
-- **Cross-half latency**: traffic that crosses from one half to the other experiences roughly 2× the within-half latency due to longer cable runs and an additional hop through the NVSwitch fabric. For tensor-parallel workloads where every GPU communicates every step, full NVL72 remains preferred.
-- **Power and cooling flexibility**: each half-rack requires only ~60 kW, making deployment feasible in facilities provisioned for 40–80 kW/rack — a much larger addressable market than the 120 kW tier.
-- **Mechanical**: each half-rack weighs ~1,500 kg, reducing floor-loading requirements from >4,000 kg/m² to ~2,000 kg/m² — within standard reinforced concrete ratings without custom pedestals.
-
-**When to choose NVL36x2 over NVL72:**
-
-- The facility cannot provision a 120 kW power feed or reinforced floor for a single cabinet.
-- The workload uses tensor parallelism ≤ 36 (e.g., TP=8 with pipeline parallelism across halves), minimizing cross-half traffic.
-- Deployment agility matters more than peak TP performance.
-
-**When to stay with full NVL72:**
-
-- Maximum tensor-parallel performance is required (TP > 36, or all-reduce patterns that span all 72 GPUs).
-- The facility can support 120+ kW per rack and reinforced floor loading.
-- Lowest-latency all-reduce is a hard requirement.
+For an expert-parallel job, log bytes that stay on the GPU, bytes sent within the rack and bytes crossing rack boundaries. Moving a hot expert can cut the slowest transfer even when the total number of dispatched tokens stays constant.
 
 ### 3.3 NVIDIA Groq 3 LPX
 
@@ -286,7 +204,7 @@ LPX connects 256 LPUs with 128 GB aggregate SRAM. NVIDIA specifies 40 PB/s **ins
 
 ### 3.4 NVIDIA Vera Rubin NVL72
 
-Eighteen compute trays each hold four GPUs and two Vera CPUs. NVLink switches connect the 72 GPUs. Scale-out NICs connect racks. A design using eight such racks has 576 GPUs across eight local domains. Cross-rack expert exchanges include a scale-out hop. [NVIDIA topology](https://developer.nvidia.com/blog/inside-the-nvidia-rubin-platform-six-new-chips-one-ai-supercomputer/)
+Eighteen trays with four GPUs and two Vera CPUs apiece yield 72 GPUs and 36 CPUs. [NVIDIA’s Vera Rubin NVL72 specifications](https://www.nvidia.com/en-us/data-center/vera-rubin-nvl72/) list 19.2 TB/s of local HBM4 bandwidth and 3 TB/s of bidirectional NVLink per GPU. At rack scope 72 × 3 = 216 TB/s summed over endpoints. To place experts across eight racks (576 GPUs), account separately for the NICs and network between the eight scale-up domains.
 
 ```mermaid
 flowchart LR
@@ -310,18 +228,11 @@ Ironwood (TPU7x) connects up to 9,216 chips in a pod. A 4×4×4 cube has 64 chip
 
 **Worked topology example.** An 8×8×8 slice contains 512 chips or eight cubes. For a chip inside that slice, there are two links along each axis. The two X-axis links sum to 400 GB/s bidirectional, and all six sum to 1,200 GB/s bidirectional per chip. A collective can attain a different rate because its mapping and traffic pattern determine how many of those links it can use at once. [Google Cloud TPU7x topology](https://docs.cloud.google.com/tpu/docs/tpu7x#supported-configurations)
 
-### 3.7 Cerebras CS-3 + MemoryX + SwarmX
+### 3.7 Cerebras wafer placement
 
-Cerebras takes a fundamentally different approach: one wafer-scale engine (WSE-3) per system:
+In [weight-streamed training](../L3_Microarchitecture/09_Specialty_Accelerators.md#12-training-with-weight-streaming), parameters arrive from MemoryX and SwarmX distributes them across systems. The wafers process different examples. In [resident inference](../L3_Microarchitecture/09_Specialty_Accelerators.md#13-inference-with-layers-resident-in-sram), layers and state occupy distributed SRAM. Activations travel between placements.
 
-- **WSE-3**: 4 trillion transistors, 900,000 AI-optimized cores, 44 GB on-chip SRAM
-- **MemoryX**: external DRAM pool (up to 1.2 TB) connected via high-BW links
-- **SwarmX**: multi-system interconnect for training across multiple CS-3 units
-- **On-die BW**: 21 PB/s (unmatched by any GPU)
-- **TDP**: ~15 kW per CS-3 system (not rack — a single desktop-sized unit)
-- **Scaling**: SwarmX connects up to 2,048 CS-3 units = ~1.8 billion cores
-
-The Cerebras approach eliminates the traditional memory wall by placing all parameters in on-chip SRAM during compute, streaming weights from MemoryX as needed.
+The difference matters when sizing a rack. A CS-4 has three 44 GB WSE-3T wafers. Assign 36 GB of weights per wafer and 8 GB per wafer remains before workspace. A single stage needing 9 GB of KV cannot borrow idle local memory from another wafer without changing placement or moving data. [CS-4 configuration](../L3_Microarchitecture/09_Specialty_Accelerators.md#14-what-changed-with-cs-4)
 
 ### 3.8 Rack resources and measurement boundaries
 
@@ -351,14 +262,7 @@ This exceeds even reinforced concrete ratings. The solution: spread the load wit
 
 ### 4.2 Cabling Density
 
-NVL72 uses a copper backplane for NVLink, avoiding external cabling within the rack. However, scale-out cabling is significant:
-
-- Each NVSwitch has 4 NDR400 uplinks (200 Gb/s per direction × 4 = 800 Gb/s per NVSwitch)
-- 9 NVSwitches × 4 = 36 NDR400 cables exiting the rack
-- Each NDR400 cable is a bundle of 8× 50G SerDes pairs in a QSFP-DD form factor
-- Cable diameter: ~6 mm per cable, 36 cables = ~2,000 mm² of cable cross-section
-
-At 36 cables per rack and 100 racks per cluster: 3,600 NDR cables to manage. Cable routing and bending radius (minimum ~40 mm for NDR) becomes a significant physical planning exercise.
+Count the cables leaving the cabinet separately from the internal NVLink copper backplane. In 100 DGX GB200 racks, 100 × 18 compute trays × 4 cluster ports gives **7,200 network endpoints**. With one cable per endpoint, that is 7,200 server-to-switch cables. Breakout assemblies can group endpoints at a switch. Add switch-to-switch, storage and management cabling from the actual port map, then check bend radius and service clearances for each cable type.
 
 ### 4.3 Acoustics
 
@@ -371,9 +275,9 @@ Air-cooled AI servers produce 80–90 dBA at 1 m. A row of 10 racks exceeds 100 
 ```mermaid
 %%{init: {"flowchart": {"defaultRenderer": "elk", "nodeSpacing": 60, "rankSpacing": 60, "htmlLabels": false}}}%%
 flowchart TD
-    A["B300 TDP = 1,200 W"] --> B["72 GPUs = ~120 kW/rack"]
-    B --> C["Air cooling infeasible (>40 kW limit)"]
-    C --> D["D2C liquid cooling mandatory"]
+    A["72 devices at 1,200 W = 86.4 kW"] --> B["Add 33.6 kW for other loads = 120 kW"]
+    B --> C["About 14,000 CFM for a 15 °C air rise"]
+    C --> D["Compare liquid cooling at a 10 °C water rise"]
     D --> E["45 GPM coolant flow + CDU + dry coolers"]
 
     F["224G PAM4 Nyquist = 56 GHz"] --> G["Cu trace ≤ 1 m"]
@@ -387,7 +291,7 @@ flowchart TD
     N["Rack mass = 3,000 kg"] --> O["Floor loading > 4,000 kg/m²"]
     O --> P["Reinforced concrete or structural steel"]
 
-    Q["36 NDR uplinks per rack"] --> R["3,600 cables per 100-rack cluster"]
+    Q["72 DGX GB200 cluster ports per rack"] --> R["7,200 endpoints for 100 racks"]
     R --> S["Cable management = major planning exercise"]
 
     T["72 Rubin GPUs per rack"] --> U["NVLink 6 scale-up"]
@@ -401,27 +305,27 @@ flowchart TD
 
 | Quantity | Value | Why it matters |
 |---|---|---|
-| NVL72 TDP | ~120–140 kW | 10–15× traditional rack; liquid cooling mandatory |
-| NVL72 GPU count | 72 B200/B300 | Largest NVLink domain; TP ≤ 72 without leaving rack |
+| Illustrative rack power | 120 kW | Input to the cooling and distribution examples |
+| GB200 NVL72 GPU count | 72 | 18 compute trays × 4 GPUs |
 | GB200 NVL72 total GPU HBM | 13.4 TB HBM3e | Must shard weights and working state to fit per-GPU limits |
-| NVL72 NVLink aggregate | 129.6 TB/s | Strictly non-blocking by design |
-| NVL72 NVSwitch count | 9 × 144-port ASICs | Copper backplane spine in rack center |
+| GB200 NVL72 NVLink aggregate | 129.6 TB/s | Sum of bidirectional GPU endpoint ratings |
+| DGX GB200 NVSwitch count | 9 trays × 2 chips × 72 ports | 1,296 switch ports |
 | 48V vs 12V I²R loss | 16× reduction | 10 kW busbar loss → 625 W at 48V |
 | GPU core current | ~1,714 A at 0.7 V | Requires VRM within mm of die |
-| Decoupling capacitance needed | ~5–10 mF on package | di/dt transient: 0→1,714 A in ~10 ns |
+| Ideal decoupling example | 5 mF | 1,000 A deficit for 100 ns and 20 mV discharge |
 | D2C coolant flow (120 kW) | ~45 GPM | Water at ΔT=10°C; ~2.87 kg/s |
-| Air cooling limit | ~40 kW/rack | 14,000 CFM needed for 120 kW — impractical |
-| Two-phase h_fg (water) | 2,260 kJ/kg | 540× more than sensible heat (C_p·ΔT = 41.8 kJ/kg) |
+| Airflow for 120 kW | ~14,000 CFM | assumes a 15 °C air temperature rise |
+| Two-phase h_fg (water) | 2,260 kJ/kg | 54× the sensible heat (C_p·ΔT = 41.8 kJ/kg) |
 | NVL72 mass | ~3,000 kg | Floor loading ~4,167 kg/m² — needs reinforcement |
-| NVL72 scale-out links | 36 NDR400 cables | 9 NVSwitches × 4 uplinks each |
+| DGX GB200 scale-out links | 72 × 400 Gb/s | 4 ConnectX-7 ports per compute tray |
 | Helios UALoE domain | 72 GPUs | single-rack scale-up |
 | Groq 3 LPX rack | 256 LPUs, 315 PFLOPS FP8 | 128 GB SRAM, 40 PB/s aggregate on-chip SRAM bandwidth |
 | Rubin GPU HBM4 | 288 GB | a 175B model needs 350 GB for two-byte weights alone |
 | Vera Rubin NVL72 aggregate HBM | 20.736 TB | 72 × 288 GB distributed |
-| Vera Rubin NVL72 NVFP4 inference peak | 3,600 PFLOPS | 72 × 50 PFLOPS |
-| Rubin Ultra TDP (projected) | ~1,800 W | Approaches D2C liquid cooling practical limit |
+| Vera Rubin NVL72 sparse NVFP4 inference peak | 3,600 PFLOPS | 72 × 50 PFLOPS |
+| Vera Rubin NVL72 NVLink aggregate | 216 TB/s | 72 × 3 TB/s bidirectional per GPU |
 | TPU v7 pod size | 9,216 chips | 144 cubes of 64 chips |
-| Cerebras WSE-3 on-die BW | 21 PB/s | Inverts the roofline; compute-bound on almost everything |
+| Cerebras WSE-3 on-die BW | 21 PB/s | Aggregate local SRAM reads, separate from off-wafer traffic |
 | Dry cooler capacity | ~500 kW per unit | 24 units for 12 MW cluster (100 NVL72s) |
 | Coolant supply temperature | ~35°C (inlet) | Limited by HBM thermal limit of 95°C |
 
@@ -435,9 +339,9 @@ flowchart TD
 - JEDEC, *Thermal Measurement Methodology for Semiconductor Devices*, JESD51, 2023.
 
 **Recent**
-- NVIDIA, *GB200 NVL72 Rack Architecture White Paper*, GTC 2025.
+- NVIDIA, [DGX GB rack hardware](https://docs.nvidia.com/dgx/dgxgb200-user-guide/hardware.html) and [GB200 NVL72 specifications](https://www.nvidia.com/en-us/data-center/gb200-nvl72/).
 - AMD, *Helios Rack Architecture Overview*, Financial Analyst Day 2025.
-- Google, "TPU v7 System Design," *ISCA 2026* (projected).
+- Google Cloud, [TPU7x topology and supported configurations](https://docs.cloud.google.com/tpu/docs/tpu7x).
 - Cerebras, *CS-3 System Architecture Guide*, 2025.
 - Microsoft, "Lessons from Building Large-Scale AI Infrastructure," *ISCA 2025*.
 

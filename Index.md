@@ -19,6 +19,25 @@ Begin with [what the KV cache stores](L8_Inference_and_Serving/01_KV_Cache.md) a
 5. [TurboQuant](L6_Algorithms_and_Models/06_Modern_Quantization_Frontier.md#101-turboquant-for-kv-cache) · Quantize one key by hand, estimate its dot-product error, and calculate a vLLM cache slot's actual byte count.
 6. [DistServe](L8_Inference_and_Serving/10_Disaggregated_Serving_2025.md#12-distserve-placement-for-goodput) · Size prefill and decode pools at a latency target, then place matching pipeline stages to keep KV transfers on local links.
 
+## December 2026 research updates
+
+Reviewed December 27. Each link starts at a method or example. The chapters distinguish results from papers, specifications from vendors, and features available in a particular release. The numerical exercises use their own inputs so you can change one assumption at a time.
+
+| Question to work through | Where to start |
+|---|---|
+| What did a high-NA lithography experiment actually demonstrate? | [Curved tracks at IEDM](L0_Silicon_and_Process/01_Silicon_For_AI.md#44-curved-metal-tracks-at-iedm-2026) |
+| How do pins and signaling rates translate into bandwidth? | [HBM4E production and samples](L1_Packaging_and_Memory/02_HBM_Deep_Dive.md#9-hbm4-and-hbm4e-in-production) · [UCIe 4.0](L1_Packaging_and_Memory/01_Advanced_Packaging.md#71-ucie-universal-chiplet-interconnect-express) |
+| When does faster memory help decode, and what changes across a rack? | [Trainium3SR preview](L3_Microarchitecture/08_Cloud_ASICs.md#11-generation-map) · [Atlas 950 and 960E](L3_Microarchitecture/07_Huawei_Ascend.md#6-atlas-950-and-960e) · [Ultra Ethernet](L4_Systems_and_Interconnects/01_Networking_and_Interconnect.md#43-ultra-ethernet-and-packet-spraying) |
+| What does a kernel do at an incomplete tile? | [Triton 3.9 boundary case](L5_Kernels_and_Programming/04_Triton_and_Kernels.md#22-walk-the-edge-of-a-matrix) · [CUTLASS 4.9 gated epilogue](L5_Kernels_and_Programming/06_Cutting_Edge_Kernels.md#41-follow-a-gated-epilogue) |
+| How much startup work can move out of a request? | [PyTorch 2.16 precompilation](L5_Kernels_and_Programming/07_ML_Compilers.md#25-precompiling-a-serving-path-in-pytorch-216) |
+| Which old tokens will a sparse layer read? | [Qwen4’s indexer](L6_Algorithms_and_Models/07_Frontier_Models_2025_2026.md#42-qwen4-sparse-attention) · [NSA’s shared block choice](L8_Inference_and_Serving/06_Long_Context_Engineering.md#52-select-blocks-with-a-shared-kv-head) |
+| Which training work can be shared or moved? | [Temporary expert replicas in MoonEP](L7_Training_Stack/01_Parallelism_Strategies.md#45-temporary-expert-replicas-with-moonep) · [Packing rollout trees in AsyncGRPO](L7_Training_Stack/05_Modern_Post_Training.md#91-tree-packing-for-asyncgrpo) |
+| When is drafting worth the cost? | [Coda’s host traffic per token](L8_Inference_and_Serving/01_KV_Cache.md#68-coda-and-the-cost-of-one-verification) · [Experts touched during verification](L8_Inference_and_Serving/04_Speculative_Decoding.md#76-how-many-experts-does-verification-touch) · [Fitting a drafter during a request](L8_Inference_and_Serving/04_Speculative_Decoding.md#77-a-drafter-fitted-during-the-request) |
+| How does a vision model point at a location? | [Molmo 3’s coarse-to-fine prediction](L8_Inference_and_Serving/07_Multimodal_Inference.md#72-how-molmo-3-points) · [Which implementation supports grounding?](L8_Inference_and_Serving/07_Multimodal_Inference.md#85-which-molmo-3-path-supports-grounding) |
+| What does the serving engine actually support? | [Release comparison](L8_Inference_and_Serving/08_Inference_Frameworks.md#release-snapshot-for-2026-12-27) · [vLLM 0.36 mixed caches](L8_Inference_and_Serving/09_vLLM_Internals.md#57-precision-by-layer-type-in-v0360) · [SGLang 1.0.1 layer loops](L8_Inference_and_Serving/08_Inference_Frameworks.md#54-training-free-layer-loops-in-sglang-101) |
+| Why can equal prompt traffic require different replica counts? | [Diagnose a prefix miss](L8_Inference_and_Serving/11_Agentic_Inference.md#24-diagnose-a-miss-before-adding-memory) · [Count uncached work](L8_Inference_and_Serving/10_Disaggregated_Serving_2025.md#how-many-prefill-pods-do-we-need) · [Kubernetes 1.38 resource claims](L8_Inference_and_Serving/13_Kubernetes_and_Orchestration.md#15-dra-in-kubernetes-138) |
+| Why can the stream pause even when average time per token looks good? | [Find the last unhidden KV copy](L8_Inference_and_Serving/05_Prefill_Decode_Disaggregation.md#11-slo-accounting-with-transfer-overhead) · [Reconstruct a stream with bundled tokens](L8_Inference_and_Serving/14_Observability_and_Debugging.md#14-worked-example-with-bundled-tokens) |
+
 ## November 2026 research updates
 
 | Question | Read the evidence |
@@ -66,9 +85,9 @@ Three layers of preparation are interwoven:
 11. [Blackwell Architecture](L3_Microarchitecture/04_Blackwell_Architecture.md) — B100/B200/B300, NVLink 5, tensor memory, FP4 hardware and the transition to Rubin NVL72.
 12. [AMD Instinct](L3_Microarchitecture/05_AMD_Instinct.md) — CDNA 3/4/Next, MI300/MI350/MI400 "Altair" (432 GB HBM4, TSMC N2), Helios rack architecture, UALink, Infinity Fabric, ROCm 7 compute model, ROCm kernel optimization.
 13. [Google TPU](L3_Microarchitecture/06_Google_TPU.md) — TPU v4/v5p/v5e/v6e Trillium/v7 Ironwood, TPU 8t/8i split (Apr 2026: training vs inference silicon, 384 MB SRAM on 8i), MXU systolic array, bfloat16, ICI 3D torus, pod-scale architecture (9,216-chip Ironwood, 9,600-chip 8t superpod).
-14. [Huawei Ascend](L3_Microarchitecture/07_Huawei_Ascend.md) — Da Vinci architecture, Ascend 910B/910C/910D, CANN stack, cluster topology (CM-384).
-15. [Cloud ASICs](L3_Microarchitecture/08_Cloud_ASICs.md) — AWS Inferentia/Trainium2/Trainium3, Azure Maia, Meta MTIA v2 and MTIA 300, Intel Gaudi, in-house accelerators.
-16. [Specialty Accelerators](L3_Microarchitecture/09_Specialty_Accelerators.md) — Cerebras WSE-3 (IPO May 2026), Groq LPU / LPU II, Tenstorrent Blackhole, edge AI accelerators, FPGA AI acceleration, RAS for AI accelerators.
+14. [Huawei Ascend](L3_Microarchitecture/07_Huawei_Ascend.md) — Ascend 910C, CloudMatrix384, UnifiedBus, CANN and Atlas supernodes.
+15. [Cloud ASICs](L3_Microarchitecture/08_Cloud_ASICs.md) — AWS Trainium and Trainium3SR, Azure Maia, Meta MTIA and Intel Gaudi.
+16. [Specialty Accelerators](L3_Microarchitecture/09_Specialty_Accelerators.md) — Cerebras WSE-3 (IPO May 2026), Groq LPU and LPX, Tenstorrent Blackhole, edge AI accelerators, FPGA AI acceleration, RAS for AI accelerators.
 17. [Accelerator Landscape 2026](L3_Microarchitecture/10_Accelerator_Landscape_2026.md) — comparative survey of 12+ vendor families, Rubin NVL72 and MLPerf Training v6.1, MI455X Altair, TPU 8tx/8i Max, Groq 3 LPX, performance/TCO benchmarks, roofline ridge-point comparison, roadmap outlook.
 
 ## L4 — Systems and Interconnects
@@ -82,10 +101,10 @@ Three layers of preparation are interwoven:
 21. [CUDA Programming](L5_Kernels_and_Programming/01_CUDA_Programming.md) — thread/block/warp hierarchy, memory model, streams, synchronization, Hopper Threadblock Clusters, DSMEM, end-to-end examples.
 22. [CUDA Optimization](L5_Kernels_and_Programming/02_CUDA_Optimization.md) — the generic optimization ladder: coalescing, shared-memory tiling, bank conflicts, occupancy, vectorization/ILP, launch overhead, Nsight profiling, reduction case study.
 23. [Tensor Core Programming](L5_Kernels_and_Programming/03_Tensor_Core_Programming.md) — WMMA, Hopper WGMMA and Blackwell tcgen05 MMA, FP8 tensor-core programming, 2:4 structured sparsity, TMEM (Blackwell), cp.async/TMA, mbarrier, double buffering, warp specialization, cluster optimizations.
-24. [Triton and Kernels](L5_Kernels_and_Programming/04_Triton_and_Kernels.md) — OpenAI Triton 3.6.0 DSL, tiling, autotuning, writing a matmul, writing FlashAttention, CUTLASS/CuTe overview.
+24. [Triton and Kernels](L5_Kernels_and_Programming/04_Triton_and_Kernels.md) — Triton 3.9, masked loads, tensor descriptors, autotuning and matmul.
 25. [FlashAttention Deep Dive](L5_Kernels_and_Programming/05_FlashAttention_Deep_Dive.md) — v1/v2/v3/v4 algorithm walkthrough with tile math and pseudocode; FlashAttention-4 beta for Blackwell and MLA.
-26. [Cutting-Edge Kernels](L5_Kernels_and_Programming/06_Cutting_Edge_Kernels.md) — CUTLASS 3.x, CuTe, FlashInfer, DeepEP, TileLang, ThunderKittens, Liger Kernel v0.7.0, BitNet/bitnet.cpp 1-bit kernels; Hopper/Blackwell tile programming.
-27. [ML Compilers](L5_Kernels_and_Programming/07_ML_Compilers.md) — torch.compile internals (Dynamo/AOTAutograd/Inductor), guards and graph breaks, CUDA Graphs, XLA/GSPMD, MLIR ecosystem, TensorRT-LLM, autotuning, compilers in vLLM/SGLang, fusion roofline math.
+26. [Cutting-Edge Kernels](L5_Kernels_and_Programming/06_Cutting_Edge_Kernels.md) — CUTLASS 4.9, CuTe DSL, FlashInfer, DeepEP and Liger Kernel.
+27. [ML Compilers](L5_Kernels_and_Programming/07_ML_Compilers.md) — PyTorch 2.16 precompilation, guards, graph breaks, CUDA Graphs, XLA and MLIR.
 
 ## L6 — Algorithms and Models
 
@@ -95,33 +114,33 @@ Three layers of preparation are interwoven:
 31. [State Space Models and Hybrids](L6_Algorithms_and_Models/04_State_Space_Models_and_Hybrids.md) — Mamba-2, RWKV-7, Jamba, Zamba, hybrid SSM-Transformer stacks; serving engineering.
 32. [Quantization](L6_Algorithms_and_Models/05_Quantization.md) — FP16/BF16/FP8/FP4/INT8/INT4, GPTQ, AWQ, SmoothQuant, KV cache quantization, error bounds.
 33. [Modern Quantization Frontier](L6_Algorithms_and_Models/06_Modern_Quantization_Frontier.md) — MXFP4, NVFP4, NVFP4 KV cache, FP6, FP4 inference and training, TurboQuant vector quantization, online MXFP8, SpinQuant, ARCQuant and 2FP4, Transformer Engine v2.
-34. [Frontier Models 2025–2026](L6_Algorithms_and_Models/07_Frontier_Models_2025_2026.md) — DeepSeek V4 Pro, Llama-4 (Scout/Maverick/Muse Spark), Qwen 3/3.5/3.6, Gemma-4, GPT-5/5.5, Claude Opus 4.7, Gemini 3/3.1 Pro, Mistral Medium 3.5/Small 4/Magistral, Kimi K2.6/K3/K3.1 Pro, GLM-5.1; MLA, MTP, MoE as standard.
+34. [Frontier Models 2025–2026](L6_Algorithms_and_Models/07_Frontier_Models_2025_2026.md) — DeepSeek, Qwen4, Kimi and other open checkpoints, with separate coverage of disclosed product behavior.
 
 ## L7 — Training Stack
 
-35. [Parallelism Strategies](L7_Training_Stack/01_Parallelism_Strategies.md) — DP, TP, PP, EP, CP, SP, hybrid/3D/5D, context parallelism (PyTorch native), ring attention production, HybridEP, MTP, LatentMoE, communication-volume math.
+35. [Parallelism Strategies](L7_Training_Stack/01_Parallelism_Strategies.md) — DP, TP, PP, EP, CP, SP, hybrid layouts, MoonEP temporary replicas and communication volume.
 36. [Collectives and NCCL](L7_Training_Stack/02_Collectives_and_NCCL.md) — AllReduce algorithms (ring, tree, recursive halving-doubling), NCCL internals, SHARP, bandwidth modeling.
-37. [Distributed Training](L7_Training_Stack/03_Distributed_Training.md) — FSDP2 compile redesign, ZeRO-1/2/3, async checkpointing, fault tolerance, elastic training, DeepSpeed v0.15, Megatron Core 0.15–0.17, MoE-specific training issues.
+37. [Distributed Training](L7_Training_Stack/03_Distributed_Training.md) — FSDP2, ZeRO, checkpointing, fault tolerance, elasticity and MoE training.
 38. [Training Optimization](L7_Training_Stack/04_Training_Optimization.md) — mixed precision (AMP), activation checkpointing, gradient accumulation, Transformer Engine, GRPO production deployment, synthetic data distillation.
-39. [Modern Post-Training](L7_Training_Stack/05_Modern_Post_Training.md) — DPO/IPO/KTO/SimPO/ORPO, GRPO production, online RL infra, distillation from reasoning teachers.
-40. [Reasoning Models](L7_Training_Stack/06_Reasoning_Models.md) — o1/o3/o4-mini/R1/Qwen-3 thinking architecture, long-CoT RL, test-time compute scaling, thinking budgets.
+39. [Modern Post-Training](L7_Training_Stack/05_Modern_Post_Training.md) — Preference optimization, GRPO, AsyncGRPO tree packing and distillation.
+40. [Reasoning Models](L7_Training_Stack/06_Reasoning_Models.md) — Reasoning budgets, long outputs, reinforcement learning and inference-time scaling.
 
 ## L8 — Inference and Serving
 
-41. [KV Cache](L8_Inference_and_Serving/01_KV_Cache.md) — layout, memory math, PagedAttention, prefix caching, radix tree, offloading, KV cache quantization, NIXL/Mooncake transfer.
+41. [KV Cache](L8_Inference_and_Serving/01_KV_Cache.md) — PagedAttention, prefix caching, byte accounting, offload and Coda.
 42. [Modern KV Compression](L8_Inference_and_Serving/02_Modern_KV_Compression.md) — StreamingLLM, H2O, KIVI, SnapKV, Quest, MLA, NVFP4 KV cache.
 43. [Batching and Scheduling](L8_Inference_and_Serving/03_Batching_and_Scheduling.md) — continuous batching, chunked prefill, admission control, preemption.
-44. [Speculative Decoding](L8_Inference_and_Serving/04_Speculative_Decoding.md) — exact verification, early exit, Medusa, EAGLE through EAGLE-3, DFlash block diffusion, suffix automaton drafting, adaptive speculation, and Gemma 4 assistants.
+44. [Speculative Decoding](L8_Inference_and_Serving/04_Speculative_Decoding.md) — Exact verification, Medusa, EAGLE, DFlash, suffix drafting, MoE verification and JIT-SD.
 45. [Prefill-Decode Disaggregation](L8_Inference_and_Serving/05_Prefill_Decode_Disaggregation.md) — motivation, architecture, transfer mechanics, NIXL transport, attention-FFN disaggregation, real benchmarks.
-46. [Long Context Engineering](L8_Inference_and_Serving/06_Long_Context_Engineering.md) — YaRN, LongRoPE, iRoPE, NSA, MoBA, ring attention (production), 1M–10M context.
-47. [Multimodal Inference](L8_Inference_and_Serving/07_Multimodal_Inference.md) — VLMs (Qwen-VL, InternVL, Llama-4 early-fusion), audio, video gen, unified models, multimodal E/P/D disaggregation.
-48. [Inference Frameworks](L8_Inference_and_Serving/08_Inference_Frameworks.md) — vLLM v0.21.0, SGLang v0.5.12, TensorRT-LLM v1.3.0, NVIDIA Dynamo 1.0 (replaced Triton Inference Server), llm-d CNCF Sandbox, TGI archived (March 2026), BitNet/bitnet.cpp — feature-by-feature comparison.
-49. [vLLM Internals](L8_Inference_and_Serving/09_vLLM_Internals.md) — V1 engine architecture, compiler-style IR layer, scheduler, V2 ModelRunner, block manager, APC, TurboQuant packed KV presets, bi-directional disaggregated KV transfers, NIXL/MooncakeStoreConnector, thinking budgets, attention backend selection.
-50. [Disaggregated Serving 2025](L8_Inference_and_Serving/10_Disaggregated_Serving_2025.md) — Mooncake, DistServe, Splitwise, Sarathi-Serve; NVIDIA Dynamo 1.0 disaggregation, llm-d; multimodal E/P/D disaggregation, bi-directional KV transfer, MooncakeStoreConnector, NIXL, attention-FFN disaggregation, quantized KV handoff, and cluster KV pools.
-51. [Agentic Inference](L8_Inference_and_Serving/11_Agentic_Inference.md) — serving tool-calling/multi-turn workloads, prefix-cache economics, cache-aware routing, KV offload tiers, compressed-FSM structured output, session scheduling, task-level SLOs, TPU 8i / Rubin CPX rationale.
-52. [GPU Multi-Tenancy](L8_Inference_and_Serving/12_GPU_Multitenancy.md) — MIG/MPS/time-slicing/green contexts, isolation properties, interference math, K8s DRA and fractional GPUs, multi-model packing economics, confidential computing.
-53. [Kubernetes and Orchestration](L8_Inference_and_Serving/13_Kubernetes_and_Orchestration.md) — GPU operator, device plugin, MIG, topology-aware scheduling, HPA/KEDA, OME/llm-d.
-54. [Observability and Debugging](L8_Inference_and_Serving/14_Observability_and_Debugging.md) — TTFT/ITL/TPOT metrics, DCGM, Nsight, debugging flow for common pathologies.
+46. [Long Context Engineering](L8_Inference_and_Serving/06_Long_Context_Engineering.md) — YaRN, LongRoPE, iRoPE, NSA, MoBA, ring attention and full versus local cache accounting.
+47. [Multimodal Inference](L8_Inference_and_Serving/07_Multimodal_Inference.md) — Qwen2-VL patches, Janus-Pro, Molmo 3, audio, video and encoder scheduling.
+48. [Inference Frameworks](L8_Inference_and_Serving/08_Inference_Frameworks.md) — vLLM 0.36, SGLang 1.0.1, TensorRT-LLM 1.3, NVIDIA Dynamo 1.8 and llm-d 1.1.
+49. [vLLM Internals](L8_Inference_and_Serving/09_vLLM_Internals.md) — Engine scheduling, block management, prefix caching, TurboQuant and per-layer KV precision.
+50. [Disaggregated Serving 2025](L8_Inference_and_Serving/10_Disaggregated_Serving_2025.md) — DistServe, Mooncake, Dynamo, llm-d, transfer layouts and sizing by uncached work.
+51. [Agentic Inference](L8_Inference_and_Serving/11_Agentic_Inference.md) — Tool calls, cache miss diagnosis, routing, structured output and task-level latency.
+52. [GPU Multi-Tenancy](L8_Inference_and_Serving/12_GPU_Multitenancy.md) — MIG, MPS, time slicing, isolation, interference and model packing.
+53. [Kubernetes and Orchestration](L8_Inference_and_Serving/13_Kubernetes_and_Orchestration.md) — Kubernetes 1.38 DRA, device plugins, topology-aware scheduling and autoscaling.
+54. [Observability and Debugging](L8_Inference_and_Serving/14_Observability_and_Debugging.md) — TTFT, TPOT, bundled output events, Prometheus metrics, DCGM and Nsight.
 55. [Production Architecture](L8_Inference_and_Serving/15_Production_Architecture.md) — reference stack, capacity planning, cost modeling, failure modes.
 
 ## Interview Prep
@@ -144,41 +163,12 @@ Per-layer Q&A consolidated out of the L0–L8 topic pages above (worked intervie
 
 ## Cross-Cutting Themes
 
-These show up on almost every page — if you can pattern-match them quickly, interviews become much easier.
+Start with a concrete workload. Suppose a 70B GQA model serves 4,096-token prompts. Compare two proposals, quantizing its KV cache and splitting prefill from decode.
 
-**The memory wall.** LLM inference is bandwidth-bound at decode. Every optimization (FlashAttention, PagedAttention, speculation, quantization, GQA, MLA) is a way to reduce bytes moved per token. See [Memory_Hierarchy_and_Roofline](L3_Microarchitecture/03_Memory_Hierarchy_and_Roofline.md).
-
-**Arithmetic intensity.** Operations live on a roofline: FLOPs per byte decides whether hardware bandwidth or FLOPS is the bottleneck. Prefill is compute-bound, decode is memory-bound. See [Memory_Hierarchy_and_Roofline](L3_Microarchitecture/03_Memory_Hierarchy_and_Roofline.md).
-
-**Phase interference.** Prefill and decode have opposite hardware profiles. Co-locating them on the same GPU creates head-of-line blocking. Modern systems disaggregate. See [Prefill_Decode_Disaggregation](L8_Inference_and_Serving/05_Prefill_Decode_Disaggregation.md).
-
-**The KV cache dominates capacity.** At long contexts, KV cache exceeds model weights. Every capacity planning exercise reduces to: layers × kv_heads × head_dim × 2 × bytes × tokens × concurrent_requests.
-
-**Collectives are latency-critical.** TP AllReduce happens per-layer. The NVLink bandwidth of your node directly caps your latency floor. See [Collectives_and_NCCL](L7_Training_Stack/02_Collectives_and_NCCL.md).
-
-**Batching amortizes weight reads.** A batch of N decodes reads the model weights from HBM once per step instead of N times. This is the entire reason continuous batching exists. See [Batching_and_Scheduling](L8_Inference_and_Serving/03_Batching_and_Scheduling.md).
-
-**The reasoning tax.** Test-time-compute scaling (o1/R1-style) shifts cost from training to inference and from short to long generations. Decode pools must grow 10–100x larger than chat pools per request. See [Reasoning_Models](L7_Training_Stack/06_Reasoning_Models.md).
-
-**MLA + MoE compose.** DeepSeek-V3/V4 Pro demonstrates that compressing KV cache (MLA) and active compute (MoE) are orthogonal — stacking them gives huge effective scale on modest hardware. See [Frontier_Models_2025_2026](L6_Algorithms_and_Models/07_Frontier_Models_2025_2026.md), [Modern_MoE](L6_Algorithms_and_Models/03_Modern_MoE.md).
-
-**MoE is now standard, not niche.** By mid-2026, Mixture-of-Experts is the default architecture across nearly all frontier model families — both open and closed. The "total-A-active" notation (e.g., 397B A17B) is now the industry standard. Expert parallelism, all-to-all communication, and load balancing are first-class concerns for every inference deployment. See [Frontier_Models_2025_2026](L6_Algorithms_and_Models/07_Frontier_Models_2025_2026.md), [Modern_MoE](L6_Algorithms_and_Models/03_Modern_MoE.md).
-
-**1-bit LLMs as extreme quantization endpoint.** BitNet demonstrates that ternary/1-bit weight representations are viable at scale, potentially eliminating the multiplier entirely. BitNet/bitnet.cpp inference is a new category in the framework landscape. See [Quantization](L6_Algorithms_and_Models/05_Quantization.md), [Cutting_Edge_Kernels](L5_Kernels_and_Programming/06_Cutting_Edge_Kernels.md).
-
-**Disaggregated serving is now production, not just research.** NVIDIA Dynamo 1.0 ships disaggregated prefill/decode as a first-class feature with NIXL transport and global KV pooling. Meta's llm-d provides a vendor-neutral open-source counterpart. SGLang and vLLM both support disaggregated modes natively. Attention-FFN disaggregation extends the idea beyond prefill/decode. See [Disaggregated_Serving_2025](L8_Inference_and_Serving/10_Disaggregated_Serving_2025.md).
-
-**Split decode across GPU and LPU.** Rubin GPUs can retain attention and KV state while Groq 3 LPX executes feed-forward experts. Activation transfer becomes part of every layer’s critical path. See the [accelerator survey](L3_Microarchitecture/10_Accelerator_Landscape_2026.md#10-nvidia-groq-3-lpx-and-split-decode).
-
-**Framework convergence toward compiler-style IR.** vLLM's V1 redesign introduces a compiler-style IR layer for model execution. TensorRT-LLM compiles models to optimized execution graphs. The trend is away from eager-mode execution and toward graph-level optimization with compilation. See [vLLM_Internals](L8_Inference_and_Serving/09_vLLM_Internals.md), [Inference_Frameworks](L8_Inference_and_Serving/08_Inference_Frameworks.md).
-
-**Aux-loss-free balancing.** Replacing the load-balancing auxiliary loss with a per-expert EMA bias removes a quality tax that previously hurt large MoE. Standard in 2025–2026 designs.
-
-**FP4 native.** Blackwell makes FP4 a hardware-supported tensor-core format, doubling FP8 throughput with careful calibration. The next throughput multiplier after FP8. See [Blackwell_Architecture](L3_Microarchitecture/04_Blackwell_Architecture.md), [Modern_Quantization_Frontier](L6_Algorithms_and_Models/06_Modern_Quantization_Frontier.md).
-
-**Cluster-scale KV pool.** Mooncake-style global pools push prefix-cache hit rates to 80%+ at fleet scale, where per-replica caches plateau at 30–50%. Standard in NVIDIA Dynamo / llm-d. See [Disaggregated_Serving_2025](L8_Inference_and_Serving/10_Disaggregated_Serving_2025.md).
-
-**Inference-engine-inside-RL.** Modern post-training (GRPO, online PPO) is dominated by inference cost; the inference engine becomes a major component of the training stack. See [Modern_Post_Training](L7_Training_Stack/05_Modern_Post_Training.md).
+1. **Count the stored state.** With 80 layers, eight KV heads, head width 128 and two-byte elements, one request needs 1.25 GiB before padding. [Calculate the block budget](L8_Inference_and_Serving/01_KV_Cache.md#problem-3-pagedattention-block-budget).
+2. **Find the limiting resource.** Halving KV payload helps capacity. A small decode batch may still spend most of its time reading weights. [Work through batch size and bandwidth](L8_Inference_and_Serving/03_Batching_and_Scheduling.md#13-numerical-example-with-a-sharded-70b-model).
+3. **Price the handoff.** Moving 1.25 GiB at 50 GB/s takes 26.84 ms before overlap. Identify the link, the time the final layer becomes available and which worker returns token one. [Trace the handoff](L8_Inference_and_Serving/05_Prefill_Decode_Disaggregation.md#11-slo-accounting-with-transfer-overhead).
+4. **Test both changes independently.** Replay the same arrivals and outputs, then compare quality, time to first token, streaming gaps and requests meeting both latency targets per GPU. [DistServe’s placement search](L8_Inference_and_Serving/10_Disaggregated_Serving_2025.md#12-distserve-placement-for-goodput) shows why maximum throughput alone cannot decide.
 
 ---
 
@@ -212,9 +202,9 @@ CUDA_Programming → CUDA_Optimization → Tensor_Core_Programming → FlashAtte
 
 ---
 
-## Numbers to Memorize
+## Reference numbers and assumptions
 
-These numbers come up constantly. Burn them into memory before an interview.
+Check the device variant, precision and direction before using a peak rate. For cache sizes, KiB and GiB are binary units. GB/s and TB/s below are decimal.
 
 | Quantity | Value | Why it matters |
 |---|---|---|
@@ -226,14 +216,14 @@ These numbers come up constantly. Burn them into memory before an interview.
 | DGX B200 HBM capacity | 180 GB per GPU | eight GPUs provide [1,440 GB total](https://docs.nvidia.com/dgx/dgxb200-user-guide/introduction-to-dgxb200.html) |
 | B200 FP8 tensor TFLOPS | ~4500 | Blackwell prefill ceiling |
 | B200 FP4 tensor TFLOPS | ~9000 | NVFP4 production target |
-| B300 / Blackwell Ultra HBM | 288 GB @ 12 TB/s | 2026 sweet spot |
-| Rubin GPU | 288 GB HBM4, up to 22 TB/s, up to 50 PFLOPS NVFP4 inference | 72 GPUs per Vera Rubin NVL72 |
+| DGX B300 HBM | 8 × 288 GB = 2,304 GB | [System capacity](https://docs.nvidia.com/dgx/dgxb300-user-guide/introduction-to-dgxb300.html) before reservations |
+| Rubin GPU in Vera Rubin NVL72 | 288 GB HBM4, 19.2 TB/s, up to 50 PFLOPS sparse NVFP4 inference | [NVIDIA product table](https://www.nvidia.com/en-us/data-center/vera-rubin-nvl72/) |
 | MI455X and MI450X | 432 GB and 288 GB HBM4 respectively, both 23.3 TB/s | 72-GPU Helios rack |
 | TPU v7 Ironwood | 192 GB HBM3e, 7.37 TB/s, 4614 FP8 TFLOPS, 9216-chip pod | Google production |
 | TPU 8t, 8i, 8tx and 8i Max | 8tx reuses 8t silicon, 8i Max pairs two 8i chips | announced system configurations |
 | NVIDIA Groq 3 LPX | 128 GB aggregate SRAM per 256-LPU rack | feed-forward or MoE work during split decode |
-| NVLink 5 per-GPU | 1.8 TB/s | Intra-node collectives |
-| NVLink 6 per-GPU (Rubin) | ~3.6 TB/s (announced) | Next-gen intra-node |
+| NVLink 5 per-GPU | 1.8 TB/s bidirectional | Intra-node collectives |
+| NVLink 6 per Rubin GPU | 3 TB/s bidirectional | 72 × 3 = 216 TB/s summed across GPUs |
 | Vera Rubin NVL72 | 72 GPUs in one NVLink domain | scale-out links connect separate standard racks |
 | GB200 NVL72 GPU memory | 13.4 TB HBM3e | [NVIDIA rack specification](https://www.nvidia.com/en-us/data-center/gb200-nvl72/) |
 | InfiniBand NDR | 400 Gbps (50 GB/s) | Inter-node |
@@ -241,22 +231,19 @@ These numbers come up constantly. Burn them into memory before an interview.
 | PCIe Gen5 x16 | 64 GB/s | Host ↔ GPU |
 | NVLink-C2C (Grace-Hopper/Blackwell) | 900 GB/s | CPU↔GPU in superchip |
 | H100 ridge point (FP16) | ~295 ops/byte | Roofline inflection |
-| Llama-3-70B KV per token (FP16, GQA) | 320 KB | 2 × 80 × 8 × 128 × 2 |
+| Llama-3-70B KV per token (FP16, GQA) | 320 KiB | 2 × 80 × 8 × 128 × 2 |
 | Llama-3-70B weights (FP16 / FP8 / INT4 / FP4) | 140 / 70 / 35 / 35 GB | Quant options |
 | DeepSeek-V3 MLA payload | 70,272 B/token at two bytes per element | 61 layers, before overhead |
 | DeepSeek-V4-Pro active / total params | 49B / 1.6T | compute and weight residency scale differently |
 | Llama-4 Maverick active / total | 17B / 400B | Top-1 routing |
 | Llama-4 Scout context window | 10M tokens | Extreme context target |
-| Qwen-3.6 Max Preview Intelligence Index | 52 | Top open-weights contender |
+| Qwen4 QSA block | 4 positions | 512 completed blocks cover up to 2,048 positions plus the accessible tail |
 | Kimi K3.1 Pro attention layers | 69 KDA + 24 gated DSA | account for recurrent state and token-indexed state separately |
-| Typical TTFT SLO (chat) | <500 ms | Interactive UX |
-| Typical TPOT SLO (chat) | <50 ms | Smooth streaming |
-| Reasoning-mode output length (heavy) | 30K–100K tokens | KV pool sizing target |
-| GRPO sample group K | 8–64 | Per-prompt rollouts |
-| Mooncake-style cluster prefix hit rate | ~80% | Multi-replica chat workloads |
+| Transfer time before overlap | 26.84 ms for 1.25 GiB | Assumed 50 GB/s effective one way |
+| Average TPOT in the bundled example | 18 ms | Five token intervals across 90 ms |
 | Cerebras WSE-3 die area | 46,225 mm² (full wafer) | Wafer-scale compute |
-| Cerebras IPO date | May 15, 2026 | Public market milestone |
+| V3 compressed payload for 131,072 tokens | 8.578125 GiB | 70,272 bytes per token, no extra buffers |
 
 ---
 
-*Selected chapters reviewed November 29, 2026. The November research table above links to the updated material.*
+*Time-sensitive material reviewed December 27, 2026. See the [December exercises](#december-2026-research-updates) for the scope and sources.*

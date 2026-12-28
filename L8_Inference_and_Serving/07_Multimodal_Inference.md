@@ -6,16 +6,9 @@
 
 ## 0. Why This Page Exists
 
-Text-only LLM serving has well-understood latency, memory, and throughput models. Multimodal inference shatters those models. A single high-resolution image can inject 2,000--10,000 tokens into the context -- equivalent to an entire essay -- before a single word of user text arrives. A one-hour video at 1 fps produces 3600 frames, each tokenized into 50--256 embeddings, yielding 180K--920K tokens of KV cache pressure. Real-time audio demands sub-500 ms end-to-end turn latency with bidirectional streaming. Video generation requires 50--200 forward passes through a multi-billion-parameter denoiser.
+An image can occupy hundreds of positions in the language model and thousands of patches in the encoder. Those counts answer different engineering questions. The first predicts decoder cache growth. The second helps predict encoder work. A model that returns points or masks may retain additional features after the prompt has been processed.
 
-This page specifies the architectures, the serving math, and the systems tricks that make multimodal inference tractable in production. It covers vision-language models (Qwen-VL, InternVL, Llama-4), audio models (Whisper, Moshi), video generation (Sora/Veo diffusion), and unified any-to-any models -- with the same depth of mechanistic detail applied throughout the L8 layer.
-
-**Four invariants that hold across all multimodal inference:**
-
-1. **Non-text modalities become tokens.** Every modality -- pixels, spectrograms, waveforms -- is discretized into a token sequence that enters the transformer context identically to text tokens. The KV cache does not distinguish them.
-2. **Token count variance is the dominant scheduling challenge.** Text prompts have predictable lengths. Image tokens vary by 20x with resolution. Audio tokens arrive at a fixed clock rate. The serving engine must handle all three simultaneously.
-3. **Prefill dominates decode for multimodal.** A 4K-image prefill is as expensive as a 4K-text prefill, but the user measures only the first-token latency. Aggressive prefill optimization is not optional.
-4. **Encoder and LLM can be disaggregated.** The vision encoder is small (0.4--6B params) and compute-bound. The LLM is large and memory-bound. Running them on separate GPU pools with pipelining improves utilization.
+The December 27, 2026 review follows three requests from input to output. [Qwen2-VL](#22-dynamic-resolution-and-token-count) turns a resized image into a sequence. [Janus-Pro](#71-janus-pro-uses-two-visual-paths) uses distinct paths for answering and generating. [Molmo 3](#72-how-molmo-3-points) turns a few special tokens into a location and requires state beyond the language model's KV cache.
 
 ---
 
@@ -57,7 +50,7 @@ flowchart TD
 
 ### 1.1 Late fusion (encoder + projector + LLM)
 
-The most common pattern in open models. Two independent models composed at inference time.
+An encoder extracts visual features. A learned connector maps them into the language model’s embedding space.
 
 **Forward pass:**
 
@@ -65,15 +58,15 @@ $$\mathbf{z}_{\text{img}} = \text{Projector}(\text{ViT}(\text{Image})) \in \math
 
 $$\text{logits} = \text{LLM}([\mathbf{z}_{\text{img}} \;\|\; \text{Embed}(\text{text\_ids})])$$
 
-The projector is typically a 2-layer MLP with GELU activation: $D_{\text{ViT}} \to D_{\text{LLM}}$. Image tokens are concatenated with text embeddings into a single sequence. The LLM cannot distinguish image tokens from text tokens -- they are just embeddings in the context.
+A projector can be a two-layer MLP. The decoder consumes a single sequence but may receive modality delimiters, special positions and an attention mask that distinguish visual positions.
 
 | Aspect | Detail |
 |---|---|
 | Encoder size | 0.4B (SigLIP) to 6B (InternViT-6B) |
 | Projector | 2-layer MLP, ~100M params |
 | Image token count | Fixed (256, 576, 729) or dynamic (256--10K) |
-| Modularity | Swap encoder or LLM independently |
-| Training cost | Cheap: freeze LLM, train projector only |
+| Modularity | Replacing either component requires checking connector compatibility |
+| Training | Some recipes freeze the language model while fitting the connector |
 | Examples | Qwen2.5-VL, InternVL-2.5, LLaVA, Pixtral |
 
 ### 1.2 Early fusion (native multimodal)
@@ -84,19 +77,11 @@ $$\text{tokens} = [\text{Tok}_{\text{img}}(I) \;\|\; \text{Tok}_{\text{audio}}(A
 
 $$\text{logits} = \text{Transformer}(\text{tokens})$$
 
-No encoder-decoder boundary. No projector. The backbone learns joint representations end-to-end.
-
-| Aspect | Detail |
-|---|---|
-| Backbone | Standard transformer, often MoE |
-| Tokenizer per modality | VQ-VAE (image), RVQ (audio), BPE (text) |
-| Training cost | Very high: full multimodal pretraining |
-| Advantage | Deep cross-modal integration; any-to-any output |
-| Examples | Llama-4, GPT-4o, Gemini-2.5, Janus-Pro |
+The common feature is joint processing early in the backbone. An implementation can still use modality-specific encoders or adaptors. The output heads and decoding procedure determine which modalities the model can produce.
 
 ### 1.3 Cross-attention (frozen LLM + adapter)
 
-Insert cross-attention layers into a frozen LLM that attend to encoder outputs. Used in Flamingo, Idefics, BLIP-2.
+In a Flamingo-style design, insert cross-attention layers into a language model so the text stream can attend to encoded visual features.
 
 $$\mathbf{y} = \mathbf{x} + \text{CrossAttn}(Q=\mathbf{x},\; K=\mathbf{z}_{\text{enc}},\; V=\mathbf{z}_{\text{enc}})$$
 
@@ -106,13 +91,9 @@ Where $\mathbf{z}_{\text{enc}} = \text{Encoder}(\text{image})$ are cached once a
 
 | Dimension | Late fusion | Early fusion | Cross-attention |
 |---|---|---|---|
-| Training cost | Low (projector only) | Very high (full) | Medium (adapter) |
-| Cross-modal depth | Shallow (encoder bottleneck) | Deep (shared layers) | Medium (cross-attn) |
-| Output modalities | Text only | Any (any-to-any) | Text only |
-| Inference stages | 2 (encoder + LLM) | 1 (unified) | 2+ (encoder + cross-attn + LLM) |
-| KV cache | Standard LLM cache | Standard cache | LLM cache + encoder cache |
-| Modularity | High (swap parts) | Low (monolithic) | Medium |
-| 2025--2026 trend | Dominant in open models | Frontier direction | Declining |
+| Where features meet | Connector maps image features to decoder width | Shared backbone processes interleaved inputs | Text queries attend to a separate visual sequence |
+| What to count | Positions after connector compression | Modality-specific positions and masks | Text positions and separate encoder memory |
+| What to inspect for output support | Decoder heads | Decoder heads | Decoder heads |
 
 ---
 
@@ -126,50 +107,26 @@ $$N_{\text{patches}} = \frac{H}{p} \times \frac{W}{p}, \quad \text{patch}_i \in 
 
 Each patch is linearly projected to dimension $D_{\text{ViT}}$, augmented with positional embeddings, and processed by $L_{\text{ViT}}$ transformer layers with self-attention.
 
-**FLOPs for the ViT encoder:**
-
-$$\text{FLOPs}_{\text{ViT}} \approx 4 \cdot N_{\text{patches}} \cdot D_{\text{ViT}}^2 \cdot L_{\text{ViT}}$$
-
-For SigLIP-400M ($L_{\text{ViT}}=26$, $D_{\text{ViT}}=1152$) encoding a 1024x1024 image with $p=14$:
-
-$$N_{\text{patches}} = (1024/14)^2 = 5329, \quad \text{FLOPs} \approx 4 \times 5329 \times 1152^2 \times 26 \approx 733 \text{ GFLOP}$$
-
-This is compute-bound on a single GPU, completing in ~5 ms on H100. The encoder is rarely the bottleneck.
+For a transformer encoder with width $D$, $N$ patches and $L$ layers, dense attention scores and the weighted value sum cost about $4LN^2D$ FLOPs. Q, K, V and output projections add $8LND^2$. A two-matrix MLP of width $4D$ adds $16LND^2$. This toy estimate omits the patch projection, normalization and connector. Doubling both image dimensions multiplies $N$ by four, so the linear terms grow fourfold and the all-pairs term grows sixteenfold.
 
 ### 2.2 Dynamic resolution and token count
 
-Fixed-resolution models (LLaVA, InternVL with 336x336 crops) produce a constant number of tokens per image. Dynamic-resolution models (Qwen2-VL, Pixtral) scale token count with image size.
+For a **single still image** in Qwen2-VL, start with the height $H'$ and width $W'$ returned by the processor after resizing within its pixel budget. The [processor configuration](https://huggingface.co/Qwen/Qwen2-VL-7B-Instruct/blob/main/preprocessor_config.json) gives a patch width of 14 and a spatial merge factor of 2. Use dimensions aligned to $14\cdot2=28$ pixels.
 
-**Qwen2-VL M-RoPE approach:** The image is resized such that each patch maps to a token, with the number of tokens proportional to aspect ratio. For a 2048x1024 image with $p=14$:
+1. The vision encoder processes $H'/14$ rows and $W'/14$ columns of patches.
+2. The connector merges every $2\times2$ patch group into one visual embedding. Divide the patch count by **four**.
+3. The prompt includes a vision-start and a vision-end delimiter. The image span therefore occupies $(H'/28)(W'/28)+2$ positions. Add surrounding template and text tokens separately. M-RoPE encodes temporal and spatial position. The merge operation sets the spatial token count. [Qwen2-VL §2](https://arxiv.org/html/2409.12191)
 
-$$N_{\text{tokens}} = \lceil 2048/14 \rceil \times \lceil 1024/14 \rceil = 147 \times 74 = 10,878 \text{ tokens}$$
+| Processed image | Raw patches | After spatial merge | With delimiters |
+|---|---:|---:|---:|
+| 224 × 224 | 16 × 16 = 256 | 8 × 8 = 64 | 66 |
+| 336 × 336 | 24 × 24 = 576 | 12 × 12 = 144 | 146 |
+| 336 × 672 | 24 × 48 = 1,152 | 12 × 24 = 288 | 290 |
+| 1,064 × 1,904 | 76 × 136 = 10,336 | 38 × 68 = 2,584 | 2,586 |
 
-A single HD image produces more tokens than the LLM context of many text-only workloads.
+### 2.3 Convert positions into KV bytes
 
-**Token count vs. resolution (Qwen2-VL, $p=14$):**
-
-| Image size | Tokens | KV cache (FP16, 32 layers, $D$=4096) |
-|---|---|---|
-| 336x336 | 576 | 18 MB |
-| 672x672 | 2304 | 72 MB |
-| 1024x1024 | 5329 | 167 MB |
-| 2048x1024 | 10878 | 340 MB |
-| 3840x2160 (4K) | 21094 | 660 MB |
-
-A batch of 8 concurrent requests each carrying one 1080p image requires ~2 GB of KV cache for image tokens alone -- before any text.
-
-### 2.3 Frontier VLM table (2025--2026)
-
-| Model | Architecture | Encoder | Backbone | Image tokens | Video | Open? |
-|---|---|---|---|---|---|---|
-| Qwen2.5-VL-72B | Late fusion | InternViT-style | Qwen-2.5-72B | Dynamic (M-RoPE) | Yes | Yes |
-| InternVL-3 (78B) | Late fusion | InternViT-6B | Qwen-2.5-72B | Dynamic (AnyRes) | Yes | Yes |
-| Llama-4 Maverick | Early fusion | -- | Llama-4 MoE | Patch tokens | Yes | Yes |
-| Pixtral-Large | Late fusion | Custom ViT | Mistral-Large | Dynamic | Limited | Yes |
-| Gemma-3 27B | Late fusion | SigLIP-400M | Gemma-3-27B | Fixed (256) | No | Yes |
-| GPT-4o | Early fusion | -- | Unified | Dynamic | Yes | No |
-| Gemini-2.5 Pro | Early fusion | -- | Unified MoE | Dynamic | Yes (1hr+) | No |
-| Claude-4 Sonnet | Late fusion | ViT | Claude-4 | Dynamic | Limited | No |
+Use an illustrative full-history GQA decoder with 32 layers, eight KV heads, width 128, and two bytes per element. Each position costs $2\cdot32\cdot8\cdot128\cdot2=131{,}072$ bytes, or 128 KiB. The 336-pixel square adds $146\cdot128/1024=18.25$ MiB. Two such images contribute 292 positions. A single 336 × 672 image contributes 290 because only one pair of delimiters is required. The decoder dimensions here are assumptions. Read the deployed checkpoint and cache dtype before sizing hardware.
 
 ---
 
@@ -187,45 +144,37 @@ sequenceDiagram
 
     C->>FE: Request (image + text)
     FE->>ENC: Image bytes
-    ENC->>ENC: ViT forward (~5 ms)
-    ENC->>ENC: Projector forward (~0.1 ms)
+    ENC->>ENC: ViT forward
+    ENC->>ENC: Projector forward
     ENC-->>FE: Image tokens [N_img x D]
     FE->>LLM: [image_tokens | text_tokens]
-    LLM->>LLM: Prefill (O(N_img + N_text) ms)
+    LLM->>LLM: Prefill merged visual and text positions
     LLM->>LLM: Decode autoregressive
     LLM-->>FE: Generated text tokens
     FE-->>C: Response stream
 ```
 
-The encoder runs once per image. The LLM runs once for prefill and $T$ times for decode. Because encoder FLOPs are small and compute-bound while LLM decode is memory-bound, disaggregating onto separate GPU pools improves hardware utilization.
+Separate encoder and decoder pools can overlap work from different requests. To evaluate a split deployment, include the time to transfer encoder results and queue at the next pool.
 
 ### 3.2 Encoder caching
 
-Given a fixed encoder + projector, the image token output is a deterministic function of the image bytes. Cache by image hash:
-
-$$\text{cache\_key} = \text{SHA256}(\text{image\_bytes}) \parallel \text{model\_version}$$
-
-Hit rate depends on workload. Agentic flows that revisit screenshots and document QA over the same PDF page achieve 30--60% hit rates. General chat with unique images achieves near 0%.
+For a fixed encoder and connector, match on image contents, crop and resize settings, preprocessing version, model revision and any active adapters. Test a repeated picture with two different questions. A reusable visual embedding can save encoder work even when the decoder prefixes differ.
 
 ### 3.3 Image token prefix caching
 
-The LLM's KV cache treats image tokens identically to text tokens. When a user sends follow-up messages referencing the same image, the image token prefix is already in the KV cache:
-
-$$\text{KV prefix} = [\underbrace{\text{sys\_prompt}}_{\text{cached}} \;\|\; \underbrace{\text{image\_tokens}}_{\text{cached}} \;\|\; \underbrace{\text{user\_text}}_{\text{prefill}} \;\|\; \underbrace{\text{assistant\_text}}_{\text{cached}} \;\|\; \underbrace{\text{new\_user\_text}}_{\text{prefill}}]$$
-
-For a 1080p image with 5,329 cached tokens, prefix caching saves ~5,329 token positions of prefill computation -- a significant TTFT reduction on multi-turn conversations.
+With a causal decoder and compatible prefix caching, consider `[system, image, question A]` and `[system, image, question B]`. Only the matching prefix can be reused. For the 336-pixel square in §2.2 the image span contributes up to 146 matching positions, subject to cache-block boundaries. Put the different questions *before* the image and the decoder states for the image can change with the question. Reusing encoder embeddings may still be valid. Check [the Molmo 3 exception](#85-which-molmo-3-path-supports-grounding) before assuming a runtime can reuse every kind of state.
 
 ### 3.4 Prefill-heavy workload math
 
-A VLM prefill is dominated by image tokens. For a batch of $B$ requests each with $N_{\text{img}}$ image tokens and $N_{\text{text}}$ text tokens:
+For a 72B dense backbone with 5,000 visual positions and 200 text positions, the parameter-multiply estimate is
 
-$$\text{Prefill FLOPs} \approx 2P \cdot B \cdot (N_{\text{img}} + N_{\text{text}})$$
+$$2P(N_{\rm img}+N_{\rm text})=2\cdot72\cdot10^9\cdot5200=748.8\ \text{TFLOPs}.$$
 
-where $P$ is active parameter count. For Qwen2.5-VL-72B ($P$=72B) with $N_{\text{img}}$=5000, $N_{\text{text}}$=200, prefill per request = 749 TFLOP. On H100 FP8, single-request math takes ~0.76 ms, but memory-bound attention adds ~5--10 ms wall time. Batch 8 requests and prefill dominates for ~40--80 ms.
+Assume a peak of 1,979 TFLOP/s for the chosen FP8 operations. Dividing work by rate gives $748.8/1979=0.378$ **seconds**, about 378 ms at peak. Eight such prompts multiply the work by eight. This single-device idealization excludes encoder work, attention over the sequence, queueing and data movement. A sharded deployment needs its own measured aggregate rate.
 
 ### 3.5 Dynamic resolution capping
 
-Production deployments cap image token count at $N_{\text{cap}}$ (e.g., 2048 for standard, 8192 for premium tier). Images exceeding the cap are downsampled before encoding. A single 4K image uncapped produces 21K tokens -- equal to a 21K-token text prompt in KV cost.
+A 2,048-position budget for one image span allows 2,046 merged embeddings. Keeping a height of 38 merged rows permits at most $\lfloor2046/38\rfloor=53$ columns. The 38 × 68 example in §2.2 exceeds that budget. Rescale both dimensions to preserve aspect ratio, round to the allowed grid and check the final count. Validate small-text recognition after resizing.
 
 ---
 
@@ -316,7 +265,7 @@ flowchart TD
     style SPK fill:#afa,stroke:#333
 ```
 
-**Latency budget breakdown (target: < 500 ms):** VAD + chunking (50--100 ms), ASR (50--150 ms), LLM TTFT (100--200 ms), LLM decode first phrase (50--100 ms), TTS first audio (50--100 ms), network (20--50 ms) = **320--700 ms total**. Audio-LLMs (Moshi, GPT-4o voice) collapse ASR + LLM + TTS into a single model, eliminating two pipeline stages and cutting latency to ~200--300 ms.
+**Illustrative voice budget.** Adding VAD and chunking (50–100 ms), ASR (50–150 ms), first language token (100–200 ms), first phrase (50–100 ms), first synthesized audio (50–100 ms) and network (20–50 ms) gives 320–700 ms in series. Measure overlapping stages on a common time line before estimating the benefit of a streaming model.
 
 ---
 
@@ -334,13 +283,7 @@ where $\epsilon_\theta$ is the denoiser network, $t$ is the timestep, and $\math
 
 ### 6.2 Architecture variants
 
-| Component | U-Net (SDXL, SD3) | DiT (Sora, Veo, Flux) |
-|---|---|---|
-| Backbone | U-Net with skip connections | Transformer with patch attention |
-| Temporal modeling | N/A (image only) | Temporal attention across frames |
-| Scaling behavior | Limited (architecture fixed) | Predictable (scale layers + tokens) |
-| FLOPs per step | ~200 GFLOP (SDXL) | ~1--50 TFLOP (Sora-class) |
-| Steps (standard) | 20--50 | 40--200 |
+A U-Net carries information across resolutions with skip connections. A diffusion transformer (DiT) instead processes a sequence of latent patches. Its sequence length depends on the video autoencoder's compression and the denoiser's patch stride. Use those dimensions before estimating the number of attention pairs.
 
 ### 6.3 Temporal attention in video diffusion
 
@@ -362,77 +305,48 @@ flowchart TD
     style OUT fill:#9ff,stroke:#333
 ```
 
-**FLOPs per denoising step:**
-
-$$\text{FLOPs}_{\text{step}} \approx 4 \cdot F \cdot N_{\text{spatial}} \cdot D^2 \cdot L + 4 \cdot N_{\text{spatial}} \cdot F^2 \cdot D \cdot L$$
-
-The first term is spatial self-attention (per frame). The second term is temporal attention (per spatial position across frames). For long videos ($F \gg 1$), temporal attention dominates.
+For $F$ latent frames and $N$ spatial positions per frame, spatial attention has $FN^2$ score entries per head. Temporal attention has $NF^2$. Across $L$ layers with combined head width $D$, the two attention products per axis cost about $4LD(FN^2+NF^2)$ FLOPs, before projections and MLPs. The temporal-to-spatial ratio is $F/N$. With 16 frames and 256 positions, the spatial term is sixteen times larger.
 
 ### 6.4 Video generation cost estimation
 
-| Config | Frames | Resolution | Steps | Model size | Total TFLOPs | H100 time (FP8) |
-|---|---|---|---|---|---|---|
-| Short clip | 16 | 512x512 | 50 | 5B | ~400 | ~0.4s |
-| Standard video | 60 | 720p | 100 | 20B | ~12,000 | ~12s |
-| Long-form (Sora-class) | 240 | 1080p | 200 | 30B | ~300,000 | ~5 min |
-| HD long (Veo-class) | 600 | 1080p | 150 | 30B | ~600,000 | ~10 min |
-
-These are math times; memory and communication overhead on multi-GPU setups add 2--5x wall time.
+Suppose a measured denoiser evaluation takes 80 ms, the sampler makes 30 evaluations, and the final video decoder takes 300 ms. The serial path takes $30\cdot80+300=2700$ ms. A compatible ten-evaluation sampler would take 1,100 ms at the same per-evaluation rate. The speedup is 2.45× because the decoder still runs. Count extra evaluations used by guidance, if any.
 
 ### 6.5 Diffusion inference optimizations
 
-| Technique | Mechanism | Speedup | Quality impact |
-|---|---|---|---|
-| Distillation (LCM, DMD) | Train student for few-step generation | 10--50x (steps: 50 $\to$ 1--4) | Moderate |
-| FP8/FP4 quantization | Quantize denoiser weights | 1.5--2x | Low |
-| Flash Attention | Tiled attention in denoiser | 1.2--1.5x | None |
-| Step caching | Reuse outputs for similar prompts | 1.2--2x (batch) | Low |
-| KV cache for cross-attn | Cache text conditioning across steps | 1.1--1.3x | None |
-| Temporal parallelism | Split frames across GPUs | Near-linear with GPU count | None |
+Compare fewer sampling steps, lower-precision denoiser weights and a tiled attention kernel separately. Keep the prompt set, seeds, resolution and frame count fixed. Check temporal consistency as well as single-frame quality. For repeated text conditioning, verify that the cached projections are independent of the current denoising step.
 
 ### 6.6 Distributed inference for video generation
 
-xDiT implements tensor parallelism (TP), sequence parallelism (SP), and context parallelism (CP) for video diffusion. TP shards the denoiser weights across GPUs; SP shards the spatial token sequence per frame; CP shards the frame dimension across GPUs for temporal attention. A 30B-parameter video model at 1080p requires at minimum 4x H100 (80 GB) for weight + activation memory, typically 8x for reasonable latency.
+Sharding latent positions reduces per-rank activation memory. A spatial partition can require inter-rank communication for spatial attention, and a temporal partition can require it for temporal attention. Measure the collective time exposed after overlap and include the final video decode in end-to-end latency.
 
 ---
 
-## 7. Unified Any-to-Any Models
+## 7. Image generation and grounding
 
-### 7.1 The unified token stream
+### 7.1 Janus-Pro uses two visual paths
 
-GPT-4o, Gemini-2.5, and Janus-Pro represent the convergence toward a single model that accepts and generates arbitrary modalities:
+[Janus-Pro §2](https://arxiv.org/html/2501.17811) shares an autoregressive transformer between image understanding and image generation. The distinction is what a visual representation must preserve.
 
-$$\text{Input: } [\text{Tok}_{\text{text}}(T) \;\|\; \text{Tok}_{\text{image}}(I) \;\|\; \text{Tok}_{\text{audio}}(A)]$$
-$$\text{Output: } [\text{Tok}_{\text{text}} \;\|\; \text{Tok}_{\text{image}} \;\|\; \text{Tok}_{\text{audio}}]$$
+1. **Answer a question.** A SigLIP encoder extracts semantic features from the image. Flatten the grid and map it through an understanding adaptor into the language model. The text head generates the answer.
+2. **Train image generation.** A vector-quantized tokenizer assigns discrete codebook IDs to the target image. A separate generation adaptor maps the embeddings of these codes to the same backbone width. An image prediction head learns the next code.
+3. **Generate from text.** Sample an image code, feed its adapted embedding back, and repeat until the grid is complete. The image decoder maps the resulting code grid to pixels.
 
-The backbone is a standard transformer. Each modality has its own tokenizer (front-end) and detokenizer (back-end):
+The [Janus-Pro-7B model card](https://huggingface.co/deepseek-ai/Janus-Pro-7B) gives a generation downsampling factor of 16. A 384 × 384 output therefore needs $24\cdot24=576$ image codes. Here 576 counts autoregressive output decisions. In §2.2 the same number counted encoder patches for a different model and resolution. Counting one as the other would put work in the wrong stage.
 
-| Modality | Tokenizer | Detokenizer | Token rate |
-|---|---|---|---|
-| Text | BPE (tiktoken, SentencePiece) | String lookup | ~4 char/token |
-| Image | VQ-VAE / VQ-GAN | Decoder network | ~256--1024 tokens/image |
-| Audio | RVQ (Encodec, DAC) | Decoder + vocoder | ~100 tokens/second |
-| Video | 3D VAE (temporal VQ) | Decoder network | ~256 tokens/frame |
+### 7.2 How Molmo 3 points
 
-### 7.2 Architecture of Janus-Pro (open any-to-any)
+Suppose the prompt asks for the center of a button. A coordinate string would require the text head to spell out numbers. [Ai2's December 17 walkthrough](https://allenai.org/blog/molmo3-vllm) describes three special tokens whose hidden states instead query progressively finer image keys. Each head returns a location ID. Features for that selection are added to the following token's embedding.
 
-Janus-Pro (DeepSeek, 2025) demonstrates the unified approach in an open model:
+1. **Patch.** Build keys from the final hidden states of the pooled visual tokens, each covering 28 × 28 pixels. For a toy query $q=(2,1)$ and candidate keys $k_A=(1,0)$ and $k_B=(0,3)$, the dot products are 2 and 3. Select B.
+2. **Subpatch.** The four 14 × 14 regions inside B have keys built from vision features before pooling. Suppose a new query $(1,2)$ sees keys $(1,0),(0,1),(1,1),(2,2)$ in row-major order. Scores are 1, 2, 3 and 6. Select the bottom-right subpatch.
+3. **Location.** The last head chooses among 16 cells in a 4 × 4 grid within that subpatch. Each cell spans 3.5 × 3.5 pixels. Suppose the best index is 6 in zero-based row-major order. Integer division by four gives row 1 and the remainder gives column 2.
+4. **Recover coordinates.** Let B start at $(28,0)$ in a toy processed image. Its bottom-right subpatch starts at $(42,14)$. The center of the selected cell is $(42+2.5\cdot3.5,\ 14+1.5\cdot3.5)=(50.75,19.25)$. A real processor must map through the crop and resize metadata to the original image.
 
-- **Understanding path:** SigLIP encoder $\to$ understanding adaptor $\to$ LLM. Image is encoded into continuous embeddings.
-- **Generation path:** LLM $\to$ generation adaptor $\to$ VQ-VAE decoder. Image is generated autoregressively as discrete codes.
+For segmentation a patch anchors a mask token. Its head scores keys at all three resolutions and combines the scores into a mask. The final postprocessor maps that mask back to the original image dimensions.
 
-The dual-path design uses separate tokenizers for understanding vs. generation, avoiding the tension between continuous embeddings (better for understanding) and discrete codes (necessary for generation).
+### 7.3 What survives prefill?
 
-### 7.3 Serving implications of unified models
-
-| Aspect | Impact |
-|---|---|
-| Routing | Simplified: one model handles all modalities, no per-modality replica pools |
-| KV cache | Variable and unpredictable: a mixed image+audio+text context has no fixed budget |
-| Output streaming | Must handle modality switches: text $\to$ image $\to$ audio within one response |
-| Prefill cost | Higher on average: multimodal inputs are token-denser than pure text |
-| Batch scheduling | Mixed-modality batches have wider variance in token counts; harder to pack efficiently |
-| Model weight | Larger: image/audio tokenizer + detokenizer + backbone in one serving unit |
+A language KV cache alone cannot reconstruct the unpooled features in step 2. The grounding path retains image keys, vision features, the mapping from pooled tokens to patches, image dimensions and past grounding choices. As a toy budget, 1,024 unpooled vectors of width 1,024 at two bytes per value occupy 2 MiB per image, or 64 MiB for 32 distinct images before keys and metadata. Track this state per request across decode steps and release it on completion or cancellation.
 
 ---
 
@@ -440,34 +354,17 @@ The dual-path design uses separate tokenizers for understanding vs. generation, 
 
 ### 8.1 Variable sequence length challenge
 
-Text-only workloads have predictable prompt lengths (typically 100--2000 tokens). Multimodal workloads exhibit 10--50x variance:
-
-$$N_{\text{total}} = N_{\text{sys}} + N_{\text{img}} + N_{\text{text}} + N_{\text{audio}}$$
-
-| Request type | Typical $N_{\text{total}}$ |
-|---|---|
-| Text-only chat | 500--2,000 |
-| Single image QA | 1,000--8,000 |
-| Multi-image (4x) | 4,000--32,000 |
-| Video (1 min) | 10,000--154,000 |
-| Document (50 pages) | 40,000--60,000 |
-| Long video (1 hr) | 200,000--900,000 |
-
-The serving engine must allocate KV cache blocks based on the maximum possible token count, or risk mid-request OOM. Admission control must account for image token overhead.
+Use the processed image and video sizes for admission. A queue of ten 336-pixel squares in the Qwen2-VL example requires 1,460 image positions in total. The single 1,064 × 1,904 image in the same example takes 2,586. Counting images alone would order those jobs incorrectly. Reserve capacity for generated positions and any per-request grounding data.
 
 ### 8.2 Prefill-heavy workload scheduling
 
-In text-only serving, prefill and decode are balanced (~30% prefill, ~70% decode by compute time for typical chat). In multimodal serving, prefill dominates:
+A ratio of prompt to answer tokens cannot predict the latency split. Suppose a request prefills 5,000 positions at 10,000 positions/s and generates 200 tokens at 40 tokens/s. Prefill takes 0.5 s and decode takes 5 s. Even though there are 25 times more prompt positions, decode lasts ten times longer. Measure encoder work separately.
 
-$$\frac{\text{Prefill time}}{\text{Decode time}} = \frac{2P \cdot (N_{\text{img}} + N_{\text{text}})}{2P \cdot T_{\text{gen}} \cdot \frac{1}{B}} \approx \frac{N_{\text{img}} + N_{\text{text}}}{T_{\text{gen}} / B}$$
-
-For a VLM request with 5000 image tokens generating 200 output tokens at batch size 1: prefill/decode ratio $\approx 25$. Even at batch size 8, the ratio is ~3.
-
-**Implication:** Chunked prefill (see [Batching_and_Scheduling](03_Batching_and_Scheduling.md)) is essential for multimodal workloads to avoid head-of-line blocking. A single 10K-image-token prefill should not block decode of shorter requests.
+[Chunked prefill](03_Batching_and_Scheduling.md) can let a scheduler interleave long prompts with active decodes. Check first whether the model's visual attention mask allows a split inside a single image.
 
 ### 8.3 Image token throughput
 
-On H100 with FP8, a 72B model achieves ~30K tokens/sec prefill throughput. Processing one 5K-token image takes ~170 ms; a batch of 8 takes ~1.3 seconds. Image prefill throughput $\approx N_{\text{img}} \cdot B \;/\; t_{\text{prefill}}$ tokens/sec.
+If a batch with eight images of 500 positions each takes 0.4 s in decoder prefill, the rate is $8\cdot500/0.4=10{,}000$ visual positions/s. Report additional text positions, encoder duration and cache hits alongside this figure.
 
 ### 8.4 Multimodal-aware scheduling
 
@@ -493,47 +390,37 @@ flowchart TD
 
 Production deployments often tier GPU pools by KV cache budget. Short-context text requests go to cheap instances; long-context video/document requests go to instances with more HBM or disaggregated prefill.
 
-### 8.5 Framework support (2025--2026)
+### 8.5 Which Molmo 3 path supports grounding?
 
-| Framework | VLM support | Audio support | Video gen | Key features |
-|---|---|---|---|---|
-| vLLM | Qwen-VL, InternVL, Phi-4, Pixtral | Phi-4-multimodal | No | Multi-modal prefix caching |
-| SGLang | Qwen-VL, InternVL, Llama-4 | Limited | No | RadixAttention for multimodal |
-| TensorRT-LLM | LLaVA, Qwen-VL | Whisper | No | FP8 quantized VLM inference |
-| LMDeploy | InternVL, Qwen-VL | No | No | Turbomind backend |
-| Diffusers | No | No | Wan, CogVideo | Standard diffusion pipeline |
-| xDiT | No | No | Sora-class models | TP/SP/CP for video diffusion |
-| NVIDIA NIM | Multiple VLMs | Whisper, Canary | No | Production containers |
+The [vLLM 0.36.0 release](https://github.com/vllm-project/vllm/releases/tag/v0.36.0) lists Molmo3 multimodal support. The [implementation PR](https://github.com/vllm-project/vllm/pull/73788) specifies its scope. The native path for `allenai/Molmo3-4B` accepts text, single and multiple images, and video. It skips the grounding head weights. A successful caption test therefore tells you little about interactive pointing or segmentation.
+
+[Ai2's grounding plugin](https://github.com/allenai/molmo3-vllm) uses a different integration, pinned to vLLM and vLLM-Omni 0.26.0 in the reviewed version. It disables prefix caching and prevents a prefill chunk boundary from splitting an image whose tokens attend bidirectionally. The plugin can offload large grounding tensors to the CPU or put them into a dedicated GPU cache group with `MOLMO3_GROUNDING_STORE=kv`. Encoder output caching is separate.
+
+**Test the output contract.** Start with an image containing one labeled object. Request a caption, then a point and a mask using the corresponding integration. Check that the returned point falls inside the object and that the mask dimensions match the original image. Repeat while interleaving a second request with the object on the opposite side. Swapped points suggest a problem in request state or coordinate mapping.
 
 ---
 
-## 9. Comprehensive Comparison Table
+## 9. Compare work by stage
 
-| Dimension | VLM (late fusion) | VLM (early fusion) | ASR (Whisper) | Audio-LLM (Moshi) | Video gen (Sora/Veo) | Unified (GPT-4o) |
-|---|---|---|---|---|---|---|
-| Input modalities | Image + text | Image + text + video | Audio | Audio + text | Text (prompt) | Any |
-| Output modalities | Text | Text | Text | Audio + text | Video | Any |
-| Model stages | 2 (encoder + LLM) | 1 (unified) | 2 (enc + dec) | 1 (unified) | 1 (denoiser) + VAE | 1 (unified) |
-| Typical params | 7B--72B LLM + 0.4--6B enc | 70B--400B | 74M--1.5B | 7B | 5B--30B | 200B+ (est.) |
-| Tokens per input | 500--10K (image) | 500--10K | 1500 (30s audio) | Streaming (~100/s) | Prompt only | Variable |
-| Prefill/decode ratio | High (5--25x) | High | N/A (enc-dec) | Streaming | N/A (iterative) | High |
-| KV cache pressure | High (image tokens) | High | Low (enc-dec) | Moderate (streaming) | N/A | High (mixed) |
-| Latency critical path | TTFT (image prefill) | TTFT | Streaming chunk | Turn latency (<500 ms) | Total gen time | TTFT |
-| Primary bottleneck | Image token prefill | Unified prefill | Encoder compute | Streaming decode | Step count x model size | Mixed-modality prefill |
-| Multi-GPU needed | LLM only (large models) | Often (large models) | Rarely | Sometimes | Always (video gen) | Often |
-| Key optimization | Prefix cache image tokens | Joint prefill opt | INT8 + batching | Full-duplex streaming | Few-step distillation | Modality routing |
+| Request | Main units of work | State to account for |
+|---|---|---|
+| Qwen2-VL image question | Raw patches, merged positions, text decode | Encoder outputs and decoder KV |
+| Janus-Pro image generation | Autoregressive code grid and image decoding | Code history and decoder KV |
+| Molmo 3 pointing | Three levels of image-key scoring | Decoder KV, vision features, image keys and location metadata |
+| Streaming speech | Frames, audio codebooks and text or audio output | Streaming buffers and model state |
+| Video diffusion | Latent positions per evaluation and evaluation count | Latents, conditioning and workspace |
 
 ---
 
 ## 10. Common Pitfalls
 
-1. **Underestimating image token counts.** Dynamic-resolution VLMs produce 5K+ tokens per HD image. A multi-image chat with 4 attachments and conversation history easily exceeds 32K tokens. Set per-request caps.
-2. **Ignoring video KV memory.** An hour-long video produces 200K--900K tokens. Even with FP8 KV, this is 200--900 MB per request. Cap concurrent video sessions or use sparse attention.
-3. **Cold-starting ViT encoders.** The ViT model must be loaded and warmed up separately from the LLM. A cold encoder load takes 2--5 seconds. Maintain a warm encoder pool.
-4. **Audio buffer bloat.** Audio chunks larger than 100 ms add latency to real-time voice agents. Chunk at 50--80 ms and overlap for continuity.
-5. **Prefix cache invalidation on image variation.** Even minor image edits (resize, crop) change the hash and miss the encoder cache. Use perceptual hashing for near-duplicate detection if the use case allows approximate caching.
+1. **Confusing patches with positions.** Compare the processor grid with the decoder prompt length after special tokens are inserted.
+2. **Ignoring video KV memory.** With the illustrative GQA layout of §2.3, FP8 halves the raw payload to 64 KiB per position. At 200,000 positions that is 12.2 GiB before scales and padding.
+3. **Cold-starting ViT encoders.** Record the first request and steady-state requests separately.
+4. **Audio buffering.** Measure turn latency and recognition quality together when changing chunk size.
+5. **Cache identity.** A changed crop can alter a label or the coordinate map. Match the image and preprocessing exactly for reuse.
 6. **Batching text-only with multimodal.** Mixed-modality batches have extreme variance in prefill cost. A single video prefill can stall decode for all text-only requests in the same batch. Use separate queues or chunked prefill.
-7. **TTS step count dominating voice agent latency.** A 20-step vocoder adds 200+ ms for short utterances. Distilled few-step vocoders (1--4 steps) are necessary for sub-500 ms targets.
+7. **Speech synthesis latency.** Measure time to the first playable audio chunk as well as the time to complete the utterance.
 8. **Neglecting diffusion VAE decode cost.** The final VAE decode of a video latent is itself a significant computation ($F \times$ spatial decode). Budget for it separately from denoiser steps.
 
 ---
@@ -542,14 +429,9 @@ Production deployments often tier GPU pools by KV cache budget. Short-context te
 
 | Quantity | Value | Why it matters |
 |---|---|---|
-| Image tokens (Qwen2-VL, p=14) | 336²→576, 1024²→5329, 4K→21094 | one HD image ≫ most text prompts |
-| KV per 1080p image | ~167 MB FP16 (32 layers, D=4096); batch-8 ≈ 2 GB | image KV alone before any text |
-| ViT encode (SigLIP-400M, 1024²) | ~733 GFLOP ≈ 5 ms on H100 | encoder is **rarely** the bottleneck |
-| Audio token rate (RVQ) | 12.5 Hz × 8 codebooks = **100 tok/s**; 5 min ≈ 30K | audio context grows fast |
-| Voice-agent turn-latency target | **< 500 ms**; audio chunk 50–80 ms | pipeline budget is tight |
-| Audio-LLM (Moshi/4o-voice) collapse | 3 stages → 1 → **~200–300 ms** | removes ASR+TTS hops |
-| Diffusion step cost | **1 full forward / step**; 50 (image), 40–200 (video) | step count = latency |
-| Few-step distillation (LCM/DMD) | 50 → **1–4 steps** (10–50×) | the dominant gen speedup |
-| 1-hour video (1 fps, 128 tok/frame) | ~**461K tokens** | cap concurrent video sessions |
-| Prefill/decode ratio | text ~30/70; **VLM 5–25× (B=1), ~3× (B=8)** | why chunked prefill is mandatory |
-| VLM prefill throughput | ~same tok/s per token as text-only prefill (still compute-bound) | image token count, not rate, is the real cost driver |
+| Qwen2-VL 336 × 336 input | 576 patches → 144 embeddings → 146 positions | Includes two delimiters |
+| Illustrative GQA cache | 128 KiB per position | 18.25 MiB for that span |
+| 72B backbone with 5,200 positions | 748.8 TFLOPs | 378 ms at an ideal 1,979 TFLOP/s |
+| Janus-Pro 384 × 384 generation | 576 code decisions | Downsample by 16 on each axis |
+| Molmo 3 grounding | 28 → 14 → 3.5 pixels | Keep features from before pooling |
+| One hour at one frame/s | 460,800 positions if each contributes 128 | Check actual frame sampling and temporal merging |

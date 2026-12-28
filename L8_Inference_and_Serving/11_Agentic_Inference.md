@@ -6,7 +6,7 @@
 
 ## 0. Why this page exists
 
-By 2026 the dominant production workload is no longer "one prompt → one answer." It is an **agent loop**: the model thinks, emits a structured tool call, an external system executes it (code sandbox, browser, search, MCP server), the result is appended to the context, and the model continues — tens to hundreds of times per task. This changes every serving assumption: requests become *sessions*, context grows monotonically, input tokens dwarf output tokens, latency SLOs apply per-step *and* end-to-end, and KV cache reuse becomes the single biggest cost lever. Vendors now build silicon for exactly this (TPU 8i's 384 MB SRAM, NVIDIA Rubin CPX); engines compete on prefix-cache hit rate as much as raw throughput. Interviews for serving roles in 2026 almost always include "design inference for an agent product."
+An **agent loop** alternates between model execution and actions in an external system. A tool can add a long observation, and a context manager may rewrite earlier messages. To predict the next step’s cost, track the length of the matching prefix, where its KV resides, and how long the session is idle.
 
 ---
 
@@ -53,7 +53,7 @@ Two structural consequences:
 
 Paged KV (see [KV_Cache](01_KV_Cache.md)) hashes each block of token IDs (chained: block hash includes prefix hash). On a new request, the engine walks the longest cached prefix and only prefills the suffix. SGLang's **RadixAttention** generalizes this: all live and recent sequences live in one radix tree over token IDs, so reuse happens across *requests that share any prefix* — system prompts, few-shot headers, the agent's whole history — with LRU eviction on tree leaves.
 
-Hit-rate arithmetic: step $k$ has context $L_k$, new suffix $\Delta_k$ (tool output + last action). Cache hit fraction per step $= 1 - \Delta_k/L_k \to$ typically **90–99% token reuse** by mid-task. Published agentic traces (Claude-style coding agents, 2025–26) report cluster-wide prefix-cache hit rates of 70–90% — and provider pricing reflects it (cached input tokens billed at ~10% of fresh).
+If a 4,000-token history is extended by 1,000 tokens, at most 4,000/5,000 = 80% of the new prompt can reuse that history. This is an upper bound before checking page alignment, cache keys and residency.
 
 ### 2.2 Where the cached KV lives — the offload hierarchy
 
@@ -76,7 +76,23 @@ $$
 \text{score(replica)} = \alpha \cdot \text{prefix\_overlap} - \beta \cdot \text{load} 
 $$
 
-Pure session-affinity (sticky routing) maximizes hits but hotspots; pure least-loaded gets ~1/N hit rate. Production routers (SGLang router, vLLM Production Stack, NVIDIA Dynamo) approximate the radix-tree state of each replica and route on overlap-minus-load; measured gains are 2–5× TTFT at equal load vs round-robin on agentic traffic.
+Routing a session back to one worker favors reuse but can increase queue time. Compare the cost of waiting there with the cost of fetching or recomputing the same prefix elsewhere. [Worked routing example](03_Batching_and_Scheduling.md#76-routing-a-prefix-across-gpu-and-host-memory-cachesched-sigops-atc-2026)
+
+---
+
+### 2.4 Diagnose a miss before adding memory
+
+Two December preprints study complementary causes of a slow agent turn. One examines how the prompt changes between steps. The other studies how to keep matching blocks reachable across workers. [Malvankar and Castro, December 8](https://arxiv.org/html/2612.11419) · [CoRE and APP, December 10](https://arxiv.org/html/2612.16206)
+
+**Step 1. Find the first changed token.** Suppose the old prompt has four 16-token blocks `A B C D` and the new one is `A B X D E`. The comparable history ends after B. Even identical text in D has a different preceding context, so its original KV cannot extend the match. The new prompt has 80 tokens, with a reuse ceiling of 32. A rewritten tool schema or history summary can cause this even in an unlimited cache.
+
+**Step 2. Check reachability.** If A is local and B was evicted everywhere, just 16 tokens hit. The 64 tokens of prefill consist of 16 lost to eviction, 32 invalidated by the rewrite, and 16 newly appended. If B is on a peer and retrievable, the worker can restore it and reduce prefill to 48 tokens. The transfer must be faster than the work saved. Replaying the same prompts against an unlimited reference cache isolates the rewrite cost.
+
+**Step 3. Follow a block through CoRE.** A directory records the workers holding each KV block. A peer read can leave two copies. Under pressure the system reclaims a redundant copy first. When evicting the last GPU copy, it writes the block to the host pool before reusing the slot. A successful, verified host reload lets it drop the host copy. This avoids keeping permanent mirrors while preserving a path to the data. [CoRE §3](https://arxiv.org/html/2612.16206#S3)
+
+**Step 4. Choose what to evict.** APP first reclaims private suffixes made obsolete by rewriting. For the remaining session tails it estimates how much of each position range survives a rewrite and how soon the session might return. It tracks competing predictions using intervening request count, recency and wall-clock time. A ten-second pause can contain ten competing requests or ten thousand. Each return supplies feedback for the competing predictors. [APP §4](https://arxiv.org/html/2612.16206#S4)
+
+For application-level changes, compare task success and actual tool arguments as well as token reuse. Reordering history or deferring a summary changes what the model sees.
 
 ---
 
@@ -106,7 +122,7 @@ A continuation (step $k{+}1$ of a live task) and a fresh task arrive together. F
 
 ### 4.2 Interaction with disaggregation
 
-Agentic traffic sharpens the prefill/decode split ([Prefill_Decode_Disaggregation](05_Prefill_Decode_Disaggregation.md)): steps are long-prefill + short-decode. The 2026 hardware answer is heterogeneous: **Rubin CPX** (GDDR7, compute-dense, cheap per prefill FLOP) handles the incremental prefills; HBM4 Rubin handles KV-resident decode; **TPU 8i**'s 384 MB on-chip SRAM exists to keep decode working sets (attention state, small-batch KV tiles) off HBM entirely. When asked "why are vendors splitting inference silicon" — *agentic prefill:decode asymmetry* is the answer.
+For a returning session, measure uncached tokens per turn and outputs per turn. A long history that is already cached can leave a short prefill. Frequent rewrites can reverse that balance. [Prefill and decode placement](05_Prefill_Decode_Disaggregation.md)
 
 ### 4.3 Tool execution off the critical path
 
@@ -114,16 +130,9 @@ Agentic traffic sharpens the prefill/decode split ([Prefill_Decode_Disaggregatio
 - **Parallel tool calls** (model emits N calls in one step): scatter-gather, append all results in one continuation → one prefill instead of N.
 - Stream tool output into the prompt as it arrives (chunked prefill of the growing suffix) when tools emit slowly.
 
-### 4.4 Engine support — NVIDIA Dynamo's agentic hints
+### 4.4 Routing a returning session
 
-NVIDIA Dynamo (the inference framework succeeding TensorRT-LLM and Triton Inference Server) ships explicit agentic-workload optimizations, indicative of where engines are heading:
-
-- **Session affinity** — requests from the same agent session route to the same inference replica, keeping the KV cache local and avoiding cross-node transfers (the routing policy of §2.3).
-- **KV cache persistence** — KV blocks can be pinned to specific sessions, marked as reserved and excluded from the normal eviction policy during tool-execution pauses.
-- **Tool-call streaming** — structured output streams incrementally, so tool execution can begin before the full call is generated (e.g., fire the HTTP request as soon as the URL argument completes).
-- **Disaggregated agent scheduling** — the scheduler tracks session states (active decoding / tool-waiting / tool-executing) and adjusts batch composition accordingly, prioritizing active agents.
-
-These optimizations are early but indicate the direction: inference frameworks are evolving from single-request optimization to session-aware, agent-optimized serving.
+Dynamo 1.8 can account for prefixes that a worker still holds in CPU memory. If a tool returns after the GPU copy has been evicted, the router can consider that worker for reuse. Test this with a delayed return and record queueing time, bytes restored and uncached tokens. [Dynamo 1.8 release](https://github.com/ai-dynamo/dynamo/releases/tag/v1.8.0) · [Worked comparison](08_Inference_Frameworks.md#73-what-is-a-prefix-in-cpu-memory-worth)
 
 ---
 
@@ -166,11 +175,11 @@ For example, suppose two sequential turns generate 120 and 80 tokens in 2 s and 
 | Steps per agent task | 10–200 | session-level capacity planning |
 | Per-step token reuse by mid-task | 90–99% | prefix caching is mandatory |
 | Cluster prefix-cache hit rates (agentic) | 70–90% | routing + caching done right |
-| Cached-token price discount (typical API) | ~90% off | reflects real cost structure |
+| Prefix match ceiling | 32 of 80 tokens in §2.4 | the first change limits reuse |
 | KV restore over PCIe5 (3 GB) | ~60 ms | hides in tool latency |
 | Per-step failure → 50-step task failure | 1% → ~39% | reliability compounding |
 | Compressed-FSM structured output speedup | ~3× | overlapped grammar masks |
-| Cache-aware routing TTFT gain | 2–5× | vs round-robin on agent traffic |
+| Reuse recovered in §2.4 | 16 tokens | fetching B restores the matching prefix |
 | TPU 8i on-chip SRAM | 384 MB (3× Ironwood) | silicon built for agentic decode |
 
 ---
@@ -181,9 +190,9 @@ For example, suppose two sequential turns generate 120 and 80 tokens in 2 s and 
 
 *Solution.* No reuse: total prefill = Σ Lₖ ≈ 60 × (8K+128K)/2 = 4.08M tokens → 204 GPU-s. With 95% reuse: charged tokens ≈ 0.05 × 4.08M = 204K, but floor is the genuinely-new suffix Σ Δₖ = 120K; take ≈ 204K → ~10.2 GPU-s. **20× prefill cost reduction**; at 3 000 tasks/hour that's ~170 GPU(s) of continuous prefill capacity saved — more than any kernel-level win available.
 
-**Problem 2 — offload tier choice.** Session KV = 6 GB (70B GQA FP8 @ 96K ctx). Tool latency distribution: 50% of calls 200 ms, 50% are 8 s. HBM hold cost is the bottleneck; PCIe5 restore BW 50 GB/s, NVMe 10 GB/s. Design the eviction policy.
+**Problem 2 — offload tier choice.** Each session holds 6 GB of KV. Half of tool calls take 200 ms and half take 8 s. The effective restore rates are 50 GB/s from DRAM and 10 GB/s from storage. When can you hide the reload?
 
-*Solution.* Restore times: DRAM 6/50 = 120 ms; NVMe 6/10 = 600 ms. Policy: on tool dispatch, classify the call (tool type predicts latency). Fast-tool steps (200 ms): keep KV in HBM — even DRAM restore (120 ms) would ~1.6× the effective step gap and DRAM round-trip adds offload write traffic too. Slow-tool steps (8 s): evict to DRAM (or NVMe if DRAM pressure) immediately; 120–600 ms restore hides fully inside 8 s, triggered on tool-completion webhook, not on continuation arrival. Expected HBM residency halves with zero added latency.
+*Solution.* Restoring 6 GB takes 120 ms or 600 ms, respectively. A completion webhook arrives too late to hide the transfer behind tool execution. With a reliable 500 ms advance signal, DRAM can hide all 120 ms and storage still exposes 100 ms. For short calls, also budget the initial offload write. Keeping the state on the GPU can be cheaper when memory pressure is low.
 
 **Problem 3 — task admission.** Each live task averages 1 step / 10 s, costing 0.5 GPU-s/step (prefill+decode amortized, with caching). A 64-GPU cluster must keep per-step p99 TTFT < 500 ms, which empirically requires ≤ 70% utilization. Max concurrent tasks?
 

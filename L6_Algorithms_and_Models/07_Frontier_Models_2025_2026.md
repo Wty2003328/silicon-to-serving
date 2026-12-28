@@ -8,26 +8,15 @@
 
 ## 0. Why this page exists
 
-By mid-2026, every large-scale inference cluster runs one of roughly twelve model families. The architectural convergence is real -- MLA, MoE, FP8, and long-context attention appear in nearly every frontier release -- but the specific parameter counts, routing strategies, positional encodings, and KV-cache geometries differ enough that serving infrastructure must adapt per model. This page is a single-pass architectural survey of the models that matter for systems work. It is not a benchmark comparison; it is a specification sheet with consequences.
+A serving plan starts with three questions. Which weights must be available? Which operations run for one token? What state stays live between steps? A model name rarely answers all three. For a hosted API, use documented input limits, returned usage, and timing events to estimate cost and latency.
 
-The leaderboard and pricing passages below are historical mid-2026 snapshots. The November additions in §§1.7 and 10.3 cover released model architectures and their serving costs.
+**Review of December 27, 2026.** The Qwen4 walkthrough follows the released 35B-A3B checkpoint. The hosted-model sections use December API documentation. The earlier DeepSeek, Llama, Gemma, Mistral, and Kimi checkpoints remain worked architecture examples.
 
-| Model | Open? | Intelligence Index | Primary innovation |
-|---|---|---|---|
-| DeepSeek-V4-Pro | Yes | 52 (historical) | compressed sparse and heavily compressed attention |
-| DeepSeek-R1 | Yes | -- | Reasoning via long-CoT RL (GRPO) |
-| Llama-4 (Scout / Maverick / Muse Spark) | Yes | 52 (Muse Spark) | Native MoE + iRoPE + early-fusion multimodal |
-| Qwen-3/3.5/3.6 | Yes | 52 (3.6 Max Preview) | MoE + dense variants, thinking-mode toggle |
-| Gemma-4 | Yes | -- | Four sizes, all multimodal, MoE variants |
-| GPT-5 / GPT-5.5 | No | 60 (GPT-5.5) | Test-time compute scaling, reasoning search |
-| Claude Opus 4.7 | No | 57 | Extended thinking, architectural innovations |
-| Gemini-3 / 3.1 Pro | No | 57 (3.1 Pro Preview) | MoE + native multimodal + 1M+ context |
-| Mistral (Medium 3.5 / Small 4 / Magistral) | Partial | 39 (Medium 3.5) | Reasoning-focused Magistral line |
-| Kimi K2.6 (Moonshot AI) | Yes | 54 | Highest-ranked open-weights model, MoE |
-
-For each: parameter count, architecture highlights, training approach, key innovations, KV cache implications, and serving considerations.
-
-**MoE is now standard.** By mid-2026, Mixture-of-Experts is the default architecture across nearly all model families -- both open and closed. The "total-A-active" notation (e.g., 397B A17B, meaning 397B total parameters with 17B active per token) has become the industry standard for describing MoE models. Dense models remain important at smaller scales (Qwen3.6 27B, Gemma-4 E4B/E2B) but the frontier is overwhelmingly MoE. This has permanent systems implications: expert parallelism, all-to-all communication, and load balancing are now first-class concerns for every inference deployment.
+| Question | Where to start |
+|---|---|
+| Does sparse attention shrink the stored history? | [DeepSeek compressed context](#17-compressed-context-in-v4-pro-and-asymmetric-work-in-v41-flash), [Qwen4 block selection](#42-qwen4-sparse-attention) and [Kimi recurrent state](#103-hybrid-attention-in-kimi-k3-and-k31-pro) |
+| Which parameters determine the weight budget? | [Gemma 4](#5-gemma-4-effective-and-active-parameters) and [Mistral Small 4](#9-mistral-small-4) |
+| What evidence can I collect from a hosted model? | [Media and tool latency](#6-gpt-63-astra-and-video-inspection), [streaming](#7-claude-opus-56-and-streaming) and [video processing](#8-gemini-helium-and-video-processing) |
 
 ---
 
@@ -61,7 +50,7 @@ MLA replaces the standard per-head K and V projections with a single low-rank la
 $$c_{KV} = W_{DKV} \cdot x \quad \text{(latent, } d_c = 512\text{)}$$
 $$k_R = \text{RoPE}(W_{KR} \cdot x) \quad \text{(decoupled rotary, } d_R = 64\text{)}$$
 
-At attention time, full K and V are reconstructed:
+The conceptual reconstruction for one head is
 
 $$K_h = [W_{UK}^h \cdot c_{KV} \;\| \; k_R], \quad V_h = W_{UV}^h \cdot c_{KV}$$
 
@@ -69,25 +58,19 @@ $$K_h = [W_{UK}^h \cdot c_{KV} \;\| \; k_R], \quad V_h = W_{UV}^h \cdot c_{KV}$$
 
 **Across 61 layers**, 1,152 × 61 = 70,272 bytes per token before padding, page tables or allocator overhead. For comparison, a hypothetical 128-head dense cache storing separate 128-element keys and values at two bytes each uses 65,536 bytes per layer, or about 57× the MLA payload. The ratio depends on the chosen dense head dimensions.
 
-The cost is extra projection bandwidth at attention time ($W_{UK}$, $W_{UV}$ are small matmuls), but these are negligible compared to the HBM bandwidth saved during decode when the KV cache is read every step.
+During decode, the kernel can absorb the content key projection into the query projection and the value projection into the output path. [DeepSeek-V2 §2.1](https://arxiv.org/html/2405.04434#S2.SS1)
 
 ### 1.3 Fine-grained MoE with shared expert
 
 Each MoE layer contains:
 
 - **1 shared expert** -- always active, absorbs general-purpose computation.
-- **256 routed experts** -- each sized to $\frac{1}{k}$ of a standard dense FFN.
+- **256 routed experts** with intermediate width 2,048 each.
 - **Top-8 routing** with sigmoid gating (not softmax).
 
 $$\text{output} = \text{FFN}_{\text{shared}}(x) + \sum_{i \in \text{top-8}} g_i \cdot \text{Expert}_i(x)$$
 
-The shared expert captures universal features (grammar, common patterns); the routed experts specialize. Fine granularity (256 small experts vs 8 large ones) yields $C(256, 8) \approx 4 \times 10^{14}$ possible expert combinations per token, vs $C(8, 2) = 28$ for Mixtral.
-
-**Auxiliary-loss-free load balancing.** Instead of adding a load-balancing penalty to the training loss (which distorts the main-task gradient), DeepSeek-V3 maintains a per-expert bias $b_e$ updated via EMA:
-
-$$b_e \leftarrow b_e - \gamma \cdot (f_e - 1/N)$$
-
-where $f_e$ is the fraction of tokens routed to expert $e$. Overloaded experts get lower bias; underloaded experts get higher bias. The main task loss is never affected.
+For each token, add a balancing bias to each sigmoid affinity before selecting routed experts. Normalize the selected original affinities for the mixture, then apply the configured scale. At the end of the training step, decrease overloaded experts' biases by $\gamma$ and raise underloaded experts' biases by $\gamma$. A small sequence-level auxiliary loss also discourages extreme imbalance. [DeepSeek-V3 §2.1.2](https://arxiv.org/html/2412.19437#S2.SS1.SSS2)
 
 ### 1.4 Multi-Token Prediction (MTP)
 
@@ -171,288 +154,63 @@ where $\rho_i = \pi_\theta(y_i|q) / \pi_{old}(y_i|q)$.
 
 ### 2.3 Serving implications
 
-| Factor | Consequence |
-|---|---|
-| Output length 5K-100K tokens | KV cache pressure 10-100x vs chat |
-| Reasoning tokens billed separately | Inference cost proportional to reasoning length |
-| Distilled variants (1.5B-70B) | Tiered serving: small models for easy tasks, R1 for hard |
-| GRPO requires online sampling | Inference engine inside training loop (vLLM/SGLang) |
-| Long generations dominate TPOT | Users wait minutes; spec-decode and disaggregation critical |
+For an R1 run, record prompt, reasoning, and answer lengths separately. Every generated token needs model work. A decoder that retains the full history also holds all preceding KV until the request finishes. The [reasoning chapter](../L7_Training_Stack/06_Reasoning_Models.md#72-kv-cache-pressure) derives the memory slope and the effects of replication.
 
----
+## 3. Llama 4 Scout and Maverick
 
-## 3. Llama-4 (Scout / Maverick / Muse Spark)
+Meta reports 17B active parameters for both models. Scout has 109B total with 16 routed experts and a 10M-token context limit. Maverick has 400B total with 128 routed experts and a 1M-token limit. With two bytes per parameter, the simple weight budgets are 218 GB and 800 GB. The active count alone hides that difference. [Meta Llama 4 model card](https://huggingface.co/meta-llama/Llama-4-Scout-17B-16E-Instruct)
 
-Released April 2025 as Meta's first native MoE model family, marking a complete departure from the dense Llama-3 architecture. The family has since expanded to include Muse Spark, the highest-capability variant.
+A vision encoder and projector convert image features into inputs to the language backbone. Within that backbone, iRoPE interleaves layers that apply rotary position encoding with layers that omit it. In the Transformers reference configuration, the default interval is four. A toy stack of twelve layers following that default has nine RoPE layers and three NoPE layers. Check the actual layer list and attention mask before allocating KV. [Llama 4 implementation and configuration](https://huggingface.co/docs/transformers/en/model_doc/llama4)
 
-### 3.1 Model specification
+## 4. Qwen hybrid decoders
 
-| Variant | Total params | Active params | Routed experts | Top-k | Context | Multimodal | Intelligence Index |
-|---|---|---|---|---|---|---|---|
-| Scout | 109B | 17B | 16 | 1 | **10M** | Yes (early-fusion) | -- |
-| Maverick | 400B | 17B | 128 | 1 | 1M | Yes (early-fusion) | -- |
-| Muse Spark | -- | -- | -- | -- | -- | Yes | **52** |
+### 4.1 Read the checkpoint layout
 
-**Llama-4 Scout** holds the record for the **largest publicly available context window at 10M tokens**. Maverick provides a 1M token context window with a larger expert pool. **Muse Spark** is the higher-capability model in the family, achieving an Intelligence Index of 52 and matching DeepSeek-V4 Pro and Qwen3.6 Max Preview at the top of the open-weights leaderboard.
+For Qwen3.5-397B-A17B, each four-layer unit has three Gated DeltaNet layers and one gated attention layer. Fifteen repetitions give 45 recurrent layers and 15 attention layers. Its MoE picks ten routed experts out of 512 and includes a shared expert. Qwen4-35B-A3B repeats a different unit ten times. Its 30 recurrent layers are interleaved with ten **sparse** attention layers. Each MoE uses eight routed experts out of 256 plus one shared expert. [Qwen3.5 model card](https://huggingface.co/Qwen/Qwen3.5-397B-A17B) · [Qwen4 model card](https://huggingface.co/Qwen/Qwen4-35B-A3B)
 
-### 3.2 Architectural highlights
+### 4.2 Qwen4 sparse attention
 
-**Top-1 routing.** Each token routes to exactly one expert. Simpler and lower communication cost than top-k > 1, but less compute per token. The 17B active parameter count (Scout/Maverick) reflects the single-expert path.
+Full attention reads a key and value for every eligible earlier token. Qwen Sparse Attention (QSA) first ranks coarser groups, then reads individual tokens from the selected groups. The indexer uses its own keys.
 
-**iRoPE (interleaved RoPE + NoPE).** Every fourth attention layer uses **no positional encoding** (NoPE) -- the remaining layers use RoPE with an extended base frequency. Empirically improves long-context generalization, particularly beyond the training context window. Zero additional inference cost; purely a per-layer configuration in the inference engine.
+1. Form consecutive blocks of four positions and average the index keys in each completed block. Keep the unfinished tail accessible.
+2. Score the completed blocks for the current query and retain up to 512. Expand each selected block ID into its four token positions.
+3. Attend to those positions and the unfinished tail with the full attention projections. Each Gated DeltaNet layer instead carries forward its own fixed-size recurrent state. [Qwen4 launch walkthrough and implementation notes](https://huggingface.co/blog/qwen4)
 
-**Chunked attention for long context.** In layers supporting 10M context, window-based local attention is combined with periodic global attention layers. This reduces the attention cost from $O(N^2)$ to roughly $O(N \cdot W + N \cdot G)$ where $W$ is the local window size and $G$ is the number of global layers.
+**Worked selection.** With 4,099 available positions, the indexer sees 1,024 complete blocks and a tail of three. If it selects 512 blocks, the attention step reads $512 \times 4 + 3 = 2{,}051$ positions. With only 1,027 available positions, all 256 complete blocks can fit alongside the three tail tokens. A cap on selected positions bounds the fine attention work. The index still needs candidates from earlier history, and a different query may select a previously skipped block.
 
-**Early-fusion multimodal.** Image and video tokens are embedded and flow through the same transformer backbone as text tokens. No separate vision encoder that cross-attends; the model processes all modalities in a unified sequence. This simplifies the serving stack (one model, one KV cache) but increases sequence length significantly when images are present.
+**What happens to the weight budget?** The checkpoint card lists about 35B main parameters, plus about 20B n-gram embedding and 2B multi-token prediction parameters. At two bytes per parameter, the rounded main and n-gram counts alone imply 110 GB, with another 4 GB if the MTP weights are loaded at that precision. A token consults a small set of embedding rows keyed by its recent history. Measure table placement and lookup traffic separately from the expert matmuls. This distinction also affects [packing several training rollouts into a tree](../L7_Training_Stack/05_Modern_Post_Training.md#91-tree-packing-for-asyncgrpo).
 
-### 3.3 Serving implications
+## 5. Gemma 4 effective and active parameters
 
-| Factor | Consequence |
-|---|---|
-| Top-1 routing | Minimal all-to-all (1 destination per token), but high load imbalance risk |
-| 10M context (Scout) | Even with KV compression, per-conversation memory is enormous |
-| iRoPE | Zero serving cost -- architectural detail respected via per-layer config |
-| Early-fusion multimodal | Image tokens increase KV cache proportionally; batch management harder |
-| 17B active params | Compute cost comparable to a 17B dense model |
-| 109B-400B total params | All experts must reside in HBM somewhere in the EP group |
+Google's **E2B** and **E4B** use per-layer token embedding tables. Their total counts including embeddings are 5.1B and 8B, with effective counts of 2.3B and 4.5B. The **26B A4B** MoE has 25.2B total parameters and activates 3.8B per token. **12B Unified** projects image patches and audio input directly into the decoder embedding space. The **31B** dense model uses a vision encoder. [Google Gemma 4 model card, architecture tables](https://gemma.ai/models/gemma-4/model-card/)
 
----
+Gemma 4 interleaves sliding-window and global attention. The window is 512 on the two E variants and 1,024 on 12B Unified, 26B A4B, and 31B. For a local layer with window 1,024, doubling a long sequence from 8,192 to 16,384 tokens leaves the live local window at 1,024. A full-history layer doubles its position count. To turn positions into bytes, inspect the per-layer head widths and whether the runtime shares key and value storage.
 
-## 4. Qwen-3 / 3.5 / 3.6 / 3.7 (MoE + Dense Variants)
+## 6. GPT-6.3 Astra and video inspection
 
-The Qwen family (developed by Alibaba) has expanded rapidly through 2025-2026, progressing from Qwen-3 through Qwen-3.5/3.6 to **Qwen 3.7 Max (announced May 20, 2026 at Alibaba Cloud Summit)**, which posted benchmark wins against closed frontier models and displaced Qwen3.6 Max Preview at the top of the open-weights leaderboard. The family introduces a "thinking mode" toggle: the same weights produce either direct responses or extended chain-of-thought reasoning depending on a system prompt directive. MoE is now standard across the larger variants, with the "total-A-active" notation (e.g., 397B A17B) becoming the industry norm for describing MoE models.
+The Responses API supports direct audio input and a video inspection tool for GPT-6.3 Astra. A recording can therefore cause additional work between input submission and the first answer token. In a trace, mark the time of the tool request, when the frames return, and the first visible answer. If these three events occur at 0.4, 1.1, and 1.5 seconds from submission, the tool interval occupies 0.7 of the 1.5 seconds. The remaining 0.8 seconds includes all other work on the observed path. [GPT-6.3 Astra model documentation](https://developers.openai.com/api/docs/models/gpt-6.3-astra)
 
-### 4.1 Model variants
+## 7. Claude Opus 5.6 and streaming
 
-| Variant | Total params | Active params | Architecture | Context | Intelligence Index |
-|---|---|---|---|---|---|
-| Qwen3.6 Max Preview | -- | -- | MoE | -- | **52** |
-| Qwen3.6 Plus | -- | -- | MoE | -- | 50 |
-| Qwen3.6 27B | 27B | 27B | Dense | -- | 46 |
-| Qwen3.6 35B A3B | 35B | 3B | MoE | -- | -- |
-| Qwen3.5 397B A17B | 397B | 17B | MoE (128 experts, top-8) | 128K | -- |
-| Qwen-3-235B-A22B | 235B | 22B | MoE (128 experts, top-8) | 128K | -- |
-| Qwen-3-32B | 32B | 32B | Dense | 128K | -- |
-| Qwen-3-30B-A3B | 30B | 3B | MoE | 128K | -- |
-| Qwen3.6 14B / 7B / 4B / 1.5B / 0.6B | -- | -- | Dense | -- | -- |
+Anthropic's December 21 release notes explain that Opus 5.6 sends thinking summaries after the reasoning phase completes. Record the first stream event, the first summary, and the first visible answer separately. A client that treats a summary as its progress heartbeat can appear idle while the request is active. Track elapsed time from submission, and compare answer latency using the same event definition across versions. [Claude Platform release notes](https://platform.claude.com/docs/en/release-notes/overview)
 
-**Qwen3.6 Max Preview** ties with DeepSeek-V4 Pro and Llama-4 Muse Spark at Intelligence Index 52, making it one of the top open-weights models globally. **Qwen3.5 397B A17B** uses the standard MoE notation: 397B total parameters with 17B active per token. The family spans a wide range of sizes down to 0.6B for edge deployment.
+## 8. Gemini Helium and video processing
 
-### 4.2 Key innovations
+Google released `gemini-helium` on December 18. In automatic video mode the server can use static processing for short clips and agentic processing for longer recordings. Benchmark the same question over several clip lengths and log model ID, processing mode, token usage, tool activity, and wall time. A change in the processing path can produce a change in latency slope as clips get longer. [Gemini API changelog](https://aistudio.google.com/docs/changelog#12-18-2026)
 
-**Thinking-mode toggle.** The model exposes a system prompt switch (`/think` vs `/no_think`) that changes generation behavior. In thinking mode, the model generates long reasoning chains before producing the final answer. In non-thinking mode, it responds directly. Same weights, different inference paths. Capacity planning must account for the bimodal output-length distribution: 200-500 tokens in non-thinking mode, 5K-50K tokens in thinking mode.
+## 9. Mistral Small 4
 
-**Agentic tool use at the token level.** Tool calls are integrated into the token stream rather than handled by a separate routing layer. The model emits special tokens to invoke tools, receives tool output as part of the context, and continues generation.
+The Small 4 card lists 119B parameters, about 6.5B active per token, and four routed experts selected from 128. Its optional EAGLE head proposes tokens for verification. Budget the main weights, any drafter weights, and request state separately. At two bytes per parameter the full main model is roughly 238 GB. Multiplying just the 6.5B active count by two gives 13 GB, which excludes the inactive paths that other tokens can select. [Mistral Small 4 model card](https://huggingface.co/mistralai/Mistral-Small-4-119B-2603)
 
-**Strong multilingual and code performance.** Competitive with DeepSeek-V3 on code benchmarks and with GPT-4 class models on multilingual tasks.
+## 10. Kimi
 
-### 4.3 Serving implications
+### 10.1 What changes across hybrid layers
 
-| Factor | Consequence |
-|---|---|
-| MoE 128 experts, top-8 | EP required; all-to-all cost similar to DeepSeek-V3 |
-| Thinking-mode toggle | Bimodal output length distribution complicates capacity planning |
-| 22B active params | Decode compute like a 22B dense model |
-| 128K context | Standard KV cache sizing applies (no MLA) |
-| Token-level tool use | Inference engine must parse special tokens mid-generation |
-
----
-
-## 5. Gemma-4 (All-Multimodal, MoE Variants)
-
-Google's Gemma-4 family (2026) represents a major evolution from Gemma-3. All four variants are natively multimodal (Image-Text-to-Text) and the family includes both dense and MoE architectures. Gemma-4 reached #1 trending on HuggingFace upon release.
-
-### 5.1 Architecture specification
-
-| Variant | Total params | Active params | Architecture | Modality |
-|---|---|---|---|---|
-| Gemma-4 31B | 31B | 31B | Dense (flagship) | Image-Text-to-Text |
-| Gemma-4 26B-A4B | 26B | 4B | MoE | Image-Text-to-Text |
-| Gemma-4 E4B | 8B | 8B | Dense (efficient) | Image-Text-to-Text |
-| Gemma-4 E2B | 5B | 5B | Dense (efficient) | Image-Text-to-Text |
-
-**Gemma-4 31B** is the dense flagship, providing the highest quality in the family. **Gemma-4 26B-A4B** uses MoE to achieve strong performance with only 4B active parameters per token, following the now-standard "total-A-active" notation. The **E4B** (8B efficient) and **E2B** (5B efficient) variants are optimized for on-device and edge deployment.
-
-Gemma-3 (Feb 2025) introduced the 5:1 local-global sliding window attention pattern described below, and elements of this design persist in Gemma-4's architecture.
-
-### 5.2 Local-global attention pattern
-
-Gemma-3 alternates attention layers in a **5:1 ratio**:
-
-- **5 layers** use **sliding-window attention** (window $W = 4096$): each query attends only to the last $W$ tokens. Cost is $O(N \cdot W)$. KV cache stores only $W$ entries per layer.
-- **1 layer** uses **global attention**: each query attends to all prior positions. Full KV cache.
-- Repeat through the full depth.
-
-**KV cache savings.** For Gemma-3-27B at 128K context:
-
-- Naive: 62 layers $\times$ 128K tokens $\times$ KV per token = full allocation.
-- 5:1 sliding: per group of 6 layers, 5 layers store $\min(N, 4096)$ entries, 1 layer stores $N$ entries. At $N = 128K$: ratio = $(5 \times 4096 + 1 \times 128K) / (6 \times 128K) \approx 0.20$. Approximately **5x KV cache reduction**.
-
-The pattern is purely a per-layer configuration. Inference engines implement it by simply capping the KV cache size for sliding-window layers and evicting entries beyond the window.
-
-### 5.3 Serving implications
-
-| Factor | Consequence |
-|---|---|
-| Dense 31B flagship | Simple TP/PP; no EP or all-to-all |
-| MoE 26B-A4B variant | EP required for expert parallelism; all-to-all per MoE layer |
-| All variants multimodal | Image tokens increase KV cache and sequence length |
-| Efficient variants (E4B, E2B) | Single-GPU and on-device serving feasible |
-| Sliding window (from Gemma-3 heritage) | KV cache ~5x smaller than naive at long context |
-
----
-
-## 6. GPT-5 / GPT-5.5 (OpenAI)
-
-Closed-source. Architectural details are inferred from behavior, pricing asymmetries, and limited public statements. The GPT-5 family represents OpenAI's reasoning-first design philosophy: invest large amounts of test-time compute in chain-of-thought search before producing a user-visible answer. Both GPT-5 and GPT-5.5 are reasoning models with extended thinking.
-
-### 6.1 What is known
-
-**GPT-5.5.** The current flagship. Intelligence Index score: **60** -- the highest recorded score on the benchmark. Priced at approximately **$11.25/1M tokens** (blended). Supports 922K context window. A reasoning model with extended thinking capabilities, representing the state of the art in closed-source model intelligence.
-
-**GPT-5.** The major release preceding GPT-5.5. A reasoning model with extended thinking, multimodal input (images, audio), and large context windows. Likely MoE-based, as per-token pricing asymmetries (input cheaper than output, output cheaper than reasoning) are consistent with MoE where active parameter counts differ between prompt processing and generation.
-
-**o3 / o4-mini.** Earlier reasoning models that consume variable amounts of "thinking tokens" before emitting visible output. Behavioral analysis suggests:
-
-- A base LLM generates candidate reasoning steps.
-- A search procedure (likely tree-search or best-of-N sampling with verification) explores multiple reasoning paths.
-- The model selects and refines the best path before generating the final answer.
-- Output length varies from 1K to 100K+ reasoning tokens depending on problem difficulty.
-
-### 6.2 Test-time compute scaling
-
-The key innovation is **variable compute at inference**:
-
-| Model | Thinking tokens | Latency | Cost multiplier vs direct |
-|---|---|---|---|
-| GPT-5.5 (direct) | 0 | 1-3s | 1x |
-| GPT-5.5 (extended thinking) | 5K-200K | 5s-5min | 3-200x |
-| GPT-5 (direct) | 0 | 1-3s | 1x |
-| o4-mini (easy) | 1K-5K | 5-30s | 3-10x |
-| o3 (hard problem) | 50K-200K | 30s-5min | 50-200x |
-
-This has profound systems implications: the same model can consume 100x more compute per request depending on problem difficulty. Capacity planning must reason about a distribution over thinking-token counts, not a fixed output length.
-
-### 6.3 Serving implications
-
-| Factor | Consequence |
-|---|---|
-| Variable thinking length | Capacity planning uses a distribution, not a fixed number |
-| GPT-5.5 at $11.25/1M tokens | Highest per-token cost among frontier models |
-| GPT-5.5 Intelligence Index 60 | Sets the ceiling for model intelligence benchmarks |
-| 922K context (GPT-5.5) | Near-1M context requires aggressive KV management |
-| MoE (inferred) | EP required for internal serving |
-| Multimodal input | Vision/audio tokens increase prompt length |
-| Reasoning search | Likely requires multiple parallel generations per request |
-| Pricing asymmetries | Output-heavy workloads dominate cost |
-
----
-
-## 7. Claude Opus 4.7 (Anthropic)
-
-Anthropic's latest frontier model (2026). Claude Opus 4.7 is a reasoning model with extended thinking, representing the most capable model in the Claude lineage. Intelligence Index score: **57**. Priced at approximately **$10.94/1M tokens** (blended). Supports a 1M context window.
-
-### 7.1 What is known
-
-**Claude Opus 4.7.** The current flagship. Extended thinking with controllable reasoning budgets. Best on complex reasoning, math, code, and agentic tasks. Intelligence Index 57 places it second among closed-source models (behind GPT-5.5 at 60) and ahead of Gemini 3.1 Pro Preview (57 at lower cost).
-
-The broader Claude family includes tiered models:
-
-- **Opus tier.** Largest, most capable. Extended thinking with large budgets. Best on complex reasoning, math, and code.
-- **Sonnet tier.** Mid-tier. Balanced performance and cost. Extended thinking with moderate budgets.
-- **Haiku tier.** Smallest, fastest. Minimal or no extended thinking. Optimized for throughput.
-
-Architectural details are not publicly disclosed. Observable characteristics suggest:
-
-- Likely MoE for Opus and Sonnet (per-token cost asymmetries consistent with MoE).
-- Extended thinking implemented as a long chain-of-thought phase before the visible response, similar to o3's approach but with an explicit budget parameter.
-- Multimodal input (images, documents) integrated natively.
-- Tool use (computer use, code execution) supported natively.
-
-### 7.2 Serving implications
-
-| Factor | Consequence |
-|---|---|
-| Extended thinking budget | Thinking tokens are generated but not visible; still consume KV and compute |
-| 1M context window | KV cache is the dominant cost at full utilization |
-| ~$10.94/1M tokens | Comparable pricing to GPT-5.5; both premium tier |
-| Tiered model sizes | Routing layer can direct requests to appropriate tier |
-| MoE (inferred) | EP for internal serving |
-| Tool / computer use | Multi-turn agent loops; KV cache persists across tool invocations |
-
----
-
-## 8. Gemini-3 / 3.1 (Google DeepMind)
-
-Google's Gemini-3/3.1 family (2025-2026) represents the latest generation of Google's native multimodal architecture: a single model processes text, images, audio, and video in a unified context window.
-
-### 8.1 What is known
-
-- **Gemini 3.5 Flash (GA at I/O, May 2026).** Frontier-level intelligence at ~4× the speed of comparable models. $1.50/$9 per 1M tokens, 1M context, 76.2% Terminal-Bench 2.1 — beats Gemini 3.1 Pro on coding and agentic benchmarks despite being the Flash tier.
-- **Gemini 3.1 Pro Preview.** Intelligence Index score: **57**. Priced at **$4.50/1M tokens**. Supports 1M context window. Strong price-performance — matching Claude Opus 4.7's intelligence score at less than half the cost. Native multimodal input and output (text, images, audio, video).
-- **Gemini-3 Pro / Flash.** The preceding generation in the same family. Strong on long-context benchmarks, multimodal reasoning, and code. Flash variant optimized for throughput.
-- Both generations likely use MoE (pricing asymmetries and throughput characteristics consistent with MoE).
-- Google's infrastructure advantages (TPU v5p/v6 pods, massive interconnect) enable serving at context lengths (1M+) that are impractical on most GPU clusters.
-- "Thinking budget" feature similar to Claude's extended thinking.
-
-### 8.2 Serving implications
-
-| Factor | Consequence |
-|---|---|
-| 1M context | KV cache is the dominant cost; compression essential |
-| $4.50/1M tokens (3.1 Pro Preview) | Best price-performance among frontier models |
-| Native multimodal | Image/audio/video tokens increase sequence length |
-| MoE (inferred) | EP across TPU pods |
-| Thinking budget | Variable thinking-token output length |
-| TPU-native | Google serves internally on TPU; external API only |
-
----
-
-## 9. Mistral (Medium 3.5 / Small 4 / Magistral)
-
-Mistral AI's mid-2026 lineup spans general-purpose and reasoning-focused models. While not competing at the very top of the Intelligence Index, Mistral models are widely deployed in European enterprise and regulated environments.
-
-### 9.1 Model variants
-
-| Variant | Type | Intelligence Index | Notes |
-|---|---|---|---|
-| Mistral Medium 3.5 | General-purpose | 39 | Mid-tier general model |
-| Mistral Small 4 | General-purpose | 28 | Small, fast, cost-effective |
-| Magistral Medium 1.2 | Reasoning-focused | 27 | Extended chain-of-thought reasoning |
-
-### 9.2 Serving implications
-
-| Factor | Consequence |
-|---|---|
-| Smaller model sizes | Single-GPU or small-cluster serving feasible |
-| Reasoning variant (Magistral) | Variable output length as with other reasoning models |
-| European deployment focus | Data residency and sovereignty considerations |
-| Competitive pricing | Budget-friendly alternative to frontier models |
-
----
-
-## 10. Kimi K2.6 (Moonshot AI)
-
-Kimi K2.6, from Moonshot AI (China), is the **highest-ranked open-weights model** on the Intelligence Index with a score of **54**, surpassing DeepSeek-V4 Pro, Qwen3.6 Max Preview, and Llama-4 Muse Spark (all at 52). Priced at approximately **$1.71/1M tokens** (blended), it offers remarkable cost efficiency -- approximately **6-7x cheaper than GPT-5.5** at roughly **90% of its intelligence score** (54 vs 60).
-
-### 10.1 Key characteristics
-
-- **Intelligence Index: 54** -- highest among open-weights models.
-- **~$1.71/1M tokens** -- most cost-effective high-intelligence model available.
-- **6-7x cheaper than GPT-5.5** at ~90% of its intelligence score.
-- From Moonshot AI, one of China's leading AI labs.
-- The K2 family has seen rapid iteration: K2, K2.5, and K2.6 represent successive capability improvements.
+A recurrent update has a fixed-size state for each active sequence. An attention layer can keep a growing set of addressable positions even when each query reads a sparse subset. A hybrid deployment needs both kinds of storage.
 
 ### 10.2 Serving implications
 
-| Factor | Consequence |
-|---|---|
-| Highest open-weights intelligence | Default choice for cost-sensitive high-quality deployments |
-| ~$1.71/1M tokens | Disruptive pricing vs closed-source models of similar quality |
-| Rapid iteration cycle | Infrastructure must accommodate frequent model swaps |
-| Open weights | Self-hosting feasible; no API dependency |
-
----
+For a fixed number of sequences, compare memory at two or more sequence lengths. The slope estimates the per-token cache cost. The intercept includes recurrent state and fixed allocations. Hold model placement and allocator configuration fixed when comparing runs.
 
 ### 10.3 Hybrid attention in Kimi K3 and K3.1 Pro
 
@@ -463,160 +221,25 @@ Moonshot's K3 uses recurrent Kimi Delta Attention (KDA) alongside gated multi-he
 
 **Worked memory slope.** Suppose each KDA layer uses 256 KiB of recurrent state per sequence and each DSA layer stores 256 bytes per history token including its index payload. These are illustrative layout sizes. The KDA portion is $69\cdot256$ KiB $=17.25$ MiB. At 4,096 tokens the DSA portion is $24\cdot4096\cdot256$ bytes $=24$ MiB, for 41.25 MiB total before allocator overhead. At 8,192 tokens the KDA state stays at 17.25 MiB and the DSA portion grows to 48 MiB, totaling 65.25 MiB. Hold active sequences fixed and sweep context length to measure that slope. A separate batch-size sweep reveals fixed state per sequence and allocator rounding.
 
-## 11. Cross-Model Comparison
+## 11. Cross-model comparison
 
-### 11.1 Intelligence Index and Pricing
-
-| Model | Open? | Intelligence Index | Price (/1M tokens) | Context | Notes |
-|---|---|---|---|---|---|
-| GPT-5.5 | No | **60** | ~$11.25 | 922K | Highest recorded intelligence |
-| Claude Opus 4.7 | No | **57** | ~$10.94 | 1M | Second-highest closed-source |
-| Gemini 3.1 Pro Preview | No | **57** | ~$4.50 | 1M | Best price-performance among frontier |
-| Kimi K2.6 | Yes | **54** | ~$1.71 | -- | Highest open-weights; 6-7x cheaper than GPT-5.5 |
-| DeepSeek-V4 Pro | Yes | **52** | historical snapshot | 1M | compressed-context architecture in §1.7 |
-| Qwen3.6 Max Preview | Yes | **52** | -- | -- | Tied top open-weights |
-| Llama-4 Muse Spark | Yes | **52** | -- | -- | Tied top open-weights |
-| Qwen3.6 Plus | Yes | 50 | -- | -- | Strong mid-tier open |
-| Qwen3.6 27B | Yes | 46 | -- | -- | Dense, efficient |
-| Mistral Medium 3.5 | Partial | 39 | -- | -- | Enterprise / European focus |
-| Mistral Small 4 | Partial | 28 | -- | -- | Budget-friendly |
-| Magistral Medium 1.2 | Partial | 27 | -- | -- | Reasoning-focused |
-
-### 11.2 Architecture Comparison
-
-| Model | Total params | Active params | MoE? | Context | Attention type | Positional encoding | KV cache per token (approx.) |
-|---|---|---|---|---|---|---|---|
-| DeepSeek-V3 | 671B | 37B | 256+1, top-8 | 128K | MLA | decoupled RoPE | 70,272 B at two bytes/element |
-| DeepSeek-V4-Pro | 1.6T | 49B | 384 routed, top-6 | 1M | CSA + HCA | see config | layer-dependent |
-| DeepSeek-R1 | 671B | 37B | 256+1, top-8 | 128K | MLA | RoPE (decoupled) | ~70 KB (61 layers) |
-| Llama-4 Scout | 109B | 17B | 16, top-1 | **10M** | GQA + chunked | iRoPE | ~200 KB (est.) |
-| Llama-4 Maverick | 400B | 17B | 128, top-1 | 1M | GQA + chunked | iRoPE | ~200 KB (est.) |
-| Llama-4 Muse Spark | -- | -- | -- | -- | -- | -- | -- |
-| Qwen3.5 397B | 397B | 17B | 128, top-8 | 128K | GQA | RoPE | ~250 KB (est.) |
-| Qwen3.6 35B A3B | 35B | 3B | MoE | -- | GQA | RoPE | -- |
-| Qwen-3-235B | 235B | 22B | 128, top-8 | 128K | GQA | RoPE | ~250 KB (est.) |
-| Gemma-4 31B | 31B | 31B | No (dense) | -- | Sliding window | RoPE | -- |
-| Gemma-4 26B-A4B | 26B | 4B | MoE | -- | -- | -- | -- |
-| GPT-5.5 | Undisclosed | Undisclosed | Likely MoE | 922K | GQA (inferred) | RoPE (inferred) | Undisclosed |
-| GPT-5 | Undisclosed | Undisclosed | Likely MoE | ~256K (est.) | GQA (inferred) | RoPE (inferred) | Undisclosed |
-| Claude Opus 4.7 | Undisclosed | Undisclosed | Likely MoE | 1M | Undisclosed | Undisclosed | Undisclosed |
-| Gemini 3.1 Pro Preview | Undisclosed | Undisclosed | Likely MoE | 1M | Undisclosed | Undisclosed | Undisclosed |
-| Mistral Medium 3.5 | -- | -- | -- | -- | -- | -- | -- |
-| Kimi K2.6 | -- | -- | MoE (inferred) | -- | -- | -- | -- |
-
-Notes: KV cache estimates assume FP16 and include all layers. Closed-model entries are based on public signals and may not be accurate. The "total-A-active" notation (e.g., 397B A17B) has become the industry standard for describing MoE models and is used throughout this page.
-
----
-
-## 12. End-to-End Cause and Effect
-
-```mermaid
-%%{init: {"flowchart": {"defaultRenderer": "elk", "nodeSpacing": 60, "rankSpacing": 60, "htmlLabels": false}}}%%
-flowchart TD
-    subgraph Arch["Architectural Decisions"]
-        MLA["MLA compression<br/>(DeepSeek-V3)"]
-        MOE256["Fine-grained MoE<br/>256 experts, top-8"]
-        TOP1["Top-1 routing<br/>(Llama-4)"]
-        SLIDE["Sliding window attention<br/>(Gemma-4)"]
-        FP8["FP8 native training"]
-        MTP["Multi-token prediction"]
-        ROPE_NOPE["iRoPE: RoPE + NoPE<br/>(Llama-4)"]
-        THINK["Extended thinking /<br/>test-time compute scaling"]
-        RL_GRPO["GRPO RL<br/>(DeepSeek-R1)"]
-        MOE_STD["MoE as standard<br/>(total-A-active notation)"]
-        COST_RACE["Cost efficiency race<br/>(Kimi K2.6: $1.71/1M)"]
-    end
-
-    subgraph Sys["Systems Consequences"]
-        KV_SMALL["KV cache 8-30x smaller"]
-        EP_MANDATORY["EP mandatory<br/>(15K+ experts)"]
-        ALLTOALL["All-to-all per MoE layer"]
-        SPEC_DECODE["Built-in speculative decode<br/>(1.8x speedup)"]
-        LOAD_BALANCE["Aux-loss-free balancing"]
-        LONG_CTX["10M+ context feasible"]
-        KV_MED["KV cache ~5x reduction<br/>(Gemma-4)"]
-        VAR_OUTPUT["Variable output length<br/>(100x cost range)"]
-        REASON_COST["Reasoning tokens dominate cost"]
-        ONLINE_SAMPLE["Online sampling inside<br/>training loop"]
-    end
-
-    subgraph Serving["Serving Decisions"]
-        DISAGG["Prefill/decode disaggregation"]
-        BIG_BATCH["Large batch to amortize EP"]
-        TIERED["Tiered model serving<br/>(R1 distills, Claude tiers)"]
-        CAP_PLAN["Capacity planning via<br/>output-length distributions"]
-        COST_OPT["Cost-optimized routing<br/>(open vs closed)"]
-    end
-
-    MLA --> KV_SMALL
-    MOE256 --> EP_MANDATORY
-    MOE256 --> ALLTOALL
-    TOP1 --> LOAD_BALANCE
-    SLIDE --> KV_MED
-    FP8 --> KV_SMALL
-    MTP --> SPEC_DECODE
-    ROPE_NOPE --> LONG_CTX
-    THINK --> VAR_OUTPUT
-    RL_GRPO --> ONLINE_SAMPLE
-    RL_GRPO --> REASON_COST
-    MOE_STD --> EP_MANDATORY
-    COST_RACE --> COST_OPT
-
-    KV_SMALL --> BIG_BATCH
-    ALLTOALL --> DISAGG
-    VAR_OUTPUT --> CAP_PLAN
-    REASON_COST --> DISAGG
-    ONLINE_SAMPLE --> TIERED
-    KV_MED --> BIG_BATCH
-    LONG_CTX --> DISAGG
-    EP_MANDATORY --> BIG_BATCH
-```
-
----
-
-## 13. Numbers to memorize
-
-| Quantity | Value | Context |
+| Model | What grows with sequence length? | What to measure separately |
 |---|---|---|
-| DeepSeek-V4-Pro total params | 1.6T | weight storage budget |
-| DeepSeek-V4-Pro active params | 49B | per-token compute |
-| V4-Pro routed experts | 384, top-6 | budget using active and resident experts separately |
-| V4-Pro context length | 1M tokens | size the local window and compressed history per layer |
-| MLA KV cache (DeepSeek-V3) | 70 KB/token | 61 layers $\times$ (512+64) latent $\times$ 2 bytes |
-| Dense MHA KV (equivalent) | ~600 KB/token | Same head count, no compression |
-| MLA compression ratio vs MHA | ~8.5x | 70 KB vs 600 KB per token (total KV including RoPE; per-layer latent-only ratio is ~64x) |
-| DeepSeek-V3 training cost | ~$5.5M | 14.8T tokens on H800 cluster |
-| DeepSeek-V3 training tokens | 14.8T | FP8 native |
-| MTP acceptance rate | workload dependent | record accepted drafts per verify call |
-| MTP decode speedup | workload dependent | include draft, verification and rollback time |
-| DeepSeek-V3 routed expert instances | 256 × 58 = 14,848 | one router per MoE layer |
-| Llama-4 Scout total params | 109B | 16 experts, top-1 |
-| Llama-4 Scout context | **10M** | Largest publicly available; iRoPE + chunked attention |
-| Llama-4 Maverick total params | 400B | 128 experts, top-1 |
-| Llama-4 Muse Spark Intelligence Index | 52 | Top of Llama-4 family |
-| Qwen3.5 397B A17B | 397B total / 17B active | MoE, 128 experts |
-| Qwen3.6 35B A3B | 35B total / 3B active | MoE, smallest active footprint in Qwen family |
-| Qwen3.6 Max Preview Intelligence Index | 52 | Tied top open-weights |
-| Qwen3.6 Plus Intelligence Index | 50 | Strong mid-tier |
-| Qwen3.6 27B Intelligence Index | 46 | Dense variant |
-| Gemma-4 26B-A4B | 26B total / 4B active | MoE variant of Gemma-4 |
-| GPT-5.5 Intelligence Index | **60** | Highest recorded |
-| GPT-5.5 price | ~$11.25/1M tokens | Premium pricing |
-| GPT-5.5 context | 922K | Near-1M context |
-| Claude Opus 4.7 Intelligence Index | 57 | Second-highest closed-source |
-| Claude Opus 4.7 price | ~$10.94/1M tokens | Premium pricing |
-| Claude Opus 4.7 context | 1M | Full 1M context |
-| Gemini 3.1 Pro Preview Intelligence Index | 57 | Matches Claude Opus 4.7 |
-| Gemini 3.1 Pro Preview price | ~$4.50/1M tokens | **Best price-performance among frontier** |
-| Kimi K2.6 Intelligence Index | **54** | **Highest open-weights** |
-| Kimi K2.6 price | ~$1.71/1M tokens | **6-7x cheaper than GPT-5.5** at ~90% of intelligence |
-| Mistral Medium 3.5 Intelligence Index | 39 | Enterprise focus |
-| Reasoning model output range | 5K-100K tokens | 10-100x vs chat (100-300) |
-| GRPO model copies in memory | 2 (policy + ref) | vs 4 for PPO (+ reward + critic) |
-| FP8 training wall-clock savings | 20-40% | vs BF16 at frontier scale |
-| Open MoE models at frontier | 5+ families | DeepSeek-V4 Pro, Llama-4, Qwen-3/3.5/3.6, Gemma-4, Kimi K2.6 |
-| Dense frontier open models | 2+ families | Gemma-4 31B, Qwen3.6 27B |
-| Typical EP degree for 256-expert MoE | 8-32 GPUs | All-to-all bandwidth bound |
+| DeepSeek-V3 | Latent and positional key at each layer | Replication across ranks |
+| DeepSeek-V4-Pro | Compressed context at layer-specific rates | Local window and index state |
+| Qwen4-35B-A3B | Candidate blocks and addressable history in QSA layers | Recurrent state and n-gram lookup traffic |
+| Gemma 4 | Global context, plus local windows until full | Unified KV layout and embedding tables |
+| Kimi K3.1 Pro | Sparse attention history and index | Fixed KDA state per sequence |
+
+## 12. Follow the latency cost
+
+On a prefill trace, attribute time to projections, history indexing, attention, expert dispatch, and expert compute. On decode, measure those same stages at several context lengths and active batch sizes. A sparse attention layer can spend less time on selected KV reads and more time on indexing as the history grows. Count both stages before extrapolating.
+
+## 13. Compare checkpoints at a fixed workload
+
+Replay a fixed set of prompts with the same answer-quality criterion and generation limits. Keep prompt length, output length, cache hits, and any tool calls in the trace. For a hosted API, report observed usage and the dated price schedule. For a self-hosted checkpoint, include the number and type of accelerators, precision, parallelism, and achieved request rate. A cost per successful task uses all attempted requests in the numerator and only successful completions in the denominator.
+
+For example, suppose two runs each attempt 100 tasks. A spends 12 units and succeeds 80 times. B spends 13 units and succeeds 90 times. A costs 0.15 per success and B costs about 0.144. Check the latency target separately before choosing a deployment.
 
 ---
 
@@ -626,58 +249,21 @@ flowchart TD
 
 At 70,272 bytes/token, the raw KV payload for 32,768 tokens is 2.145 GiB per sequence and 137.25 GiB for 64 sequences. Weights need their own budget. Even a one-byte-per-parameter estimate for 671B weights is 671 GB, already larger than eight 80 GB GPUs before KV or temporary buffers.
 
-**Problem 2.** *Llama-4 Scout claims 10M context. How much KV cache does a single 10M-token sequence require if per-token KV is approximately 200 KB?*
+**Problem 2.** *How much state can a long context consume?*
 
-$200 \text{ KB} \times 10^7 = 2 \times 10^{12}$ bytes = **2 TB** for a single sequence. This exceeds the HBM of an 8xH100 node (640 GB). Serving 10M context requires either: (a) offloading KV to host RAM or SSD with pipelined attention, (b) aggressive KV compression beyond what GQA provides, or (c) chunked sparse attention that only loads a subset of KV entries per layer. The 10M context claim is real but assumes systems-level KV management that goes far beyond naive GPU-resident serving.
+Take a toy full-history layout at 200,000 bytes per token. Ten million positions consume $200{,}000\cdot10^7=2$ TB in decimal units. For a real model such as Scout, inspect the chunking rules and compute the number of live positions at each layer before applying that estimate.
 
-**Problem 3.** *A reasoning model (o3-class) uses an average of 30K thinking tokens per request. If the base model has per-token KV of 100 KB and you serve at batch 16, how much KV memory is consumed?*
+**Problem 3.** *How much spare capacity does one unusually long response need?*
 
-Average sequence length = thinking + output $\approx$ 30K + 500 = 30.5K tokens. Per-sequence KV: $100 \text{ KB} \times 30500 = 2.95$ GB. At batch 16: $2.95 \times 16 = 47.2$ GB. This is manageable. But the distribution matters: some requests use 200K thinking tokens, consuming $100 \text{ KB} \times 200000 = 19.1$ GB each. A single long-reasoning request at batch 16 can consume 19.1 GB, leaving only 47.2 - 19.1 = 28.1 GB for the other 15 sequences. The inference scheduler must either (a) isolate long-reasoning requests in a separate pool, or (b) evict completed sequences aggressively to make room for long ones. This is why disaggregated serving with separate prefill and decode pools is valuable for reasoning workloads.
+With 100,000 payload bytes per token, 16 sequences of 30,500 tokens each occupy 48.8 GB. If one grows to 200,000 tokens, it adds 169,500 tokens or 16.95 GB. The batch now needs 65.75 GB, before metadata. An engine that admitted the batch into a 60 GB pool would need to reclaim at least 5.75 GB or move work elsewhere.
 
 **Problem 4.** *How much inter-rank expert dispatch traffic does one V3 token generate at EP=8?*
 
 A BF16 hidden vector of width 7,168 occupies 14,336 bytes. Eight expert choices may include local experts and several experts on the same destination rank. An implementation that packs one vector per remote rank sends between zero and seven remote copies, or up to 100,352 bytes for dispatch. One that sends one copy per expert can send eight copies, or 114,688 bytes. Return traffic is additional. Measure distinct destinations and dispatch payload per rank on the real routing trace before dividing by usable network bandwidth.
 
-**Problem 5.** *Gemma-3-27B (precursor to Gemma-4) uses 5:1 sliding window with W=4096. Calculate the KV cache reduction ratio at N=128K context vs full attention.*
+**Problem 5.** *What can a local-window cache save?*
 
-Full attention: 62 layers $\times$ N tokens of KV cache.
-
-Sliding window: In each group of 6 layers, 5 local layers store $\min(N, W) = 4096$ entries, 1 global layer stores $N$ entries.
-
-Total KV entries = $\frac{62}{6} \times (5 \times 4096 + 1 \times N) \approx 10.33 \times (20480 + N)$.
-
-At $N = 128K = 131072$:
-
-- Sliding: $10.33 \times (20480 + 131072) = 10.33 \times 151552 = 1.57M$ entries.
-- Full: $62 \times 131072 = 8.13M$ entries.
-- Ratio: $1.57M / 8.13M = 0.193$.
-
-**~5.2x reduction.** The local layers dominate the count, and their fixed window of 4096 makes the savings dramatic at long context.
-
----
-
-## 15. References
-
-- DeepSeek-AI, "DeepSeek-V3 Technical Report," December 2024.
-- [DeepSeek-V4-Pro release and technical report](https://huggingface.co/deepseek-ai/DeepSeek-V4-Pro).
-- DeepSeek-AI, "DeepSeek-R1: Incentivizing Reasoning Capability in LLMs via Reinforcement Learning," January 2025.
-- DeepSeek-AI, "DeepSeekMoE: Towards Ultimate Expert Specialization in Mixture-of-Experts Language Models," 2024.
-- Meta AI, "Llama-4 Model Card and Release Notes," April 2025.
-- Meta AI, "Llama-4 Muse Spark Release," 2026.
-- Qwen Team, "Qwen-3 Technical Report," June 2025.
-- Qwen Team, "Qwen-3.5 / 3.6 Technical Reports," 2025-2026.
-- Google DeepMind, "Gemma-3 Technical Report," February 2025.
-- Google DeepMind, "Gemma-4 Technical Report," 2026.
-- OpenAI, "GPT-5 and GPT-5.5 System Cards," 2025-2026.
-- Anthropic, "Claude Opus 4.7 Release Notes," 2026.
-- Google DeepMind, "Gemini-3 / 3.1 Pro Technical Reports," 2025-2026.
-- Mistral AI, "Mistral Medium 3.5 and Small 4 Release Notes," 2026.
-- Mistral AI, "Magistral Medium 1.2 Release Notes," 2026.
-- Moonshot AI, "Kimi K2 / K2.5 / K2.6 Technical Reports," 2025-2026.
-- Shazeer et al., "Outrageously Large Neural Networks: The Sparsely-Gated Mixture-of-Experts Layer," ICLR 2017.
-- DeepSeek-AI, "DeepSeekMath: Pushing the Limits of Mathematical Reasoning in Open Language Models," 2024 (origin of GRPO).
-- AI21 Labs, "Jamba-1.5: Hybrid SSM-Transformer Architecture," 2025.
-- Schulman et al., "Proximal Policy Optimization Algorithms," 2017.
+Suppose five local layers and one global layer store equal bytes per position. Use a 1,024-token local window and 131,072 tokens of context. A window-aware cache holds $5\cdot1{,}024+131{,}072=136{,}192$ token-layer entries. Full retention would require $6\cdot131{,}072=786{,}432$. The toy layout therefore retains 17.32% of the entries. For an actual Gemma checkpoint, use its layer map and per-layer byte counts.
 
 ---
 

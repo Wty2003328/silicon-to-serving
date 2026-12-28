@@ -36,13 +36,15 @@ Note: Reasoning_Models was moved here from L6 (it is primarily a post-training s
 
 | L7 fact | Higher-layer consequence |
 |---|---|
-| ZeRO-3 partitions all states across ranks | Training memory scales as O(1/rank); same math applies to serving |
-| TP communication volume = 2*batch*seq*hidden/tube | TP within NVL72 rack avoids cross-rack traffic |
-| FP8 training with delayed scaling | Same quantized weights flow directly to FP8 inference (L8) |
-| DPO eliminates the reward model | Simpler alignment pipeline; but PPO still wins on some tasks |
-| GRPO group sampling reduces variance | Lower-cost RL for reasoning training |
-| Reasoning models use 5-10x more tokens at inference | Serving cost increases proportionally (L8) |
-| Checkpoint -> safetensors for serving | Storage format bridges training and serving (L4, L8) |
+| ZeRO-3 partitions parameters, gradients and optimizer state | Estimate a memory peak including gathered layers, activations and temporary buffers. |
+| [MoonEP temporary replicas](01_Parallelism_Strategies.md#45-temporary-expert-replicas-with-moonep) | Compare the cost of moving an expert with the traffic and queueing it saves. |
+| FP8 training with delayed scaling | Check exported weights, calibration and the serving kernel's scale layout. |
+| DPO uses paired preferences | Compare policy and reference log odds on both answers. |
+| [AsyncGRPO tree packing](05_Modern_Post_Training.md#91-tree-packing-for-asyncgrpo) | Shared prompt work falls while each sampled answer still needs its own reward. |
+| Reasoning models spend extra decode steps | Measure reasoning tokens and visible tokens separately. |
+| Checkpoint export | Check sharding, dtype and tokenizer against the inference engine. |
+
+The December 27, 2026 review covers Megatron Core 0.21, Transformer Engine 2.22 and TRL 1.20. The linked examples use specific release behavior.
 
 ---
 

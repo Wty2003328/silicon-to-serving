@@ -169,39 +169,31 @@ The transfer payload is the entire prefill KV cache. For a model with $L$ layers
 
 $$\text{KV\_bytes} = 2 \cdot S \cdot L \cdot H_{kv} \cdot d \cdot b$$
 
-| Model | $L$ | $H_{kv}$ | $d$ | KV/tok (FP16) | $S=2K$ | $S=8K$ | $S=32K$ |
-|-------|-----|-----------|-----|---------------|--------|--------|---------|
-| Llama-3-8B | 32 | 8 | 128 | 128 KB | 256 MB | 1 GB | 4 GB |
-| Llama-3-70B | 80 | 8 | 128 | 320 KB | 640 MB | 2.5 GB | 10 GB |
-| Llama-3-405B | 126 | 8 | 128 | 504 KB | 1 GB | 4 GB | 16 GB |
-| DeepSeek-V3 (MLA) | 61 | latent 512 | — | ~70 KB | 140 MB | 560 MB | 2.2 GB |
+For MHA or GQA the formula above counts keys and values separately. For compressed MLA use one shared latent plus a positional key. Below, 2K means 2,048 tokens and each element takes two bytes.
 
-DeepSeek-V3 with Multi-head Latent Attention (MLA) compresses the KV cache by ~5–7×, reducing the transfer payload proportionally. This is one reason MLA architectures are particularly attractive for disaggregated serving.
+| Layout | KiB/token | 2K | 8K | 32K |
+|---|---:|---:|---:|---:|
+| 32 layers, 8 KV heads, width 128 | 128 | 256 MiB | 1 GiB | 4 GiB |
+| 80 layers, 8 KV heads, width 128 | 320 | 640 MiB | 2.5 GiB | 10 GiB |
+| 126 layers, 8 KV heads, width 128 | 504 | 1,008 MiB | 3.9375 GiB | 15.75 GiB |
+| DeepSeek-V3, 61 layers, 512 + 64 | 68.625 | 137.25 MiB | 549 MiB | 2,196 MiB |
 
-### 3.2 Transport options and bandwidth
+### 3.2 Which bandwidth belongs in the denominator?
 
-| Transport | Bandwidth | Latency | Scope | Use case |
-|-----------|-----------|---------|-------|----------|
-| NVLink P2P (intra-node) | 900 GB/s bidirectional | $< 1\;\mu\text{s}$ | Same node | P and D on same server |
-| NVLink fabric (NVL72) | 1.8 TB/s aggregate per GPU | $< 5\;\mu\text{s}$ | Same rack | P and D in NVL72 rack |
-| InfiniBand NDR (400G) | ~50 GB/s per port | ~5 $\mu\text{s}$ | Cross-node | Multi-node disaggregation |
-| InfiniBand XDR (800G) | ~100 GB/s per port | ~5 $\mu\text{s}$ | Cross-node | Newer clusters |
-| RoCE v2 (Ethernet) | 25–50 GB/s | ~10 $\mu\text{s}$ | Cross-node | Cost-sensitive |
-| TCP (fallback) | 5–12 GB/s | 50–200 $\mu\text{s}$ | Anywhere | Development only |
+Use sustained **one-way** payload bandwidth across the actual path. A 400 Gb/s port has a 50 GB/s line-rate ceiling before protocol overhead. An advertised bidirectional GPU total sums simultaneous sends and receives. Multiple rails help only when the data can be striped and the endpoints support that throughput.
 
 ### 3.3 Transfer time budget
 
-For a Llama-3-70B request with $S = 4096$ prompt tokens, KV payload $\approx 1.25$ GB:
+The second row at 4,096 tokens is 1.25 GiB or 1,342,177,280 bytes. Suppose the prefill takes 200 ms. What fraction of that time would an additional unpipelined copy consume?
 
-| Transport | Transfer time | As fraction of TTFT (200 ms) |
-|-----------|---------------|-------------------------------|
-| NVLink P2P | 1.4 ms | 0.7% |
-| NVL72 fabric | 0.7 ms | 0.4% |
-| IB NDR | 25 ms | 12.5% |
-| IB XDR | 12.5 ms | 6.3% |
-| TCP | 100–250 ms | 50–125% (exceeds budget) |
+| Assumed payload rate | Time to copy | Fraction of 200 ms |
+|---:|---:|---:|
+| 400 GB/s | 3.36 ms | 1.68% |
+| 50 GB/s | 26.84 ms | 13.42% |
+| 25 GB/s | 53.69 ms | 26.84% |
+| 10 GB/s | 134.22 ms | 67.11% |
 
-NVLink intra-node and NVL72 transfers are nearly free relative to TTFT. InfiniBand NDR is manageable but consumes a significant fraction of the TTFT budget. TCP-based transfer is a non-starter for disaggregation.
+Under a 20 ms copy budget you need at least 67.11 GB/s without overlap. The next section asks how much you can hide.
 
 ---
 
@@ -219,52 +211,26 @@ flowchart TD
     subgraph PG["Prefill GPU"]
         KV1["KV tensor (HBM)<br/>~3.3 TB/s"]
     end
-    subgraph NET["Network fabric<br/>~50-900 GB/s"]
+    subgraph NET["Network fabric"]
         direction LR
         TX["NIC Tx"] --> FAB["fabric"] --> RX["NIC Rx"]
     end
     subgraph DG["Decode GPU"]
         KV2["KV tensor (HBM)<br/>~3.3 TB/s"]
     end
-    KV1 -->|"DMA · PCIe/NVLink<br/>~64-900 GB/s"| TX
-    RX -->|"DMA · PCIe/NVLink<br/>~64-900 GB/s"| KV2
+    KV1 -->|"DMA via PCIe"| TX
+    RX -->|"DMA via PCIe"| KV2
     classDef hbm fill:#dbeafe,stroke:#1d4ed8,color:#000
     classDef net fill:#fde68a,stroke:#b45309,color:#000
     class KV1,KV2 hbm
     class TX,FAB,RX net
 ```
 
-1. **GPU HBM $\to$ NIC DMA**: the KV tensor data is read from GPU HBM via PCIe (64 GB/s) or NVLink (900 GB/s) to the NIC's transmit buffer. With GPUDirect RDMA, the NIC reads directly from GPU-registered memory -- no CPU involvement.
-2. **Fabric traversal**: the NIC transmits the data across InfiniBand or RoCE fabric. Bandwidth is determined by the link speed (50--400 GB/s per NIC port).
-3. **NIC $\to$ GPU HBM DMA**: the receiving NIC writes the data directly into the decode GPU's HBM via GPUDirect RDMA.
+1. Register the source and destination buffers. With GPUDirect RDMA the source NIC reads GPU memory through the device interconnect without staging the payload in host RAM.
+2. Send the payload over the fabric. The slowest segment and competing flows limit sustained throughput.
+3. The destination NIC writes into the registered GPU buffer. Signal completion before the consumer reads it.
 
-**Without GPUDirect RDMA (fallback path):**
-```ascii-graph
-GPU_P --PCIe--> CPU_P --socket/network--> CPU_D --PCIe--> GPU_D
-```
-This adds two CPU memory copies and doubles the latency. Only used when GPUDirect is not available (older GPUs, misconfigured drivers).
-
-**Overlapping transfer with compute.** The key optimization is to pipeline KV transfer with prefill computation so the transfer is not on the critical path:
-
-- While the prefill GPU computes layer $l+1$, the NIC simultaneously transfers layer $l$'s KV.
-- The NIC transfer uses a separate DMA engine that does not consume GPU compute units.
-- On the decode side, the GPU begins processing layer $l$ as soon as its KV arrives, without waiting for later layers.
-- This creates a three-stage pipeline per layer: **compute prefill $l+1$** $\parallel$ **transfer KV $l$** $\parallel$ **decode layer $l-k$** (for some lag $k$).
-
-Effective transfer overhead is the **unhidden tail**: the last layer's KV cannot be overlapped with any subsequent prefill compute because prefill is done. This tail is $t_{\text{xfer, one layer}}$, which for 70B is $\sim 0.02$ ms on NVLink -- negligible.
-
-**Bandwidth calculation for real-time transfer.** For the transfer to not dominate TTFT, the transfer time must be a small fraction of the prefill time:
-
-$$\frac{\text{KV\_bytes}}{\beta_{\text{fabric}}} \le f \cdot t_{\text{prefill}}$$
-
-where $f$ is the acceptable fraction (typically 0.1--0.2). For 70B at $S = 4096$:
-
-| Fabric | $\beta$ | KV transfer time | Prefill time | Fraction | Feasible? |
-|--------|---------|------------------|--------------|----------|-----------|
-| NVLink P2P | 900 GB/s | 1.4 ms | 200 ms | 0.7% | Yes |
-| IB NDR (400G) | 50 GB/s | 25 ms | 200 ms | 12.5% | Yes (with pipelining, nearly zero) |
-| RoCE 200G | 25 GB/s | 50 ms | 200 ms | 25% | Marginal (pipelining helps) |
-| TCP 100G | 10 GB/s | 125 ms | 200 ms | 62.5% | No |
+A host-staged fallback adds copies and synchronization. Time it separately. To start moving data earlier, send each layer’s KV once computed. The next layer can run during the copy. The decoder still needs the sampled first token or logits from the final prefill layer before advancing the same request.
 
 ### 4.2 NIXL (NVIDIA Inference Xfer Library)
 
@@ -297,18 +263,15 @@ gantt
     Transfer KV Layer 2       :x2, 30, 32
     Transfer KV Layer 3       :x3, 40, 42
 
-    section Decode GPU
-    Decode Layer 0            :d0, 12, 14
-    Decode Layer 1            :d1, 22, 24
-    Decode Layer 2            :d2, 32, 34
-    Decode Layer 3            :d3, 42, 44
+section Decode GPU
+    Wait for token and all KV :d0, 0, 42
+    Decode Layer 0            :d1, 42, 44
+    Decode Layer 1            :d2, 44, 46
+    Decode Layer 2            :d3, 46, 48
+    Decode Layer 3            :d4, 48, 50
 ```
 
-Each layer's KV is transferred as soon as the prefill of that layer completes. The decode side begins its forward pass on layer $l$ as soon as the KV for layer $l$ arrives. The transfer of layer $l$ is fully hidden behind the prefill compute of layer $l+1$. The **visible transfer latency** reduces to:
-
-$$t_{\text{visible}} \approx \max(0,\; t_{\text{xfer, per layer}} - t_{\text{prefill, per layer}})$$
-
-On NVLink where per-layer transfer ($\sim 0.5$ ms) is much faster than per-layer prefill ($\sim 5$ ms), visible latency is zero. On InfiniBand, some tail layers may not be fully hidden.
+Read the diagram in arbitrary time units. Prefill finishes at 40. If the worker waits for the full cache before decode, the final copy finishes at 42. Serializing all four copies after prefill would finish at 48. Pipelining hides six units and leaves two visible. A decoder that can consume per-layer arrivals still needs the first output token before it starts.
 
 **Memory management at the decode side.** When KV blocks arrive at the decode worker:
 
@@ -330,7 +293,7 @@ The transfer must **reshape** the KV from the source TP layout to the destinatio
 1. **Gather-then-scatter**: prefill side runs an all-gather to reconstruct full KV per layer, then each decode GPU pulls its shard. Simple but temporarily uses more memory on the prefill side.
 2. **Manifest-based scatter-gather**: build a logical map from (layer, head) to (source GPU, destination GPU). Each destination GPU pulls its needed shards directly from the relevant source GPUs. No all-gather, optimal bandwidth, but more complex routing.
 
-Production systems (Dynamo, llm-d) use approach 2. The manifest is a small data structure (a few KB) exchanged out-of-band before the transfer begins.
+Ask the connector which source and destination layouts it supports. With eight heads, each of four source ranks sends two heads. A destination rank in a two-way split must assemble four heads from two sources. Some layouts replicate heads, in which case this mapping changes.
 
 ### 4.5 GPUDirect RDMA path
 
@@ -369,67 +332,25 @@ where $\eta_p$ is the achieved fraction of peak (typically 0.4–0.6 due to atte
 
 ### 5.2 Decode pool
 
-Total decode tokens per second: $\lambda \cdot S_d$ (where $S_d$ is average output length).
+A batch of $B$ sequences emits $B$ tokens per step if each sequence advances once. Assuming the step reads the weights once, divide weight traffic by $B$ when calculating **per-token** traffic. With $c$ bytes of cache per token, $S_p$ prompt tokens and $S_d$ subsequent decode steps, the histories run from $S_p$ through $S_p+S_d-1$.
 
-Bytes moved per decode step per sequence: $W_{\text{bytes}} + \text{KV}(S)$, where $S$ grows from $S_p$ to $S_p + S_d$.
+$$\bar{Q}_d = W_{\rm bytes}/B + c(S_p+(S_d-1)/2)$$
 
-Average bytes per decode token across the sequence lifetime:
+Multiply by $\lambda S_d$ tokens/s, then divide by sustained bytes/s per device. Round up to whole replica groups and check memory. A partially filled batch raises weight traffic per token.
 
-$$\bar{Q}_d = W_{\text{bytes}} + \text{KV}_{\text{per\_tok}} \cdot \left(S_p + \frac{S_d}{2}\right)$$
+### 5.3 Worked example with short outputs
 
-Aggregate bytes per second: $\Phi_d = \lambda \cdot S_d \cdot \bar{Q}_d$.
+Assume 200 requests/s, 2,000 input tokens and 300 decode steps each. Use 140 GB of weights, 327,680 bytes of FP16 GQA cache per token and batches of 32. Suppose each GPU sustains 495 TFLOP/s for prefill projections and 2.5125 TB/s for decode reads. All bandwidth calculations here use decimal units.
 
-Number of decode GPUs:
+1. Prefill projections demand `200 × 2 × 70 billion × 2,000 = 56,000 TFLOP/s`. Dividing by 495 gives 113.13 devices, so at least 114 before replica rounding.
+2. Decode needs 60,000 tokens/s. Each token costs `140 / 32 + 0.00032768 × 2,149.5 ≈ 5.079 GB`. That is 304,761 GB/s, about **305 TB/s**. Divide by 2.5125 to get just over 121 devices, so round up to 122.
+3. Suppose four devices form each replica. Round those floors to 116 for prefill and 124 for decode. One full decode batch at the end needs about `32 × 2,300 × 327,680 ≈ 24.12 GB` of KV plus weights. Check the per-rank allocation and the 131.07 GB/s aggregate handoff rate (`200 × 2,000 × 327,680` bytes/s).
 
-$$N_d = \frac{\Phi_d}{\eta_d \cdot \beta_{\text{GPU}}}$$
+### 5.4 Worked example with long outputs
 
-where $\eta_d$ is the achieved fraction of peak HBM bandwidth (typically 0.70–0.85).
+Keep the hardware and batch fixed, but change the workload to 50 requests/s, 500 input tokens and 8,000 decode steps. Projection demand falls to 3,500 TFLOP/s, or eight GPUs after rounding. Decode demand grows to 400,000 tokens/s at about 5.849 GB each. Dividing 2,339.76 TB/s by 2.5125 gives 931.25 devices, or 932 after rounding. The average history grew even as the prompt shrank.
 
-### 5.3 Worked example: Llama-3-70B on H100
-
-Parameters: $\lambda = 200$ req/s, $S_p = 2000$, $S_d = 300$, $W = 140$ GB, $\text{KV}_{\text{per\_tok}} = 320$ KB, $b = 2$ (FP16).
-
-**Prefill pool:**
-
-$$\Phi_p = 200 \times 2 \times 70 \times 10^9 \times 2000 = 5.6 \times 10^{16} \text{ FLOPS}$$
-
-Per H100 FP16 peak: $\pi = 990$ TFLOPS. At $\eta_p = 0.5$:
-
-$$N_p = \frac{5.6 \times 10^{16}}{0.5 \times 990 \times 10^{12}} = \frac{56{,}000}{495} \approx 113 \text{ GPUs}$$
-
-**Decode pool:**
-
-$$\bar{Q}_d = 140 + 0.000320 \times \left(2000 + 150\right) = 140 + 0.688 \approx 140.7 \text{ GB}$$
-
-$$\Phi_d = 200 \times 300 \times 140.7 = 8.44 \times 10^{12} \text{ B/s} = 8.44 \text{ TB/s}$$
-
-Per H100 HBM BW: $\beta = 3.35$ TB/s. At $\eta_d = 0.75$:
-
-$$N_d = \frac{8.44}{0.75 \times 3.35} = \frac{8.44}{2.51} \approx 3.4 \text{ GPUs} \approx 4 \text{ GPUs}$$
-
-**Ratio:** $N_p : N_d \approx 28 : 1$. This workload is overwhelmingly prefill-heavy. Short-prompt, long-output workloads (e.g., coding assistants, reasoning models with long chain-of-thought) flip this ratio dramatically.
-
-### 5.4 Worked example: reasoning workload, same model
-
-Parameters: $\lambda = 50$ req/s, $S_p = 500$, $S_d = 8000$ (reasoning model).
-
-**Prefill pool:**
-
-$$\Phi_p = 50 \times 2 \times 70 \times 10^9 \times 500 = 3.5 \times 10^{15} \text{ FLOPS}$$
-
-$$N_p = \frac{3{,}500}{495} \approx 7 \text{ GPUs}$$
-
-**Decode pool:**
-
-$$\bar{Q}_d = 140 + 0.000320 \times (500 + 4000) = 140 + 1.44 = 141.4 \text{ GB}$$
-
-$$\Phi_d = 50 \times 8000 \times 141.4 = 5.66 \times 10^{13} \text{ B/s} = 56.6 \text{ TB/s}$$
-
-$$N_d = \frac{56.6}{2.51} \approx 22.5 \approx 23 \text{ GPUs}$$
-
-**Ratio:** $N_p : N_d \approx 1 : 3$. Decode dominates. This is the regime where H200 (or B200 with its 8 TB/s) shines for the decode pool.
-
-**The point**: the ratio $N_p / N_d$ varies by over 80× between workload types. A coupled system must provision for the max of both, wasting resources. Disaggregation lets each pool scale independently.
+These are illustrative resource floors. Real deployments need measured batch occupancy, attention work, network contention, imbalance and queueing headroom. The [DistServe placement example](10_Disaggregated_Serving_2025.md#12-distserve-placement-for-goodput) shows how to evaluate a candidate under joint latency objectives.
 
 ---
 
@@ -437,16 +358,7 @@ $$N_d = \frac{56.6}{2.51} \approx 22.5 \approx 23 \text{ GPUs}$$
 
 ### 6.1 Splitwise (ISCA 2024)
 
-Microsoft Research compared disaggregated serving against a coupled baseline on Llama-2-70B:
-
-| Metric | Coupled | Disaggregated (homogeneous) | Disaggregated (heterogeneous) |
-|--------|---------|---------------------------|-------------------------------|
-| Throughput (tok/s/GPU) | 210 | 320 (+52%) | 380 (+81%) |
-| SLO attainment (TTFT < 500ms) | 87% | 99% | 99% |
-| SLO attainment (TPOT < 50ms) | 78% | 98% | 98% |
-| GPUs for same throughput | 64 | 44 | 36 |
-
-The heterogeneous config used A100-80GB for prefill and cheaper A100-40GB for decode, exploiting the fact that decode does not need high tensor-core throughput.
+[Splitwise](https://www.microsoft.com/en-us/research/publication/splitwise-efficient-generative-llm-inference-using-phase-splitting/) asks whether the two phases justify the same hardware. Hold the cluster’s cost or power budget fixed. Change only the decode machines first, then measure the sustainable request rate including the handoff. If the cheaper machines require twice as many replicas, compare their combined cost and transfer load before choosing.
 
 ### 6.2 DistServe (OSDI 2024)
 
@@ -454,24 +366,7 @@ DistServe measures the maximum per-GPU offered rate that satisfies both TTFT and
 
 ### 6.3 Mooncake (Moonshot AI, 2024)
 
-Production deployment serving a large-scale chat product:
-
-- **Cluster**: hundreds of GPUs across prefill and decode pools, connected via InfiniBand.
-- **Prefix cache hit rate**: 80%+ at cluster scale (global KV pool with radix-tree indexing).
-- **Effective throughput**: 1.5–2× improvement vs per-node isolated serving, primarily from prefix-cache reuse and interference elimination.
-- **KV transfer**: predominantly IB NDR, with layer pipelining hiding ~70% of transfer latency.
-
-### 6.4 Summary of tradeoffs
-
-| Aspect | Coupled + chunked prefill | Disaggregated |
-|--------|--------------------------|---------------|
-| Hardware cost | Minimum GPUs | More total GPUs but higher utilization per GPU |
-| TTFT | Good (chunking adds slight overhead) | Good (dedicated prefill resources) |
-| TPOT | Degrades under prefill bursts | Stable (isolated decode pool) |
-| Throughput per GPU | Moderate (interference losses) | High (specialized utilization) |
-| Complexity | Low | High (routing, transfer, pool management) |
-| Minimum viable scale | 1 GPU | 4+ GPUs (need at least 1 prefill + 1 decode instance) |
-| SLO predictability | Moderate | High |
+[Mooncake](https://arxiv.org/html/2407.00079v1) considers both cached prompt work and queueing. The [two-worker example](10_Disaggregated_Serving_2025.md#14-mooncake--cluster-scale-kv-pool) asks how long a warm queue can grow before a colder worker wins. The answer depends on milliseconds saved by reuse and the cost to fetch missing blocks.
 
 ---
 
@@ -576,29 +471,7 @@ The pools scale independently because their bottlenecks are independent. A burst
 
 ### 8.4 Batch size implications for each phase
 
-Disaggregation allows each phase to operate at its optimal batch size, which differ by an order of magnitude.
-
-**Prefill: compute-bound, small batch of large prompts.** Prefill saturates tensor cores. A single 4K-token prompt at 50% tensor-core utilization uses:
-
-$$\frac{2 \times 70 \times 10^9 \times 4096}{0.5 \times 990 \times 10^{12}} \approx 1.16 \text{ seconds of compute}$$
-
-The GPU is fully utilized during this time. Batching multiple prefills helps only when individual prompts are short (< 512 tokens). For long prompts, a batch of 1--4 large requests is sufficient to saturate compute. The optimal prefill batch size $B_p^*$ is the smallest $B$ where tensor-core utilization exceeds 70%:
-
-$$B_p^* \approx \max\left(1,\; \left\lceil \frac{0.7 \cdot \pi}{2 N \cdot \bar{S}_p}\right\rceil \right)$$
-
-For 70B on H100 with $\bar{S}_p = 2000$: $B_p^* = \lceil 0.7 \times 990 \times 10^{12} / (2 \times 70 \times 10^9 \times 2000) \rceil = \lceil 2.5 \rceil = 3$ requests. Three 2K-token prompts saturate the GPU.
-
-**Decode: memory-bandwidth-bound, large batch to amortize weight reads.** Each decode step reads 140 GB of weights regardless of batch size. Adding sequences costs only KV read bandwidth. The optimal decode batch size $B_d^*$ maximizes throughput subject to the TPOT SLO:
-
-$$B_d^* = \frac{T_{\text{SLO}} - W_{\text{bytes}} / \beta}{\bar{S} \cdot c_{\text{token}} / \beta}$$
-
-For 70B on H100 ($T_{\text{SLO}} = 50$ ms, $W = 140$ GB, $\beta = 3.35$ TB/s, $\bar{S} = 4096$, $c = 320$ KB):
-
-$$B_d^* = \frac{0.050 - 140/3350}{4096 \times 0.000320 / 3350} = \frac{0.050 - 0.0418}{0.000391} \approx 21$$
-
-But this is bandwidth-limited. The actual binding constraint is KV capacity: $B_{\max} = M_{\text{KV}} / (\bar{S} \cdot c_{\text{token}})$. With 85 GB KV pool: $B_{\max} = 85 \times 10^9 / (4096 \times 327680) \approx 63$.
-
-The key point: **prefill wants batch 1--4; decode wants batch 20--60+**. In a coupled system, the batch must accommodate both simultaneously, resulting in either under-utilized tensor cores (small batch) or KV capacity exhaustion (large batch). Disaggregation lets prefill run at $B_p^* = 3$ while decode runs at $B_d^* = 60$, each at its own optimum.
+Sweep total prompt tokens per prefill iteration until added work stops improving throughput or violates the TTFT budget. For decode, test the largest batch that meets both memory and latency constraints. [A two-device example](03_Batching_and_Scheduling.md#104-kv-pool-capacity-constraint) allows 145 sequences on read bandwidth but only 11 on memory. Disaggregation lets the pools choose separate batch limits. It also adds two queues and the cache transfer.
 
 ---
 
@@ -686,35 +559,21 @@ DeepSeek-V3 (671B parameters, 256 routed experts, MLA) is a prime candidate for 
 
 ## 11. SLO accounting with transfer overhead
 
-TTFT in a disaggregated system decomposes as:
+If the prefill worker streams token one, the handoff can delay token **two**. If the serving path waits for a complete handoff before returning token one, include the exposed transfer in TTFT. Trace the actual emission point.
 
-$$\text{TTFT} = t_{\text{queue}} + t_{\text{prefill}} + t_{\text{transfer}} + t_{\text{first\_decode}}$$
+For a decoder waiting for all KV, let each of L equal layers take p ms to compute and x ms to copy. One copy engine processes layers in order. The first copy starts at p. Subsequent copies start when both their layer and the link are ready. Final completion is `p + (L − 1) × max(p, x) + x`. Subtract `L × p` to get the exposed tail.
 
-where $t_{\text{transfer}}$ with layer pipelining is approximately:
+* For the diagram in §4.3, `10 + 3 × 10 + 2 − 40 = 2`.
+* For §3.3 at 50 GB/s, 80 identical layers give `p = 200/80 = 2.5 ms` and `x ≈ 26.84/80 = 0.336 ms`. The tail is one final copy, about 0.336 ms.
+* With congestion reducing the rate to 5 GB/s, `x ≈ 3.355 ms`. Copies queue. The tail grows to `2.5 + 268.44 − 200 ≈ 70.94 ms`.
 
-$$t_{\text{transfer}} \approx \max\!\left(0,\; \frac{\text{KV}_{\text{bytes}}}{\beta_{\text{fabric}}} - t_{\text{prefill}} \cdot \frac{L - 1}{L}\right)$$
-
-The $(L-1)/L$ factor accounts for the overlap: $L-1$ layers' worth of transfer is hidden behind prefill of subsequent layers. Only the last layer's transfer adds to the critical path (plus any fabric contention).
-
-For the Llama-3-70B example with $S_p = 4096$, $L = 80$, KV = 1.25 GB, on NVLink ($\beta = 900$ GB/s):
-
-$$t_{\text{transfer}} = \max\!\left(0,\; \frac{1.25 \times 10^9}{900 \times 10^9} - 200\text{ms} \times \frac{79}{80}\right) = \max(0,\; 1.4\text{ms} - 197.5\text{ms}) = 0$$
-
-Fully hidden. On IB NDR ($\beta = 50$ GB/s):
-
-$$t_{\text{transfer}} = \max\!\left(0,\; 25\text{ms} - 197.5\text{ms}\right) = 0$$
-
-Still fully hidden at this prompt length. For shorter prompts ($S_p = 256$, $t_{\text{prefill}} \approx 15$ ms):
-
-$$t_{\text{transfer, IB}} = \max\!\left(0,\; 1.25\text{ms} \times \frac{256}{4096} - 15\text{ms} \times \frac{79}{80}\right) = \max(0,\; 0.08\text{ms} - 14.8\text{ms}) = 0$$
-
-Even with short prompts on IB, the layer-pipelined transfer is hidden. The only scenario where transfer adds meaningfully to TTFT is very short prompts on slow fabrics without pipelining.
+With uneven layers, compute each finish time as `max(layer ready, previous copy finished) + copy duration`. Add any registration, scheduling and synchronization delays separately.
 
 ---
 
 ## 12. Common pitfalls
 
-**Ignoring transfer time in SLO budgets.** The KV transfer steals from the TTFT budget. Always account for it, especially on InfiniBand. Layer pipelining hides most of it, but tail layers and fabric contention can add 5–15 ms.
+**Ignoring transfer time in SLO budgets.** Measure the exposed tail and the first gap between output tokens. A low mean TPOT can conceal a long initial stall.
 
 **Mismatched TP without resharding.** If prefill uses TP=8 and decode uses TP=2, the KV is split across 8 source GPUs but needs to land on 2 destination GPUs. Without explicit resharding logic (manifest-based scatter-gather), the transfer silently falls back to all-gather-then-scatter, wasting bandwidth and memory.
 
@@ -726,35 +585,25 @@ Even with short prompts on IB, the layer-pipelined transfer is hidden. The only 
 
 **Neglecting decode-pool backpressure.** If prefill instances pump KV into the fabric faster than decode instances can absorb it, the fabric buffers overflow and requests are dropped. Always advertise decode capacity upstream.
 
-**Overlooking KV cache quantization opportunity.** FP8 KV cache halves the transfer payload and decode bandwidth consumption. Not using it in a disaggregated system leaves 2× decode throughput on the table.
+**Overlooking KV cache quantization.** One-byte KV can halve the raw FP16 payload. Metadata, weights, dequantization and compute still contribute to step latency.
 
 ---
 
-## 13. Comparison: coupled vs. chunked-prefill vs. disaggregated
+## 13. Comparison under the same trace
 
-| Dimension | Coupled | Coupled + chunked prefill | Disaggregated |
-|-----------|---------|---------------------------|---------------|
-| GPU count (fixed throughput) | Highest (oversized for both phases) | Moderate | Lowest (right-sized per phase) |
-| TTFT | Baseline | Slightly worse (chunk overhead) | Same or better (dedicated resources) |
-| TPOT stability | Poor (spikes on long prompts) | Good | Best (no interference) |
-| Throughput per GPU | Low (50–65% utilization) | Moderate (65–80%) | High (80–95%) |
-| Operational complexity | Minimal | Low | High (2 pool types, routing, transfer) |
-| Minimum viable deployment | 1 GPU | 1 GPU | 4+ GPUs |
-| Cost per token (large fleet) | Baseline | −20 to −30% | −30 to −50% |
-| Failure domains | 1 (GPU failure) | 1 | 3+ (prefill pool, decode pool, fabric) |
-| Suitable workloads | Uniform, short prompts | Mixed-length, moderate burst | Bursty, long prompts, strict SLOs |
-
----
-
-## 14. Numbers to Memorize
-
-| Quantity | Value | Why it matters |
+| Deployment | Main control | Failure to watch for |
 |---|---|---|
-| Decode arithmetic intensity | ~1 FLOP/byte — ~2 orders below ridge | decode is memory-bound; prefill is compute-bound |
-| Coupled step (4K prefill + B=64 decode) | prefill ~30 ms vs decode ~5 ms alone | the prefill stalls every decode in the step |
-| Disaggregated decode TPOT | ~5 ms (isolated) vs ~30 ms coupled | ~**6×** smoother streaming — the core win |
-| Pool hardware split | prefill on compute-rich (H100), decode on BW-rich (H200) | match silicon to each phase's bottleneck |
-| Example pool ratio | 3 prefill (4×H100, TP4) : 3 decode (2×H200, TP2) | sized to traffic, not 1:1 |
-| KV transfer payload | full per-layer K,V for the prompt, prefill→decode | the price of disaggregation |
-| KV transfer medium | NVLink (intra-node) / IB or RDMA (cross-node) | transfer time must hide under first decode |
-| When it helps | Variable or bursty prompts with separate TTFT and TPOT objectives | Compare the offered rate at matched joint SLO attainment and GPU budget (§6) |
+| Coupled | Admit a prompt alongside ongoing decodes | A long prompt stalls all streams |
+| Coupled with chunks | Bound prefill tokens per step | Small chunks delay the first token or underfill the GPU |
+| Disaggregated | Scale and place the pools independently | Handoff stalls, uneven pool utilization or extra queues |
+
+Replay the same arrivals on equal GPU budgets. Count requests meeting both TTFT and TPOT goals, then repeat with longer prompts and with a slower link.
+
+---
+
+## 14. Checks to repeat
+
+- **Bytes.** A 4,096-token FP16 request in §3.3 transfers 1.25 GiB.
+- **Time.** At 50 GB/s that takes 26.84 ms before overlap.
+- **Capacity.** Amortize weight reads over the actual decode batch in §5.2.
+- **Placement.** Compare the offered rate at matched joint SLO attainment and GPU budget in §6.

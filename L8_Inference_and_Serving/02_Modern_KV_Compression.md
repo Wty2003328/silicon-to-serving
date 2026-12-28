@@ -12,7 +12,7 @@ This page covers the five families of KV compression that a serving engineer mus
 
 1. **Eviction** -- drop tokens from the cache (StreamingLLM, H2O).
 2. **Quantization** -- use fewer bits per element (KIVI, FP8).
-3. **Merging** -- collapse similar tokens into representatives (SnapKV).
+3. **Prompt pruning** keeps original entries selected at prefill (SnapKV).
 4. **Selection** -- attend to a sparse subset per query (Quest).
 5. **Architectural** -- compress at the model design level (MLA, DeepSeek-V2/V3).
 
@@ -34,13 +34,13 @@ Baseline KV cache per token (GQA, FP16):
 
 $$C_{\text{GQA}} = 2 \cdot n_l \cdot n_{\text{kv}} \cdot d_h \cdot b$$
 
-For Llama-3-70B: $2 \times 80 \times 8 \times 128 \times 2 = 327{,}680$ bytes $\approx 320$ KB/token.
+For Llama-3-70B: $2 \times 80 \times 8 \times 128 \times 2 = 327{,}680$ bytes $\approx 320$ KiB/token.
 
 ---
 
 ## 1. The Compression Stack
 
-KV compression methods compose in layers. Each layer multiplies the compression ratio of the ones below it.
+Track two budgets separately. The bytes kept after prefill determine capacity. The bytes fetched for each decode step affect memory traffic. Selecting fewer pages to read can leave the allocated cache unchanged.
 
 ```mermaid
 %%{init: {"flowchart": {"defaultRenderer": "elk", "nodeSpacing": 60, "rankSpacing": 60, "htmlLabels": false}}}%%
@@ -48,18 +48,18 @@ flowchart TD
     A["Full KV cache<br/>FP16, all tokens"] --> B{"Architectural?"}
     B -->|"MHA"| C1["2·H·d_h per token per layer"]
     B -->|"GQA"| C2["2·G·d_h per token per layer"]
-    B -->|"MLA"| C3["r per token per layer"]
+    B -->|"MLA"| C3["r + rotary key per layer per token"]
     C1 --> D["Quantization<br/>FP8 / INT4 / INT2"]
     C2 --> D
     C3 --> D
-    D --> E["Eviction / Merging<br/>Drop or merge tokens"]
+    D --> E["Optional eviction or prompt pruning"]
     E --> F["Query-aware selection<br/>Read only what the query needs"]
-    F --> G["Served token<br/>min memory, min bandwidth"]
+    F --> G["Serve and measure quality"]
     style C3 fill:#6cf,stroke:#333
     style F fill:#9f6,stroke:#333
 ```
 
-**Rule of thumb:** architectural compression gives the largest single win (10--100x). Quantization gives 2--8x at the cost of a format conversion. Eviction and selection give 2--16x but sacrifice mid-context recall. Stacking all three can exceed 1000x effective compression.
+For example, storing a 40 GiB cache in FP8 brings its raw payload to 20 GiB. Reading one eighth of the pages would fetch 2.5 GiB per step, while the stored payload remains 20 GiB. Check whether the backend can combine these methods before budgeting either saving.
 
 ---
 
@@ -91,15 +91,15 @@ All tokens between position $N$ and position $S - W$ are evicted. The cache size
 
 #### Memory Analysis
 
-For a model with $C_{\text{GQA}} = 320$ KB/token:
+For a model with $C_{\text{GQA}} = 320$ KiB/token:
 
 | $N$ | $W$ | Cache size | Equivalent context |
 |----|------|------------|--------------------|
-| 4 | 1024 | 328 KB | 1K tokens |
-| 4 | 2048 | 657 KB | 2K tokens |
-| 4 | 4096 | 1.3 MB | 4K tokens |
+| 4 | 1024 | 321.25 MiB | 1,028 retained tokens |
+| 4 | 2048 | 641.25 MiB | 2,052 retained tokens |
+| 4 | 4096 | 1,281.25 MiB | 4,100 retained tokens |
 
-The cache is bounded regardless of actual generation length. A conversation that runs to 100K tokens still uses only $(N + W) \times 320$ KB.
+The cache is bounded regardless of actual generation length. A conversation that runs to 100K tokens still uses only $(N + W) \times 320$ KiB.
 
 #### Quality Impact
 
@@ -165,13 +165,11 @@ H2O's scoring is backward-looking: it measures how much attention a token *has r
 
 Quantization reduces the number of bits per KV element. Unlike eviction, no tokens are lost -- all positions remain available, just at lower precision.
 
-### 3.1 FP8 KV Cache
+### 3.1 FP8 KV cache
 
-The simplest quantization: cast K and V from FP16 to FP8 E4M3. Each element goes from 2 bytes to 1 byte, giving a 2x compression. Hopper (H100) tensor cores natively support FP8 attention: the MMA unit reads FP8 K and V, accumulates in FP32, and outputs FP16.
+A one-byte FP8 value takes half the space of a two-byte FP16 value. A scale maps the observed range into the representable range. If the largest absolute value in one group is 896, dividing by 2 puts it at the E4M3 maximum of 448. Store the scale 2 so the kernel can restore the range. A value of 1,024 would overflow this fixed range and require clipping or a different scale.
 
-**Quality:** Typically $< 1\%$ MMLU drop. Long-context benchmarks (RULER, NIAH) are more sensitive but usually see $< 2\%$ degradation. The E4M3 format's dynamic range ($\pm 448$) is sufficient for most KV distributions when per-tensor or per-token scaling is applied.
-
-**Production status:** Standard in vLLM (`--kv-cache-dtype fp8_e4m3`), TensorRT-LLM, and SGLang on Hopper+ hardware.
+Storage format and attention arithmetic are separate choices. Confirm how the kernel applies scales and compare retrieval accuracy against the original cache at your target context length.
 
 ### 3.2 KIVI -- Asymmetric Per-Channel Key + Per-Token Value Quantization
 
@@ -218,82 +216,36 @@ $$V_{t,c}^{\text{dequant}} = \hat{V}_{t,c} \cdot \text{scale}_V^t$$
 
 The dequantization is fused into the attention kernel: scales are loaded once per channel (for K) or per token (for V) and applied during the dot product.
 
-#### Compression Ratio
+#### Compression ratio
 
-At INT2 ($b_K = b_V = 2$, i.e., 0.25 bytes per element):
+The raw INT2 codes need one eighth as many bits as FP16. KIVI groups keys along the token axis and values along the channel axis. Each group needs quantization parameters. A recent high-precision region also lets the key cache accumulate new tokens before forming another group. Work through [Problem 3](#problem-3-kivi-quantization-overhead) to see how much these choices cost.
 
-$$C_{\text{KIVI-INT2}} = 2 \cdot n_l \cdot n_{\text{kv}} \cdot d_h \cdot 0.25 + \text{overhead}$$
+### 3.3 FP4 KV on Blackwell
 
-The overhead includes per-channel scales for K ($d_h$ floats per layer) and per-token scales for V ($S$ floats per layer). For $S \gg d_h$, the overhead is negligible:
+[NVIDIA’s format description](https://developer.nvidia.com/blog/introducing-nvfp4-for-efficient-and-accurate-low-precision-inference/) distinguishes the E2M1 values from their scales. NVFP4 uses an E4M3 scale per 16 values and a higher-level scale. MXFP4 uses an E8M0 scale per 32 values.
 
-$$\text{Compression ratio} \approx \frac{b_{\text{FP16}}}{b_{\text{KIVI}}} = \frac{2}{0.25} = 8\times$$
-
-At INT4: $2 / 0.5 = 4\times$.
-
-#### Quality
-
-| Config | MMLU drop | Long-context (RULER) drop |
-|--------|-----------|--------------------------|
-| FP8 KV | $< 1\%$ | $< 2\%$ |
-| KIVI INT4 | $\sim 1\%$ | $\sim 2\%$ |
-| KIVI INT2 | $\sim 2\%$ | $\sim 4\%$ |
-| Naive INT2 (symmetric) | $> 10\%$ | $> 20\%$ |
-
-KIVI's asymmetric per-channel/per-token strategy recovers 5--10 percentage points versus naive symmetric quantization at the same bit width.
-
-### 3.3 FP4 KV on Blackwell (NVFP4 / MXFP4)
-
-Blackwell introduces hardware-native FP4 support. Blocks of 16 or 32 elements share an 8-bit shared exponent, with each element storing a 2-bit sign + mantissa pair (E2M1). The tensor core's MMA unit fetches packed FP4 blocks from TMEM, applies the shared exponent natively in the datapath, and multiplies against FP8 or FP16 query vectors.
-
-**Why this matters for reasoning models:** Models like DeepSeek-R1 generate 30K+ tokens of chain-of-thought before producing an answer. The KV cache for a single reasoning request can exceed 100 GB in FP16. FP4 compression brings this down to $\sim 25$ GB, making concurrent reasoning requests feasible.
+For 32 values, FP16 takes 64 bytes. Packed FP4 codes take 16. Add two local scale bytes in NVFP4 or one in MXFP4. Even before higher-level scales and alignment, the first ratio is `64 / 18 ≈ 3.56`. Check the model’s actual KV layout separately from its weight format.
 
 ---
 
-## 4. Merging-Based Compression
+## 4. Selecting prompt tokens with SnapKV
 
-Merging methods identify groups of KV entries that contribute similar attention patterns and replace them with a single representative. The number of tokens in the cache decreases, but the representative preserves the aggregate information.
+[SnapKV, §4](https://arxiv.org/html/2404.14469v1#S4) asks which prompt positions one attention head is likely to revisit. The last prompt tokens provide a sample of queries. Pooling their attention scores gives nearby positions a chance to stay together.
 
-### 4.1 SnapKV -- Cluster-Based Attention Pattern Compression
+### 4.1 Trace one head
 
-**Paper:** Li et al., 2024. "SnapKV: Snaphot KV Cache Compression for Inference Acceleration."
+Assume four prefix positions A–D followed by a two-token observation window E–F. The cache budget is four tokens for this head. Keep E and F and spend the remaining two slots as follows.
 
-#### Key Insight
-
-The last few query tokens at the end of the prefill phase reveal which historical tokens the model will attend to during generation. SnapKV uses an "observation window" of the last $W_o$ queries to score all historical tokens, then prunes the cache before decode begins.
-
-#### Algorithm
-
-**Phase 1: Observation (at prefill end).**
-
-After prefilling the prompt of length $S$, extract the attention weights from the last $W_o$ query tokens (typically $W_o = 32$ or $64$):
-
-$$\text{importance}(j) = \sum_{i=S-W_o+1}^{S} \sum_{h=1}^{H} \alpha_{i,h,j}$$
-
-This produces an importance score for every token position $j \in \{1, \ldots, S\}$.
-
-**Phase 2: Clustering.**
-
-Within each attention head, cluster the top-scoring KV entries by their key vector similarity using a lightweight clustering algorithm (typically k-means or greedy merging with a cosine-similarity threshold $\tau$). Merge each cluster into a single representative KV pair:
-
-$$\tilde{k}_{\text{cluster}} = \frac{1}{|C|} \sum_{j \in C} k_j, \quad \tilde{v}_{\text{cluster}} = \frac{1}{|C|} \sum_{j \in C} v_j$$
-
-where $C$ is the set of token positions in the cluster.
-
-**Phase 3: Pruned cache for decode.**
-
-Replace the original KV entries with the cluster representatives plus a recent sliding window of $W_r$ unmerged tokens. The decode phase attends to the compressed cache.
-
-#### Compression and Quality
-
-SnapKV achieves 4--8x compression on long prompts with minimal quality impact on QA tasks. The observation window accurately identifies salient tokens because attention patterns during prefill are highly correlated with patterns during subsequent generation.
-
-**Limitation:** SnapKV is a one-shot operation at prefill end. It cannot adapt if the generation phase shifts its attention to previously unimportant tokens. For chat workloads where the user's follow-up question references a different part of the context, the compressed cache may lack the necessary tokens.
+1. Read the attention weights that E and F assign to A–D. Suppose E assigns `[0.02, 0.40, 0.10, 0.08]` and F assigns `[0.03, 0.20, 0.25, 0.02]`. The rest of each row attends within the observation window.
+2. Sum over queries to get `[0.05, 0.60, 0.35, 0.10]`. With width-three average pooling and zero padding, position B scores `(0.05 + 0.60 + 0.35) / 3 = 0.333`. The four pooled scores are about `[0.217, 0.333, 0.350, 0.150]`.
+3. Select C and B. Gather the **original** K and V rows for B and C in prompt order and append E and F. The averaging happened on scores. A different head may retain different rows.
+4. A later query that needs A cannot recover it from these four entries. Recompute from the original prompt or retain an unpruned copy if follow-up turns need arbitrary recall.
 
 ---
 
 ## 5. Query-Aware Selection
 
-Selection methods keep the full KV cache in memory but read only a subset per decode step. The savings are in HBM bandwidth, not capacity. Since decode is bandwidth-bound (reading the full KV cache for each token), bandwidth reduction directly translates to throughput improvement.
+Quest keeps the full KV cache available and chooses pages to read for each query. Selection itself costs time and bandwidth.
 
 ### 5.1 Quest -- Query-Aware Sparse KV Selection
 
@@ -301,7 +253,7 @@ Selection methods keep the full KV cache in memory but read only a subset per de
 
 #### Observation
 
-At long context lengths, attention probability mass concentrates on a small fraction of tokens. For a 128K context, typically $< 5\%$ of tokens receive $> 95\%$ of the attention weight. The remaining 95% contribute negligible signal. If we could identify the important 5% before loading the KV data, we could skip 95% of the memory reads.
+A page may hold a single highly relevant key. How can we rank pages without first reading every key?
 
 #### Algorithm
 
@@ -325,222 +277,94 @@ This is a dot-product upper bound: it estimates the best possible score any toke
 3. **Select top-K blocks:** Sort blocks by $\hat{s}_b$ descending; keep the top $K$ blocks (e.g., $K = 16$ out of 2048 blocks = 0.8% of tokens).
 4. **Full attention on selected blocks:** Load only the KV data for the selected $K$ blocks and compute standard scaled dot-product attention. Apply a recent-window fallback to ensure the last $W_r$ tokens are always attended.
 
-#### Bandwidth Savings
+#### When can the bound mislead us?
 
-If the full KV cache occupies $M_{\text{KV}}$ bytes and $K / N_{\text{blocks}} = \rho$ (selection ratio):
+Take query `(1, −1)`. Page A has keys `(5, 5)` and `(0, 0)`. The largest possible first coordinate is 5 and the smallest second coordinate is 0. The bound is therefore 5, yet both true dot products equal zero. Page B contains only `(3, 0)` and scores 3 exactly. With a one-page budget, A wins the estimate and B wins the true comparison.
 
-$$\text{Bandwidth per decode step} = \rho \cdot M_{\text{KV}}$$
-
-For $\rho = 1/8$ (selecting 12.5% of blocks): 8x bandwidth reduction. At 128K context on Llama-3-70B (FP16), the full KV read per step is $\sim 40$ GB; Quest reduces this to $\sim 5$ GB.
-
-**Quality:** $< 1\%$ accuracy loss on standard benchmarks. The upper-bound estimator is conservative enough that relevant tokens are rarely missed, and the recent-window fallback handles positional recency.
-
-#### Kernel Integration
-
-Naive top-K selection breaks FlashAttention's tiled processing model. Production implementations modify the kernel to:
-1. Load only selected blocks (gated by a bitmask).
-2. Compute online softmax over the union of selected blocks and the recent window.
-3. Maintain a uniform row in the attention matrix for unselected blocks (approximated as zero attention weight).
-
-This preserves tile parallelism for the selected subset while avoiding wasted computation on unselected blocks.
+The bound can combine extrema from different tokens. Increasing the budget or making pages smaller may rescue B. Smaller pages also mean more extrema to read and rank. See the [Quest paper](https://proceedings.mlr.press/v235/tang24l.html).
 
 ---
 
 ## 6. MLA at Serving Time
 
-Multi-Head Latent Attention (MLA) from DeepSeek-V2/V3 is covered in detail in [Attention_Mechanisms](../L6_Algorithms_and_Models/02_Attention_Mechanisms.md). This section focuses on the serving implications: what changes in the inference stack when the model uses MLA instead of MHA/GQA.
+### 6.1 What survives a decode step?
 
-### 6.1 What MLA Stores in the KV Cache
+In [DeepSeek-V3](https://arxiv.org/html/2412.19437#S2.SS1), multi-head latent attention (MLA) projects each token into a shared latent vector. Each head has learned maps to recover its content key and value. A separate rotary key carries position information. Read three fields in the [checkpoint configuration](https://huggingface.co/deepseek-ai/DeepSeek-V3/blob/main/config.json) before sizing the cache.
 
-Standard MHA/GQA stores K and V tensors directly. MLA stores a single compressed latent vector per token per layer:
+| Field | Value | Role |
+|---|---:|---|
+| `kv_lora_rank` | 512 | Latent features shared by keys and values |
+| `qk_rope_head_dim` | 64 | Shared rotary key features |
+| `num_hidden_layers` | 61 | Attention layers keeping this state |
 
-$$\mathbf{c}_{KV} = x^T W_{DKV} \in \mathbb{R}^{r}$$
+At two bytes per element the payload is `61 × (512 + 64) × 2 = 70,272` bytes per token, or 68.625 KiB. There is no second copy of the 512 features for values. This counts the compressed layout and excludes any speculative state or replicated shards.
 
-where $W_{DKV} \in \mathbb{R}^{D \times r}$ is the down-projection matrix and $r \ll D$. The full K and V for each head are reconstructed on-the-fly during attention:
+### 6.2 Why the kernel can leave old tokens compressed
 
-$$K_h = \mathbf{c}_{KV} \, W_{UK}^h, \quad V_h = \mathbf{c}_{KV} \, W_{UV}^h$$
+Let a head’s content key be $k_j = U_K c_j$ for cached latent $c_j$. Move the projection to the query using $q^T(U_K c_j) = (U_K^T q)^T c_j$. Compute the transformed query once, then score many old latents. Add the rotary dot product separately before scaling and softmax.
 
-For DeepSeek-V3: $r = 512$, $D = 7168$, yielding $7168 / 512 = 14\times$ compression in the projection dimension alone.
+For a tiny example let $U_K$ have rows $(2,0)$ and $(1,1)$, $q=(1,3)$ and $c=(2,4)$. Rebuilding the key gives $(4,6)$, so the dot product is 22. Transforming the query gives $(5,3)$ and its dot product with the latent is also 22.
 
-### 6.2 KV Cache Size Comparison
+On the value side, linearity gives $\sum_j a_j U_V c_j = U_V (\sum_j a_j c_j)$. A head can aggregate latents with its attention weights $a_j$ and project the result once. The tradeoff is that the dot products now span the latent dimension. A backend may choose different paths for prefill and decode.
 
-$$C_{\text{MLA}} = n_l \cdot (r + d_{\text{rope}}) \cdot b$$
+### 6.3 Compare equal lengths
 
-where $d_{\text{rope}}$ is the decoupled rotary dimension (small, typically $d_h/2$).
+For 131,072 cached tokens, multiply each row’s per-token payload by 131,072 and divide by $2^{30}$.
 
-| Model | Attention | $n_l$ | KV params | $b$ | Bytes/token |
-|-------|-----------|-------|-----------|-----|-------------|
-| Llama-2 70B | MHA | 80 | $2 \times 64 \times 128$ | 2 | 2,621 KB |
-| Llama-3 70B | GQA | 80 | $2 \times 8 \times 128$ | 2 | 320 KB |
-| DeepSeek-V3 | MLA | 61 | $512 + 64$ | 2 | 70 KB |
+| Example layout at 16 bits | Bytes/token | GiB/request |
+|---|---:|---:|
+| 80 layers, 64 KV heads of width 128 | 2,621,440 | 320 |
+| 80 layers, 8 KV heads of width 128 | 327,680 | 40 |
+| V3 compressed MLA, 61 layers | 70,272 | 8.578125 |
 
-MLA is **4.6x smaller** than GQA and **37x smaller** than MHA.
+The first two rows isolate the KV-head count. The third changes architecture and depth too. To hold depth constant, use [the 61-layer counterfactual](01_KV_Cache.md#problem-2-mla-vs-gqa-at-long-context).
 
-### 6.3 Serving Implications
+### 6.4 Combining MLA with quantization
 
-**Memory capacity:** At 128K context, DeepSeek-V3's MLA cache is $\sim 8.6$ GB per request. Llama-3-70B's GQA cache is $\sim 40$ GB. On an 80 GB H100 with 40 GB for weights, MLA serves $\lfloor 40 / 8.6 \rfloor = 4$ concurrent 128K requests; GQA serves $\lfloor 40 / 40 \rfloor = 1$.
-
-**Decode bandwidth:** MLA reads $r = 512$ elements per token per layer from the cache, then reconstructs K and V via matrix multiply. The reconstruction FLOPs per token per layer:
-
-$$\text{FLOPs}_{\text{reconstruct}} = 2 \times 2 \times H \times r \times d_h = 4 H r d_h$$
-
-For DeepSeek-V3 ($H = 128$, $r = 512$, $d_h = 128$): $4 \times 128 \times 512 \times 128 = 33.6$ MFLOP per layer. This is small but non-zero. The net effect is that MLA shifts the decode bottleneck slightly toward compute and away from memory bandwidth, improving utilization on bandwidth-saturating hardware.
-
-**Paged attention compatibility:** MLA's latent vector $\mathbf{c}_{KV}$ is a contiguous $r$-dimensional vector. It maps directly to paged KV cache blocks: each block holds $B_s$ latent vectors, each of size $r$. No per-head indexing is needed. This is actually simpler than GQA's paged attention, which must handle $n_{\text{kv}}$ separate head slots per block.
-
-**Quantization of latent vectors:** The latent $\mathbf{c}_{KV}$ can be quantized just like standard K/V. FP8 MLA latent gives 2x compression on top of the architectural compression. INT4 latent (4x over FP16) is also viable because the latent space is lower-dimensional and less outlier-prone than the original K/V space.
-
-### 6.4 MLA + Quantization Combined
-
-| Config | Bytes/token | Compression vs MHA FP16 |
-|--------|-------------|------------------------|
-| MHA FP16 (Llama-2 70B) | 2,621 KB | 1x |
-| GQA FP16 (Llama-3 70B) | 320 KB | 8.2x |
-| MLA FP16 (DeepSeek-V3) | 70 KB | 37x |
-| MLA FP8 | 35 KB | 75x |
-| MLA INT4 | 18 KB | 146x |
-
-At INT4, DeepSeek-V3 at 128K context uses $\sim 2.2$ GB per request. Ten concurrent 128K requests fit in 22 GB, leaving ample room for weights and activations on a single H100.
+One byte for all 576 entries would give 35,136 bytes per token. If only the latent is quantized and the rotary key stays at two bytes, the payload is `61 × (512 + 2 × 64) = 39,040` bytes before scales. Inspect the selected kernel’s layout before halving a memory estimate.
 
 ---
 
-## 7. Comprehensive Comparison
+## 7. What should you measure?
 
-### 7.1 Method Comparison Table
+| Symptom | Candidate | Experiment that could change your choice |
+|---|---|---|
+| Long prompts fill memory before decoding | FP8, KIVI or prompt pruning | Compare allocated blocks and retrieval at the beginning, middle and end of a document |
+| Cache fits but each decode reads too much | Quest | Count summary bytes and pages read, then time selection plus attention |
+| Unbounded stream with mostly recent queries | StreamingLLM or H2O | Revisit a fact outside the protected window |
+| Choosing a checkpoint for many concurrent sessions | GQA or MLA | Hold the workload and quality target fixed and measure peak allocation per worker |
 
-| Method | Family | Comp. ratio | Quality cost | When to apply | Training needed? |
-|--------|--------|-------------|-------------|---------------|------------------|
-| GQA | Architectural | 4--8x | $< 0.5$ pp MMLU | Model design | Yes (retrain) |
-| MLA | Architectural | 30--60x | $< 0.5$ pp MMLU | Model design | Yes (retrain) |
-| FP8 KV | Quantization | 2x | $< 1\%$ MMLU | Always (Hopper+) | No |
-| KIVI INT4 | Quantization | 4x | $\sim 1\%$ MMLU | Capacity-constrained | No |
-| KIVI INT2 | Quantization | 8x | $\sim 2\%$ MMLU | Extreme capacity | No |
-| StreamingLLM | Eviction | Bounded | Poor mid-context | Streaming generation | No |
-| H2O | Eviction | 2--4x | Moderate | Chat with limited recall | No |
-| SnapKV | Merging | 4--8x | Low (QA tasks) | Long-prompt chat | No |
-| Quest | Selection | 8x BW | $< 1\%$ | Long-context decode | No |
-| NSA / MoBA | Sparse routing | 4--16x | Low (trained) | Architecture choice | Yes (retrain) |
-
-### 7.2 Accuracy vs Compression Pareto Front
-
-```mermaid
-%%{init: {"flowchart": {"defaultRenderer": "elk", "nodeSpacing": 60, "rankSpacing": 60, "htmlLabels": false}}}%%
-quadrantChart
-    title KV Compression: Accuracy vs Compression Ratio
-    x-axis Low compression --> High compression
-    y-axis High accuracy --> Low accuracy
-    quadrant-1 Best
-    quadrant-2 Overkill
-    quadrant-3 Avoid
-    quadrant-4 Efficient
-    GQA: [0.25, 0.95]
-    MLA: [0.65, 0.95]
-    FP8_KV: [0.12, 0.97]
-    KIVI_INT4: [0.30, 0.93]
-    KIVI_INT2: [0.55, 0.88]
-    H2O: [0.35, 0.70]
-    StreamingLLM: [0.20, 0.40]
-    SnapKV: [0.50, 0.85]
-    Quest: [0.55, 0.95]
-    MLA_FP8: [0.75, 0.92]
-```
-
-### 7.3 Workload-Specific Recommendations
-
-| Workload | Recommended stack | Effective compression | Notes |
-|----------|-------------------|----------------------|-------|
-| Chat (4K context) | GQA + FP8 | $\sim 16\times$ | Standard baseline |
-| RAG (32K context) | GQA + FP8 + SnapKV | $\sim 64\times$ | Prune documents at prefill |
-| Long-context QA (128K) | MLA + FP8 + Quest | $\sim 600\times$ BW | Quest critical for decode speed |
-| Reasoning (30K CoT) | MLA + FP4 | $\sim 150\times$ | Reasoning models need large CoT |
-| 1M context | MLA + FP8 + Quest | $\sim 1200\times$ BW | Extreme; NSA/MoBA may be needed |
-| Streaming agent | StreamingLLM + FP8 | Bounded | Mid-context recall not needed |
+Use the same prompt tokens, generation limits and concurrency for both runs. Record the checkpoint, cache format and backend. A format can save memory while making a short request slower.
 
 ---
 
 ## 8. Worked Examples
 
-### Problem 1: Concurrent Request Capacity
+### Problem 1: Concurrent request capacity
 
-**Q:** An 8xH100 node (80 GB each, 640 GB total) serves DeepSeek-V3 (MLA, $n_l = 61$, $r = 512$, $b_{\text{weights}} = 140$ GB total). Average context is 64K tokens. How many concurrent requests at FP16? At FP8?
+A worker group has 40 GiB available after reserving weights and workspace. At 65,536 tokens the compressed MLA payload is half the §6.3 value, or 4.2890625 GiB. Nine sequences fit because ten would require 42.89 GiB. One-byte storage for all entries would allow 18. With two-byte rotary keys the payload becomes `39,040 × 65,536 / 2³⁰ ≈ 2.383 GiB` and the ceiling falls to 16. Reserve space for growth and metadata before scheduling.
 
-**A:**
+### Problem 2: Quest bandwidth savings
 
-MLA KV per token (FP16): $61 \times 512 \times 2 = 62{,}464$ bytes $\approx 61$ KB.
+For the 40 GiB GQA row above, suppose the union of pages read across the heads covers one eighth of the cache. The selected payload is 5 GiB. At an assumed 3.35 TB/s, moving the entire payload takes at least `40 × 2³⁰ / (3.35 × 10¹²) ≈ 12.82 ms`. The selected payload takes 1.60 ms at the same rate. This comparison already includes all 80 layers. It excludes the summary scan, top-k selection, weight traffic and compute.
 
-Per request (64K context): $61{,}464 \times 65{,}536 \approx 3.9$ GB.
+### Problem 3: KIVI quantization overhead
 
-Available for KV: $640 - 140 = 500$ GB.
+Take 32,768 tokens of the same GQA example. Use a simplified [KIVI](https://arxiv.org/abs/2402.02750) layout with groups of 32, one two-byte scale and one two-byte minimum per group. Assume complete groups and set the high-precision tail aside.
 
-Concurrent requests (FP16): $\lfloor 500 / 3.9 \rfloor = 128$.
-
-At FP8: KV per token = $61 \times 512 \times 1 = 31{,}232$ bytes. Per request $\approx 2.0$ GB.
-
-Concurrent (FP8): $\lfloor 500 / 2.0 \rfloor = 250$.
-
-FP8 doubles concurrency for free.
-
-### Problem 2: Quest Bandwidth Savings
-
-**Q:** Llama-3-70B (GQA, $n_{\text{kv}} = 8$, $d_h = 128$, $n_l = 80$) serves a 128K context at FP16. Quest selects top-10% of KV blocks per decode step. How much bandwidth is saved per token?
-
-**A:**
-
-Full KV per token: $2 \times 80 \times 8 \times 128 \times 2 = 327{,}680$ bytes $\approx 320$ KB.
-
-Full KV read per decode step (128K tokens): $327{,}680 \times 131{,}072 \approx 40.4$ GB.
-
-With Quest (10% selected): $40.4 \times 0.10 = 4.04$ GB per step.
-
-Bandwidth saved: $40.4 - 4.04 = 36.4$ GB per step.
-
-At H100's HBM bandwidth of 3.35 TB/s, this reduces the attention kernel's runtime from $\sim 12.1\mu s$ to $\sim 1.2\mu s$ per layer (memory-bound regime). Across 80 layers, decode time drops from $\sim 970\mu s$ to $\sim 100\mu s$ per token -- roughly 10x throughput improvement.
-
-### Problem 3: KIVI Quantization Overhead
-
-**Q:** A model has $n_l = 80$, $n_{\text{kv}} = 8$, $d_h = 128$, $S = 32{,}768$. Compute the storage overhead of KIVI's quantization scales at INT2 versus the compressed KV data.
-
-**A:**
-
-**KV data:** $2 \times 80 \times 8 \times 128 \times 32{,}768 \times 0.25 = 2 \times 80 \times 8 \times 128 \times 8{,}192 = 1{,}342{,}177{,}280$ bytes $\approx 1.25$ GB.
-
-**K scales (per-channel):** $80 \times 8 \times 128 \times 4$ (FP32 scale) $= 327{,}680$ bytes $\approx 0.31$ MB.
-
-**V scales (per-token):** $80 \times 8 \times 32{,}768 \times 4 = 83{,}886{,}080$ bytes $\approx 80$ MB.
-
-**Total overhead:** $\approx 80$ MB, which is $80 / 1250 \approx 6.4\%$ of the compressed data. Negligible relative to the 8x compression gain.
+1. Count `2 × 80 × 8 × 128 × 32,768 = 5,368,709,120` elements. At two bits each that is 1.25 GiB of codes.
+2. Group keys across tokens and values across channels. Both group axes divide evenly by 32, so there are 167,772,160 groups in total. Four bytes per group add 0.625 GiB.
+3. The 10 GiB FP16 cache becomes 1.875 GiB. The ratio is about 5.33×. Metadata alone adds 50% of the packed code size. A high-precision tail raises the total further.
 
 ---
 
 ## 9. System Integration
 
-### 9.1 vLLM
+### 9.1 Verify the selected layout
 
-| Feature | Support level |
-|---------|---------------|
-| FP8 KV | Native (`--kv-cache-dtype fp8_e4m3`) |
-| INT8 KV | Native |
-| Prefix caching | On by default |
-| Eviction (StreamingLLM/H2O) | Not built-in; requires custom block manager |
-| Quest / SnapKV | Research kernels; not in mainline |
+The [vLLM 0.36.0 cache configuration](https://github.com/vllm-project/vllm/blob/v0.36.0/vllm/config/cache.py) includes `auto`, FP8, several TurboQuant modes and NVFP4 variants. For example, `nvfp4_swa_fp8` assigns NVFP4 to full-attention layers and FP8 to sliding-window layers. Follow the [per-layer worked example](09_vLLM_Internals.md#57-precision-by-layer-type-in-v0360) to compute the payload. A name in the configuration is only the first check. Confirm support for the checkpoint, device and attention backend, then inspect the allocated block sizes.
 
-### 9.2 SGLang
-
-| Feature | Support level |
-|---------|---------------|
-| FP8 KV | Native |
-| RadixAttention | Native (excellent for prefix sharing) |
-| Quantized KV | Experimental |
-
-### 9.3 TensorRT-LLM
-
-| Feature | Support level |
-|---------|---------------|
-| FP8 / INT8 KV | Native |
-| Custom attention plugins | Supported |
-| KV cache reuse / paging | Supported |
-
-### 9.4 Integration Challenges
+### 9.2 Integration Challenges
 
 **Paged attention + eviction.** Paged KV caches (vLLM, SGLang) manage KV state in fixed-size blocks. Eviction requires freeing specific blocks mid-generation. Standard implementations assume a request's block count only grows. Supporting eviction requires a block manager that can mark blocks as freed and return them to the pool without corrupting adjacent requests.
 
@@ -554,13 +378,13 @@ At H100's HBM bandwidth of 3.35 TB/s, this reduces the attention kernel's runtim
 
 1. **Eviction in agentic workflows.** Agents reference earlier plans, tool outputs, and observations. StreamingLLM-style mid-context eviction destroys this information. Use full-context methods (Quest, MLA) or keep a protected "agent memory" partition that eviction cannot touch.
 
-2. **Quantization without recalibration.** After fine-tuning, KV distributions shift. Scales calibrated on the base model may be wrong for the fine-tuned model, especially in domain-specific heads. Always recalibrate quantization scales on a representative dataset from the target workload.
+2. **Reusing stale scales.** If a backend uses calibrated scales, compare them on representative prompts after fine-tuning. For dynamic scaling, include the runtime cost of computing scales.
 
 3. **SnapKV on multi-turn conversations.** SnapKV prunes at prefill end based on the observation window. In a multi-turn chat, the observation window sees only the current turn's queries. Tokens from earlier turns may be pruned even though the next user turn will reference them. Mitigation: recompute the importance score at each turn boundary.
 
-4. **Quest false negatives.** The upper-bound estimator can miss blocks where the average attention is low but a single token is critical. The recent-window fallback mitigates this for positional recency but not for semantic recency. For tasks where a single mid-context token is essential (e.g., a key fact in a long document), Quest may degrade.
+4. **Quest false negatives.** Loose upper bounds can crowd a truly relevant page out of the budget. Try the two-page counterexample in §5.
 
-5. **MLA reconstruction latency.** The $4Hrd_h$ FLOPs per layer for K/V reconstruction are small in absolute terms but not zero. On bandwidth-saturated hardware, this compute can add 5--10% to per-token latency. Profile before assuming MLA is free.
+5. **MLA kernel selection.** Check whether the chosen kernel absorbs projections or materializes full keys and values in a temporary buffer. Peak workspace can differ even for identical persistent cache sizes.
 
 6. **KIVI on outlier-heavy distributions.** Some models develop extreme channel-wise outliers in later layers. KIVI's per-channel scaling handles moderate outliers but can fail when the outlier magnitude exceeds $100\times$ the median. In such cases, a residual stream (GEAR-style) for the top outlier channels recovers accuracy.
 
@@ -568,52 +392,18 @@ At H100's HBM bandwidth of 3.35 TB/s, this reduces the attention kernel's runtim
 
 ---
 
-## 11. Numbers to Memorize
+## 11. Sanity checks
 
-| # | Quantity | Value | Context |
-|---|----------|-------|---------|
-| 1 | GQA KV per token (Llama-3 70B, FP16) | 320 KB | $2 \times 80 \times 8 \times 128 \times 2$ |
-| 2 | MLA KV per token (DeepSeek-V3, FP16) | 70 KB | $61 \times (512 + 64) \times 2$ |
-| 3 | MLA compression vs MHA | 37--64x | DeepSeek-V3 dimensions |
-| 4 | FP8 KV compression | 2x | Drop-in on Hopper |
-| 5 | KIVI INT2 compression | 8x | Asymmetric per-ch / per-tok |
-| 6 | StreamingLLM typical budget | $N + W \approx 2K$ | 4 sink + 2048 window |
-| 7 | H2O budget fraction | 20--50% of full seq | Retain heavy hitters |
-| 8 | SnapKV compression | 4--8x | Cluster + prune at prefill |
-| 9 | Quest bandwidth reduction | 8--10x | Top-10% block selection |
-| 10 | MLA FP8 KV per token (DeepSeek-V3) | 35 KB | 2x on top of MLA |
-| 11 | MLA INT4 KV per token (DeepSeek-V3) | 18 KB | 4x on top of MLA |
-| 12 | MLA reconstruction FLOPs | $4Hrd_h$ / layer / token | 33.6 MFLOP for DS-V3 |
-| 13 | DeepSeek-V3 at 128K (FP16) | 8.6 GB / request | Fits $\sim$4 on H100 |
-| 14 | KIVI scale overhead | $\sim$6% of compressed data | Dominated by V per-token scales |
-| 15 | Quest selection ratio (typical) | 5--12.5% | 8--20x bandwidth reduction |
-
----
+| Question | Answer under the assumptions above |
+|---|---|
+| How many keys does a width-16 Quest page summarize? | 16 keys per head, using two extrema per coordinate |
+| Does selecting one eighth of pages free seven eighths of the allocation? | No. Future queries can choose other pages |
+| Why is the INT2 example larger than 1.25 GiB? | Four metadata bytes per 32 values add 0.625 GiB |
+| Which V3 field is easy to miss? | The shared 64-element rotary key |
 
 ## 12. End-to-End Cause and Effect
 
-```mermaid
-%%{init: {"flowchart": {"defaultRenderer": "elk", "nodeSpacing": 60, "rankSpacing": 60, "htmlLabels": false}}}%%
-flowchart TD
-    A["Full KV cache<br/>MHA, FP16, S=128K"] --> B["Architectural layer"]
-    B -->|"GQA"| B1["8x fewer KV heads<br/>~320 KB/token"]
-    B -->|"MLA"| B2["Low-rank latent<br/>~70 KB/token"]
-    B1 --> C["Quantization layer"]
-    B2 --> C
-    C -->|"FP8"| C1["2x compression<br/>~160 or 35 KB/token"]
-    C -->|"INT2 (KIVI)"| C2["8x compression<br/>~40 or 9 KB/token"]
-    C1 --> D["Token reduction layer"]
-    C2 --> D
-    D -->|"Eviction (H2O)"| D1["Keep heavy hitters<br/>2-4x effective"]
-    D -->|"Merging (SnapKV)"| D2["Cluster similar KV<br/>4-8x effective"]
-    D -->|"Selection (Quest)"| D3["Read only relevant<br/>8x BW reduction"]
-    D1 --> E["Served request"]
-    D2 --> E
-    D3 --> E
-    style B2 fill:#6cf,stroke:#333
-    style C1 fill:#9f6,stroke:#333
-    style D3 fill:#fc6,stroke:#333
-```
+A 40 GiB prompt might fit after FP8 conversion but still miss its decode deadline. First check whether the format actually reduced bytes read. Then time the summary scan and page selection separately. If those erase the gain, increase page size and repeat the two-page recall test in §5. If the cache cannot fit even before decoding starts, selection alone cannot solve that problem. See [offloading and Coda](01_KV_Cache.md#68-coda-and-the-cost-of-one-verification).
 
 ---
 
@@ -622,8 +412,8 @@ flowchart TD
 1. Xiao, G. et al. (2023). "Efficient Streaming Language Models with Attention Sinks." *ICLR 2024*. [arXiv:2309.17453](https://arxiv.org/abs/2309.17453)
 2. Zhang, Z. et al. (2023). "H2O: Heavy-Hitter Oracle for Efficient Generative Inference of Large Language Models." *NeurIPS 2023*. [arXiv:2306.14898](https://arxiv.org/abs/2306.14898)
 3. Liu, Z. et al. (2024). "KIVI: A Tuning-Free Asymmetric 2bit Quantization for KV Cache." *ICML 2024*. [arXiv:2402.02750](https://arxiv.org/abs/2402.02750)
-4. Li, Y. et al. (2024). "SnapKV: Snapshot KV Cache Compression for Inference Acceleration." [arXiv:2404.14469](https://arxiv.org/abs/2404.14469)
-5. Tang, J. et al. (2024). "Quest: Query-Aware Sparsity for Efficient Long-Context LLM Inference." [arXiv:2406.09284](https://arxiv.org/abs/2406.09284)
+4. Li, Y. et al. (2024). "SnapKV: LLM Knows What You are Looking for Before Generation." [arXiv:2404.14469](https://arxiv.org/abs/2404.14469)
+5. Tang, J. et al. (2024). "Quest: Query-Aware Sparsity for Efficient Long-Context LLM Inference." [arXiv:2406.10774](https://arxiv.org/abs/2406.10774)
 6. DeepSeek-AI (2024). "DeepSeek-V2: A Strong, Economical, and Efficient Mixture-of-Experts Language Model." [arXiv:2405.04434](https://arxiv.org/abs/2405.04434)
 7. DeepSeek-AI (2024). "DeepSeek-V3 Technical Report." [arXiv:2412.19437](https://arxiv.org/abs/2412.19437)
 8. Ainslie, J. et al. (2023). "GQA: Training Generalized Multi-Query Transformer Models from Multi-Head Checkpoints." [arXiv:2305.13245](https://arxiv.org/abs/2305.13245)

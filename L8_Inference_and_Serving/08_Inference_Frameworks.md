@@ -1,5 +1,5 @@
 # Inference Frameworks — vLLM, SGLang, TensorRT-LLM, and Beyond
-> **Layer:** L8. **Prerequisites:** [Batching_and_Scheduling](03_Batching_and_Scheduling.md), [KV_Cache](01_KV_Cache.md), [Speculative_Decoding](04_Speculative_Decoding.md). **Hands off to:** [vLLM_Internals](09_vLLM_Internals.md), [Production_Architecture](15_Production_Architecture.md). **Last updated:** 2026-05.
+> **Layer:** L8. **Prerequisites:** [Batching_and_Scheduling](03_Batching_and_Scheduling.md), [KV_Cache](01_KV_Cache.md), [Speculative_Decoding](04_Speculative_Decoding.md). **Hands off to:** [vLLM_Internals](09_vLLM_Internals.md), [Production_Architecture](15_Production_Architecture.md). **Release review** 2026-12-27.
 
 ---
 
@@ -15,9 +15,17 @@ The choice of framework affects:
 - **Operational complexity** — build pipelines, deployment models, observability hooks.
 - **Vendor lock-in** — NVIDIA-only vs. cross-vendor, open-source vs. proprietary kernels.
 
-This page covers eight production-grade frameworks and the architectural patterns they share. The goal is not to crown a winner — the best choice depends on workload, hardware, team expertise, and operational constraints — but to build a mental model precise enough that you can reason about the tradeoffs for any deployment.
+An engine executes the model. A router assigns requests to engine replicas, and a deployment platform manages the fleet. Each may have its own release cycle. For example, Dynamo 1.8.0 lists vLLM 0.35.0, SGLang 1.0.0 and TensorRT-LLM 1.4.0rc5 as its backend versions. An engine feature from a later upstream tag needs a separate check against the running image. [Dynamo 1.8.0 release](https://github.com/ai-dynamo/dynamo/releases/tag/v1.8.0)
 
-> **Note (May 2026):** The inference landscape shifted significantly in late 2025 through early 2026. TGI was archived (March 2026). NVIDIA Dynamo 1.0 superseded Triton Inference Server. vLLM, SGLang, and TRT-LLM all shipped major releases. llm-d entered CNCF Sandbox. And an entirely new category emerged — 1-bit LLM inference via BitNet. This page has been updated to reflect all of these developments.
+### Release snapshot for 2026-12-27
+
+| Upstream release | What to trace in this chapter |
+|---|---|
+| [vLLM 0.36.0](https://github.com/vllm-project/vllm/releases/tag/v0.36.0) | How different cache formats change the cost of retaining history in §4 |
+| [SGLang 1.0.1](https://github.com/sgl-project/sglang/releases/tag/v1.0.1) | What happens to hidden states and KV entries when layers run repeatedly in §5 |
+| [TensorRT-LLM 1.3.0](https://github.com/NVIDIA/TensorRT-LLM/releases/tag/v1.3.0) | How to select the deployment artifact in §6. [1.4.0rc8](https://github.com/NVIDIA/TensorRT-LLM/releases/tag/v1.4.0rc8) is a release candidate. |
+| [Dynamo 1.8.0](https://github.com/ai-dynamo/dynamo/releases/tag/v1.8.0) | How a host-side prefix can affect worker selection in §7 |
+| [llm-d 1.1.0](https://github.com/llm-d/llm-d/releases/tag/v1.1.0) | How to bound queues at the router in §8 |
 
 ---
 
@@ -46,12 +54,12 @@ graph TD
 
 | Layer | Responsibility | Variation across frameworks |
 |-------|---------------|-----------------------------|
-| Frontend | OpenAI-compatible API, streaming SSE, request parsing | FastAPI (vLLM), FastHTTP (SGLang), NVIDIA Dynamo (TRT-LLM), Rust+Python (Dynamo) |
-| Tokenizer | Prompt $\to$ token IDs; detokenize output bytes | HuggingFace tokenizers universally; minor differences in special-token handling |
-| Scheduler | Admission control, continuous batching, chunked prefill, preemption, prefix-cache lookup | Python (vLLM V0), C++ (vLLM V1, TRT-LLM), Rust (SGLang) |
+| Frontend | Request parsing, streaming and API compatibility | HTTP or gRPC server, possibly a gateway in front of it |
+| Tokenizer | Prompt $\to$ token IDs; detokenize output bytes | Match the model tokenizer, special tokens and chat template |
+| Scheduler | Admission control, continuous batching, chunked prefill, preemption, prefix-cache lookup | Python engine schedulers in the tagged examples in §13.2 |
 | KV Cache Manager | Block allocation, prefix sharing, eviction, swap | Hash-chain prefix cache (vLLM), radix index (SGLang), paged KV reuse (TensorRT-LLM) |
 | Model Runner | Forward pass and parallel dispatch | Runtime-selected accelerator kernels and graph optimizations |
-| Custom Kernels | FlashAttention, quantized GEMM, paged attention, sampler | CUDA/Triton (vLLM), CUDA (SGLang), TensorRT closed-source (TRT-LLM) |
+| Custom Kernels | FlashAttention, quantized GEMM, paged attention, sampler | Device-specific kernels selected for supported layouts and precision |
 
 Frameworks differ in (a) which kernels they ship versus import, (b) how the scheduler is implemented, (c) what model architectures are supported, (d) how operationally mature they are. These four axes explain most of the performance and usability differences.
 
@@ -80,7 +88,7 @@ WHILE running:
 
 **`sampler`** applies per-sequence temperature, top-$k$, top-$p$, repetition penalty, and grammar masks, then samples token IDs.
 
-The step loop runs 20–100 times per second depending on batch size and context length. Scheduler overhead at this cadence matters — this is why vLLM V1 moved the hot path to C++ and SGLang used Rust.
+The scheduling loop can overlap with model execution. To measure its contribution, trace the gap between GPU work from consecutive iterations, then check how much host work lies in the gap.
 
 ---
 
@@ -88,7 +96,7 @@ The step loop runs 20–100 times per second depending on batch size and context
 
 ### 4.1 Overview
 
-vLLM began with PagedAttention, which lets a request address its KV cache in logical token blocks. The versioned examples below use its V1 engine in v0.21.0.
+vLLM began with PagedAttention, which lets a request address its KV cache in logical token blocks. We follow the V1 scheduling model here. The older code excerpts carry their own version labels.
 
 ### 4.2 Architecture
 
@@ -107,32 +115,25 @@ graph TD
     end
 ```
 
-The V1 engine core runs the scheduler and coordinates model execution. The scheduler decides which requests get tokens and cache blocks this step. The executor sends that batch to the model runner. [vLLM v0.21.0 scheduler source](https://github.com/vllm-project/vllm/blob/v0.21.0/vllm/v1/core/sched/scheduler.py)
+The V1 engine core runs the scheduler and coordinates model execution. The scheduler decides which requests get tokens and cache blocks this step. The executor sends that batch to the model runner. [vLLM v0.21.0 scheduler source](https://github.com/vllm-project/vllm/blob/v0.36.0/vllm/v1/core/sched/scheduler.py)
 
 ### 4.3 Key Features
 
 - **PagedAttention** — block-based KV cache with per-sequence block tables. The original implementation; every other framework adopted the paging concept.
 - **Hash-based prefix caching** — each block hashed by `(parent_hash, token_ids)`. Shared via refcounting. Effective for system prompts and multi-turn chat.
-- **Chunked prefill** — long prompts split into configurable chunks (default 512–4096 tokens) that interleave with decode steps, avoiding TPOT spikes.
-- **Speculative decoding** — supports draft-model, Medusa, EAGLE, and MLA-based speculation. Integrated into the step loop with variable acceptance lengths.
-- **Quantization** — FP8 weights and KV, INT8 (AWQ, GPTQ, SmoothQuant), INT4, GGUF, and **NVFP4 KV cache** (new in v0.21). FP8 on Hopper is essentially free and the default for production.
+- **Chunked prefill** — split a long prompt across iterations as the shared token budget permits.
+- **Speculative decoding** — verify multiple draft positions per target forward pass, subject to the selected model, method and backend.
+- **Quantization** — choose weight and KV formats separately. A low-bit weight checkpoint can still use a high-precision cache.
 - **Parallelism** — TP, PP, EP, and combinations. TP is the most common; PP used for models exceeding single-node memory. EP for MoE models.
 - **Multi-LoRA** — fused batched LoRA kernels (Punica/S-LoRA). Each request specifies an adapter; the matmul kernel routes rows by LoRA ID.
 - **Structured output** — via Outlines and xgrammar backends. JSON schema, regex, context-free grammar.
 - **Multimodal** — major VLMs (LLaVA, Qwen-VL, InternVL, Pixtral) supported with image/audio encoders pipelined through the same KV cache.
 
-### 4.3.1 What's New in v0.21.0
+### 4.3.1 Choose precision by attention pattern
 
-v0.21.0 is the most significant vLLM release since the V1 rewrite, introducing infrastructure for next-generation memory management and compiler-style optimization:
+A full-attention layer retains the entire sequence. A local layer can recycle older positions beyond its sliding window. At long context the full layers can therefore dominate memory even when there are fewer of them. vLLM 0.36.0 includes a mixed recipe that uses NVFP4 for full attention and FP8 for the sliding-window layers. Work out the payload, metadata, and quality trade-off in [vLLM internals §5.7](09_vLLM_Internals.md#57-precision-by-layer-type-in-v0360). [Release notes](https://github.com/vllm-project/vllm/releases/tag/v0.36.0)
 
-- **Hybrid cache management and CPU offload** solve different allocation problems. Hybrid management assigns GPU cache blocks to layers with different attention patterns. CPU offload keeps reusable KV blocks in a configurable host buffer. [Hybrid cache design](https://docs.vllm.ai/en/v0.21.0/design/hybrid_kv_cache_manager/) · [v0.21.0 offload flags](https://docs.vllm.ai/en/v0.21.0/cli/serve/#-kv-offloading-size)
-- **NVFP4 KV cache** — support for NVIDIA's FP4 format for KV storage, halving memory per block with minimal quality loss on supported hardware (Blackwell+).
-- **TurboQuant KV cache presets** — vLLM v0.21.0 offers FP8 or 3–4-bit keys with low-bit values, depending on the preset. See the [format and byte accounting](../L6_Algorithms_and_Models/06_Modern_Quantization_Frontier.md#101-turboquant-for-kv-cache) and [vLLM's versioned configuration](https://docs.vllm.ai/en/v0.21.0/api/vllm/model_executor/layers/quantization/turboquant/).
-- **Attention backend selection** — compatible kernels depend on attention type, dtype, GPU architecture, and cache layout. See the [vLLM v0.21.0 backend matrix](https://docs.vllm.ai/en/v0.21.0/design/attention_backends/).
-- **vLLM IR** represents operations so compiler passes can inspect and transform them. See the [v0.21.0 release](https://github.com/vllm-project/vllm/releases/tag/v0.21.0) for the work included at that version.
-- **Model Runner V2** — refactored model execution layer with cleaner separation between model logic, kernel dispatch, and memory management. Improves extensibility for new architectures.
-- **Bi-directional KV transfers** — KV blocks can flow in both directions between prefill and decode instances, enabling more flexible disaggregated serving topologies.
-- **NIXL connector + MooncakeStoreConnector** — native integration with NIXL (NVIDIA's unified transfer library) and Mooncake's distributed KV store for cross-node KV transfer in disaggregated deployments.
+CPU offload moves KV between memory tiers. Cache precision changes the bytes in each retained entry. Either choice can change which backend can read the cache. See [hybrid management and offload](09_vLLM_Internals.md#55-hybrid-kv-cache-management-and-cpu-offload) and the [v0.21.0 TurboQuant format example](09_vLLM_Internals.md#56-turboquant-kv-cache-backend-v0210).
 
 ### 4.4 Performance Characteristics
 
@@ -141,7 +142,7 @@ Use a repeatable traffic replay to find where batching, backend choice, and cach
 ### 4.5 When to Choose vLLM
 
 - General-purpose production serving where model coverage matters.
-- Teams that value fast iteration — new model architectures supported within days.
+- Teams that need to test a new model on a supported backend and hardware combination.
 - RAG and chat workloads where prefix caching is critical.
 - Multi-tenant serving with diverse model/LoRA/quantization requirements.
 - Any deployment that needs open-source, auditable, modifiable engine code.
@@ -152,11 +153,11 @@ Use a repeatable traffic replay to find where batching, backend choice, and cach
 
 ### 5.1 Overview
 
-SGLang (NeurIPS 2024) originated from the RadixAttention idea — a token-granularity prefix-sharing scheme that generalizes block-hash caching. The engine is optimized for chat, agentic, and structured-generation workloads where prompt reuse patterns are complex. The latest major release is **v0.5.12** (2025–2026), which brought speculative decoding V2, elastic MoE parallelism, and image/video generation support.
+SGLang introduced RadixAttention for sharing computation across prompts. The cache example follows the original idea. Section 5.4 follows the inference-time layer loop in SGLang 1.0.1.
 
 ### 5.2 Architecture
 
-The SGLang v0.5.12 model engine schedules batches in Python. The scheduler and model runner coordinate token and KV allocation before launching GPU computation. An optional Rust gateway handles traffic between clients and engine replicas. [Engine scheduler](https://github.com/sgl-project/sglang/blob/v0.5.12/python/sglang/srt/managers/scheduler.py) · [Model gateway](https://github.com/sgl-project/sglang/tree/v0.5.12/sgl-model-gateway)
+The SGLang v1.0.1 model engine schedules batches in Python. The scheduler and model runner coordinate token and KV allocation before launching GPU computation. An optional gateway can handle traffic between clients and engine replicas. [Engine scheduler](https://github.com/sgl-project/sglang/blob/v1.0.1/python/sglang/srt/managers/scheduler.py)
 
 ```mermaid
 %%{init: {"flowchart": {"defaultRenderer": "elk", "nodeSpacing": 60, "rankSpacing": 60, "htmlLabels": false}}}%%
@@ -180,23 +181,16 @@ RadixAttention indexes cached KV by token prefix. Each edge in a radix tree repr
 
 The toy example assumes token-level matching and the same model, positions, and cache namespace. Serving configurations can impose page alignment on which matches can be reused. A prefix match saves recomputing earlier tokens, while the newly computed suffix still attends to their KV. [SGLang paper §5.1](https://arxiv.org/html/2312.07104)
 
-### 5.4 Key Features
+### 5.4 Training-free layer loops in SGLang 1.0.1
 
-- **RadixAttention** — token-granularity prefix sharing via radix tree.
-- **Fast scheduler** — Rust implementation reduces per-step overhead to microseconds.
-- **First-class structured output** — xgrammar integration with GPU-accelerated grammar masking. JSON, regex, context-free grammar, and custom constraints.
-- **FlashInfer integration** — uses the FlashInfer attention library for variable-length packed attention, which provides excellent performance on heterogeneous batch shapes.
-- **Speculative decoding** — draft-model and Eagle-style speculation.
-- **Quantization** — FP8, INT8 (AWQ, GPTQ), similar breadth to vLLM.
-- **Disaggregated PD** — built-in prefill-decode disaggregation since v0.4.
+Can a frozen model spend extra compute on the same token? With `--training-free-loop`, a supported decoder can revisit a window of layers while sharing their weights. In block mode, let $g$ denote the computation of that entire window. A normal pass gives $g(x_0)$. A loop takes $K$ smaller steps toward each updated output and can mix the result with the normal pass. [Training-Free Looped Transformers, Algorithm 3](https://arxiv.org/html/2605.23872) · [Tagged implementation](https://github.com/sgl-project/sglang/blob/v1.0.1/python/sglang/srt/layers/utils/training_free_loop.py)
 
-### 5.4.1 What's New in v0.5.12
+1. Save the incoming hidden state $x_0$. For a scalar toy window let $x_0=2$, $g(x)=2x$, $K=2$ and anchor weight $\beta=0.5$. The ordinary output is 4.
+2. Update $x$ using $F(x)=x+(g(x)-x)/K$. The first step gives $F(2)=3$ and the second gives $F(3)=4.5$.
+3. Return $\beta g(x_0)+(1-\beta)F^K(x_0)=4.25$. Here $F^K$ means repeated application. With $K=1$ the expression reduces to the original pass.
+4. Each iteration writes the current token's K and V to the same slots. The tagged default, `last_iteration`, keeps the final iteration's writes. The `first` or `last` policies spend an additional pass recomputing which KV to keep from the window input or output, respectively.
 
-- **Speculative Decoding V2 (default)** — a redesigned speculative decoding pipeline that is now enabled by default. Improves acceptance rates and integrates more tightly with the radix tree for prefix-aware draft generation.
-- **Piecewise CUDA graph capture** — instead of capturing the entire model execution as one monolithic CUDA graph, v0.5.12 captures pieces independently. This dramatically reduces graph capture time (especially for large models) and enables more flexible dynamic shapes without re-capture overhead.
-- **Elastic EP via NIXL-EP** — elastic expert parallelism for MoE models using NVIDIA's NIXL transport. Expert counts can be adjusted dynamically across nodes, enabling better resource utilization when serving heterogeneous MoE workloads.
-- **Native MLX backend for Apple Silicon** — first-class support for Apple's MLX framework, enabling efficient inference on M-series chips (M1 through M4 Ultra). This makes SGLang the only major inference framework with native backends for both NVIDIA and Apple Silicon.
-- **SGLang-Diffusion** — built-in support for image and video generation models (Stable Diffusion, Flux, DiT-based video models). This extends SGLang beyond text inference into the generative media space, using the same radix tree for prompt caching on diffusion pipelines.
+For a four-layer window with two iterations, count eight layer evaluations under `last_iteration`, or twelve with the extra cache pass. Measure the impact on quality, generated length and per-token latency together. Whether the window repeats during decode also depends on `decode_mode`.
 
 ### 5.5 Performance Characteristics
 
@@ -206,8 +200,7 @@ RadixAttention can reduce fresh prefill for a shared prefix. Compare a repeated-
 
 - Chat and agentic workloads with heavy prompt reuse and branching.
 - Applications requiring structured output (JSON API servers, tool-use pipelines).
-- Deployments where the scheduler is the bottleneck at high RPS.
-- Teams comfortable with a smaller ecosystem and fewer learning resources.
+- Experiments with supported inference-time layer loops where the extra computation can be evaluated against task quality.
 
 ---
 
@@ -241,16 +234,14 @@ Measure startup separately from steady-state serving. For serving, hold model, p
 
 ### 7.1 Overview
 
-NVIDIA Dynamo 1.0 (released March 15, 2026) is the **successor to Triton Inference Server** for LLM serving. Built in Rust + Python, it is not a per-GPU engine but an orchestration layer that manages fleets of engines. Dynamo disaggregates prefill and decode across nodes, handles KV transfer with tiered eviction, and routes requests with prefix-locality awareness. It orchestrates **SGLang, TensorRT-LLM, and vLLM as pluggable backends**.
-
-> **Important:** Triton Inference Server remains supported for legacy model types (non-LLM), but NVIDIA's LLM serving roadmap is now exclusively through Dynamo. New LLM deployments should use Dynamo 1.0.
+Dynamo manages request routing and worker pools. Version 1.8.0 supports running its sidecar alongside vLLM, SGLang and TensorRT-LLM while retaining the engine's own launch command. Triton Inference Server also has an HTTP/gRPC integration. The deployments below illustrate separate prefill and decode pools. [Dynamo 1.8.0 sidecar and backend notes](https://github.com/ai-dynamo/dynamo/releases/tag/v1.8.0)
 
 ### 7.2 Architecture
 
 ```mermaid
 %%{init: {"flowchart": {"defaultRenderer": "elk", "nodeSpacing": 60, "rankSpacing": 60, "htmlLabels": false}}}%%
 graph TD
-    subgraph "Dynamo 1.0 Cluster"
+    subgraph "Example Dynamo deployment"
         Router["Frontend Router<br/>(prefix-aware, SLA-driven)"]
         Router --> PP["Prefill Pool<br/>SGLang / TRT-LLM / vLLM"]
         Router --> DP["Decode Pool<br/>SGLang / TRT-LLM / vLLM"]
@@ -269,26 +260,25 @@ graph TD
 Dynamo treats the inference engine as a pluggable backend. SGLang, TRT-LLM, and vLLM are all first-class backends. The orchestrator adds:
 
 - **NIXL transport** — unified API for GPU-to-GPU (NVLink), GPU-to-CPU, GPU-to-storage transfers. Chooses the fastest available path automatically.
-- **Prefix-aware routing** — incoming requests routed to the engine replica with the highest prefix-cache overlap.
+- **Prefix-aware routing** — weigh reuse against worker load, as in §7.3.
 - **Disaggregated prefill-decode** — prefill and decode pools sized independently, scaled to their respective bottlenecks.
 - **Autoscaling hooks** — integrates with Kubernetes HPA and NVIDIA NIM operators.
 
-### 7.3 What's New in Dynamo 1.0
+### 7.3 What is a prefix in CPU memory worth?
 
-- **Built in Rust + Python** — the orchestrator core is Rust for performance; Python for configuration and extension. This replaces the C++ Triton codebase with a more maintainable and extensible foundation.
-- **KV Block Manager with tiered eviction** — a four-tier KV cache hierarchy: GPU HBM → CPU DRAM → local SSD → remote object storage (S3/Azure Blob). KV blocks are automatically evicted to lower tiers under memory pressure and recalled when needed. This effectively provides unlimited KV cache capacity bounded by storage, not GPU memory.
-- **ModelExpress** — weight streaming from storage to GPU with 7x faster cold-start times compared to loading full checkpoints. Models begin serving while weights are still streaming in; the critical layers are loaded first.
-- **Planner** — an SLA-driven autoscaler that simulates deployment configurations to determine optimal replica counts for prefill and decode pools. Given target TTFT/TPOT SLOs and expected QPS, Planner recommends the right number and type of GPU instances.
-- **Grove** — a Kubernetes operator for topology-aware gang scheduling on NVIDIA NVL72 racks. Ensures that all replicas in a deployment are scheduled on the same NVL72 rack to maximize NVLink bandwidth and minimize cross-rack traffic.
-- **AIConfigurator** — simulates 10,000+ deployment configurations (model, hardware, parallelism, batch size, KV budget) and ranks them by cost-performance ratio. Reduces the manual tuning that previously took weeks of benchmarking to an automated process.
-- **Multimodal E/P/D** — disaggregated encode, prefill, and decode for multimodal models. Image/video encoders run on dedicated GPUs; the encoded representations are transferred to prefill GPUs; decode happens on a third pool. Achieves 30% faster TTFT on image inputs compared to collocated serving.
-- **Benchmarks** — compare an end-to-end latency-throughput curve at a matched SLO. See §15 for the replay method.
+If the router can see only GPU-resident blocks, it can miss a useful prefix that was evicted to host memory. Dynamo 1.8.0 lets its two-tier policy score both device and host coverage. The host weight discounts the cost of moving KV back to the GPU. [Dynamo 1.8.0](https://github.com/ai-dynamo/dynamo/releases/tag/v1.8.0) · [Two-tier selection change](https://github.com/ai-dynamo/dynamo/pull/15689)
+
+1. Consider a 12-block prefix and two workers passing the load checks. Worker A holds seven matching blocks on GPU. Worker B holds four on GPU and six additional matching blocks in host memory.
+2. Score the overlap as $D+wH$, with $D$ and $H$ the respective matching block counts. At the default host weight $w=0.75$, A scores 7 and B scores 8.5. For an illustrative strict threshold of 50%, both clear 6 and B leads on cache affinity.
+3. If host transfers become expensive and the configured weight drops to 0.25, B scores only 5.5. A now wins. At $w=0.5$ the affinity scores tie, making the policy's load tie-break relevant.
+
+These scores are weighted block counts. To tune the weight, compare actual queue delay, host reload time and avoided prefill time for the same trace.
 
 ### 7.4 When to Choose Dynamo
 
 - Multi-node deployments exceeding the capacity of a single engine instance.
 - Disaggregated serving where prefill and decode scale independently.
-- NVIDIA-centric fleets invested in the NIM ecosystem (Dynamo 1.0 is the successor to Triton).
+- Teams that want to retain the launch interface of an existing engine and integrate a routing sidecar.
 - Deployments on NVL72 racks that can benefit from Grove's topology-aware scheduling.
 - Production deployments needing vendor-supported orchestration with SLA-driven autoscaling.
 - Any deployment that wants to mix-and-match SGLang, TRT-LLM, and vLLM backends in the same cluster.
@@ -299,15 +289,11 @@ Dynamo treats the inference engine as a pluggable backend. SGLang, TRT-LLM, and 
 
 ### 8.1 Overview
 
-llm-d is an open-source disaggregated serving stack that entered **CNCF Sandbox** in March 2026. Founded by **Red Hat, Google Cloud, IBM Research, CoreWeave, and NVIDIA**, it is conceptually similar to Dynamo but vendor-agnostic: it runs on NVIDIA, AMD, and any accelerator with a supported PyTorch backend. The engine layer is vLLM. The latest release is **v0.6** (2026).
+llm-d provides Kubernetes-based inference serving. Its endpoint picker selects a worker for a request. The cluster scheduler separately places the worker pods. The v1.1.0 release describes gRPC integration with vLLM and SGLang and separate roles for routing, coordinating, and forwarding split requests. [llm-d 1.1.0](https://github.com/llm-d/llm-d/releases/tag/v1.1.0)
 
-### 8.2 Architecture
+### 8.2 Bound the queue by count and bytes
 
-- **vLLM-based engine backends** for both prefill and decode pools.
-- **Distributed KV pool** across nodes, inspired by Mooncake's global-prefix-cache design.
-- **Locality-aware router** — prefix-hash based routing across the cluster.
-- **Kubernetes-native** — Custom Resource Definitions (CRDs) for pool sizing, autoscaling, rolling updates.
-- **Vendor-agnostic** — runs on mixed GPU fleets (NVIDIA + AMD) within the same cluster.
+A count limit controls queue length while a byte limit controls memory held by large requests. In 1.1.0 the router can impose both per flow. For a toy flow with an eight-request limit and a 4 MiB cap, six queued requests at 600 KiB each occupy 3,600 KiB. The next 600 KiB request would take the total to 4,200 KiB, above 4,096 KiB. The count still fits, but the byte cap rejects it. Check the response's `Retry-After` guidance for capacity rejections. Weighted fair share and cache-aware admission plugins have separate Alpha status in this release. [Routing changes](https://github.com/llm-d/llm-d/releases/tag/v1.1.0)
 
 ### 8.3 Performance
 
@@ -325,7 +311,7 @@ For split pools, report the count of decode GPUs as well as total GPUs. A decode
 
 ## 9. Hugging Face TGI (Text Generation Inference) — ARCHIVED
 
-> **Status: Archived on March 21, 2026.** The last release was **v3.3.7** (December 2025). TGI is no longer actively maintained. HuggingFace now recommends vLLM for production LLM serving. The information below is preserved for historical reference and for teams still running TGI deployments.
+> The Hugging Face repository was archived on March 21, 2026. The following description covers historical TGI deployments. [TGI archive](https://github.com/huggingface/text-generation-inference)
 
 ### 9.1 Overview
 
@@ -430,62 +416,15 @@ BitNet's performance profile is fundamentally different from GPU-centric framewo
 
 ## 12. Feature Comparison Matrix
 
-### 12.1 Core Serving Features
+Record a versioned compatibility decision for each combination of checkpoint and deployment. The following cases give concrete tests for the tags in §1.
 
-| Feature | vLLM (v0.21) | SGLang (v0.5.12) | TRT-LLM (v1.3) | Dynamo (1.0) | llm-d (v0.6) | TGI (archived) | LMDeploy | BitNet |
-|---------|------|--------|---------|--------|-------|-----|----------|---------|
-| Continuous batching | Yes | Yes | Yes | Via backend | Via vLLM | Yes | Yes | No (library) |
-| Paged KV cache | Yes | Yes | Yes | Via backend | Via vLLM | Yes | Yes | No |
-| Prefix caching | Hash-based | Radix tree | FlexKV (v1.3) | Via backend | Hash-based | Hash-based | Hash-based | N/A |
-| Chunked prefill | Yes | Yes | Yes | Via backend | Via vLLM | Yes | Yes | N/A |
-| Disaggregated PD | Yes (bi-dir KV) | Yes | Via Dynamo | Native (4-tier) | Native | No | No | N/A |
-| Streaming output | SSE | SSE | Via Dynamo | SSE | SSE | SSE | SSE | No (library) |
-| Speculative decoding | Yes | V2 (default) | EAGLE-3 | Via backend | Via vLLM | Yes | Partial | No |
-| KV offloading | Configurable CPU buffer | Backend/config dependent | Backend/config dependent | KV block manager | Depends on engine | Backend/config dependent | N/A | N/A |
-| Kubernetes operator | Via llm-d | No | No | Grove | Native CRDs | No | No | No |
-| CPU inference | Partial | MLX (Apple) | No | No | No | Partial | No | Primary target |
-
-### 12.2 Optimization and Quantization
-
-| Feature | vLLM (v0.21) | SGLang (v0.5.12) | TRT-LLM (v1.3) | Dynamo (1.0) | llm-d (v0.6) | TGI (archived) | LMDeploy | BitNet |
-|---------|------|--------|---------|--------|-------|-----|----------|---------|
-| FlashAttention v2/v3/v4 | FA4 (MLA) | FA v2/v3 | FA v2/v3 | Via backend | Via vLLM | FA v2/v3 | FA v2/v3 | N/A |
-| FP8 weights | Yes | Yes | Yes | Via backend | Via vLLM | Yes | Yes | N/A |
-| FP8 KV cache | Yes | Yes | Yes | Via backend | Via vLLM | Partial | Partial | N/A |
-| NVFP4 KV cache | Yes (v0.21) | No | Yes (Blackwell) | Via backend | Via vLLM | No | No | N/A |
-| TurboQuant KV cache presets | See [vLLM v0.21.0](09_vLLM_Internals.md#56-turboquant-kv-cache-backend-v0210) | — | — | — | — | — | — | — |
-| INT8 (AWQ/GPTQ) | Yes | Yes | Yes | Via backend | Via vLLM | Yes | Yes | N/A |
-| INT4 quantization | Yes | Yes | Yes | Via backend | Via vLLM | Yes | Yes | N/A |
-| 1-bit (ternary) weights | No | No | No | No | No | No | No | Native |
-| Speculative decoding | Yes | V2 (default) | EAGLE-3 | Via backend | Via vLLM | Yes | Partial | No |
-
-### 12.3 Model and Architecture Support
-
-| Feature | vLLM (v0.21) | SGLang (v0.5.12) | TRT-LLM (v1.3) | Dynamo (1.0) | llm-d (v0.6) | TGI (archived) | LMDeploy | BitNet |
-|---------|------|--------|---------|--------|-------|-----|----------|---------|
-| MoE models | Yes | Elastic EP (v0.5) | Yes | Via backend | Via vLLM | Yes | Partial | No |
-| Multimodal (VLM) | Yes | Yes | Yes | E/P/D disaggr. | Via vLLM | Yes | Partial | No |
-| Image/video generation | No | SGLang-Diffusion | No | Via backend | No | No | No | No |
-| Mamba hybrids | Yes | Yes | Prefix cache (v1.3) | Via backend | Via vLLM | No | No | No |
-| Multi-LoRA | Yes | Yes | Yes | Via backend | Via vLLM | Yes | Partial | No |
-| Structured output | Outlines, xgrammar | xgrammar | xgrammar | Via backend | Via vLLM | Outlines | Partial | No |
-| HuggingFace models | Broadest | Broad | Limited | Via backend | Broad | Broadest | Focused | BitNet only |
-| Apple Silicon | No | MLX (v0.5) | No | No | No | No | No | ARM CPU |
-
-### 12.4 Parallelism and Deployment
-
-| Feature | vLLM (v0.21) | SGLang (v0.5.12) | TRT-LLM (v1.3) | Dynamo (1.0) | llm-d (v0.6) | TGI (archived) | LMDeploy | BitNet |
-|---------|------|--------|---------|--------|-------|-----|----------|---------|
-| Tensor parallelism | Yes | Yes | Yes | Via backend | Via vLLM | Yes | Yes | No |
-| Pipeline parallelism | Yes | Yes | Yes | Via backend | Via vLLM | No | Partial | No |
-| Expert parallelism | Yes | Elastic EP | Yes | Via backend | Via vLLM | Partial | No | No |
-| Multi-node | Yes | Yes | Yes | Native (Grove) | Native | Partial | No | No |
-| OpenAI-compatible API | Yes | Yes | Via Dynamo | Yes | Yes | Yes | Yes | No |
-| NVIDIA GPUs | Yes | Yes | Yes | Yes | Yes | Yes | Yes | Yes |
-| AMD GPUs | Yes | Partial | No | No | Yes | Partial | No | No |
-| Apple Silicon | No | MLX (v0.5) | No | No | No | No | No | ARM CPU |
-| CPU-only | Partial | Partial (MLX) | No | No | No | Partial | No | Primary |
-| Open source | Yes | Yes | Weights only | Yes | Yes (CNCF) | Yes | Yes | Yes |
+| Decision | Evidence to check | Failure to look for |
+|---|---|---|
+| Can this model mix KV precision in vLLM? | Layer types, cache recipe and resolved attention backend (§4.3.1) | A layer type or a transfer peer uses a different layout |
+| Can this SGLang model run extra layer iterations? | Supported decoder architecture, loop window, and KV strategy (§5.4) | A change in quality, cache state or token latency offsets the benefit |
+| Can the artifact start in TensorRT-LLM? | Match the input checkpoint to the release-specific backend (§6.4) | A legacy command expects an engine file |
+| Does Dynamo benefit from host cache hits? | Router overlap, queue time, and reload latency (§7.3) | Transferring blocks takes longer than recomputing them |
+| Can a tenant keep queue memory bounded? | llm-d flow count and bytes (§8.2) | Large requests exhaust byte capacity before the count limit |
 
 ---
 
@@ -501,17 +440,11 @@ RadixAttention organizes token runs as tree edges. vLLM's automatic prefix cache
 
 ### 13.2 Scheduler implementation
 
-Both engines have Python scheduler implementations at the versions examined here. A scheduler cycle decides which requests get phase work, allocates their cache space, and returns a batch for execution. For example, four decode requests each taking one token use four slots in a toy eight-token budget. The scheduler can spend the other four on a prefill chunk if cache capacity and policy allow. Measure host scheduling time separately from GPU execution time to locate the bottleneck. [vLLM v0.21.0 scheduler](https://github.com/vllm-project/vllm/blob/v0.21.0/vllm/v1/core/sched/scheduler.py) · [SGLang v0.5.12 scheduler](https://github.com/sgl-project/sglang/blob/v0.5.12/python/sglang/srt/managers/scheduler.py)
+Both engines have Python scheduler implementations at the versions examined here. A scheduler cycle decides which requests receive token slots, allocates their cache space, and returns a batch for execution. For example, four decode requests each taking one token use four slots in a toy eight-token budget. The scheduler can spend the other four on a prefill chunk if cache capacity and policy allow. Measure host scheduling time separately from GPU execution time to locate the bottleneck. [vLLM v0.36.0 scheduler](https://github.com/vllm-project/vllm/blob/v0.36.0/vllm/v1/core/sched/scheduler.py) · [SGLang v1.0.1 scheduler](https://github.com/sgl-project/sglang/blob/v1.0.1/python/sglang/srt/managers/scheduler.py)
 
 ### 13.3 Attention kernel choice
 
-| Kernel | vLLM | SGLang |
-|--------|------|--------|
-| Decode | Custom PagedAttention v1/v2 (CUDA) or FlashAttention v3 (Hopper) | FlashInfer (variable-length packed attention) |
-| Prefill | FlashAttention v2/v3 with block-table indirection | FlashInfer |
-| Tree attention (spec decode) | Custom tree-masked FlashAttention | FlashInfer tree attention variant |
-
-FlashInfer provides better performance on heterogeneous batch shapes (mixed prefill + decode with varying sequence lengths) because it compiles attention kernels JIT for the specific batch shape. vLLM's custom kernels are more portable across GPU architectures but may have higher launch overhead for ragged batches.
+Identify the actual backend on the deployment under test. For example, vLLM 0.36.0 adds an SM90 path for native FP8-KV attention through FlashAttention 4. A kernel designed around Blackwell optimizations can have a separate Hopper path. Record the GPU architecture, selected kernel, KV dtype, sequence lengths and mask when comparing engines. [vLLM 0.36.0](https://github.com/vllm-project/vllm/releases/tag/v0.36.0) · [SM90 change](https://github.com/vllm-project/vllm/pull/63139)
 
 ### 13.4 Benchmark comparison
 
@@ -562,17 +495,16 @@ At a fixed offered rate, define SLO attainment as the fraction of offered reques
 
 | Priority | Recommended | Rationale |
 |----------|-------------|-----------|
-| Broad model coverage | vLLM v0.21 | Verify the model and selected attention backend in the versioned documentation |
+| Broad model coverage | vLLM v0.36.0 | Verify the checkpoint, cache recipe and attention backend against a fixed trace |
 | NVIDIA-specific kernel paths | TRT-LLM v1.3 | Replay the workload with the same model, precision, and serving SLO |
-| Chat/agentic with prompt reuse | SGLang v0.5.12 | RadixAttention, Spec Decoding V2, best prefix-cache hit rates |
-| Quickest time-to-production | vLLM | TGI was the previous recommendation but is now archived; vLLM fills this role |
+| Chat and agentic workloads with prompt reuse | SGLang v1.0.1 | Measure repeat-prefix reuse at the selected page size |
 
 ### 16.2 Multi-Node Disaggregated Serving
 
 | Stack | When |
 |-------|------|
-| NVIDIA Dynamo 1.0 | NVIDIA-only fleet, NVL72 racks, want vendor support, tiered KV eviction to S3/blob |
-| llm-d v0.6 | Heterogeneous fleet, open-source/CNCF preference, vLLM-based, B200 clusters |
+| NVIDIA Dynamo 1.8.0 | Sidecar integration, independent worker pools or a route based on CPU and GPU prefix overlap |
+| llm-d 1.1.0 | Kubernetes endpoint selection, bounded per-flow queues and disaggregated serving |
 | SGLang disaggregated mode | Chat/agentic workloads with heavy prefix sharing at cluster scale |
 
 ### 16.3 Edge, CPU, and Heterogeneous
@@ -581,7 +513,6 @@ At a fixed offered rate, define SLO attainment as the fraction of offered reques
 |-----------|------|
 | BitNet / bitnet.cpp | CPU-only, edge, power-constrained; 1-bit models acceptable for quality |
 | llama.cpp | CPU-only, Apple Silicon, local development, GGUF quantized models |
-| SGLang (MLX backend) | Apple Silicon with vLLM-equivalent serving features |
 | vLLM (CPU mode) | CPU inference with PyTorch-based flexibility |
 | MLC-LLM | Cross-vendor compile-once (NVIDIA, AMD, Apple Silicon, Intel, mobile) |
 
@@ -599,12 +530,12 @@ At a fixed offered rate, define SLO attainment as the fraction of offered reques
 
 ### 17.1 Engine Process Model
 
-Most engines run as a single process per inference replica with a worker per GPU shard:
+This diagram groups the frontend and scheduler logically. They can run as separate processes, as in the [vLLM V1 topology](09_vLLM_Internals.md#11-process-topology).
 
 ```mermaid
 %%{init: {"flowchart": {"defaultRenderer": "elk", "nodeSpacing": 60, "rankSpacing": 60, "htmlLabels": false}}}%%
 flowchart TB
-    Engine["Engine Process (scheduler + frontend)"]:::engine
+    Engine["Control path (scheduler + frontend)"]:::engine
     W0["Worker[0] (GPU 0, shard 0 of TP)"]:::worker
     W1["Worker[1] (GPU 1, shard 1 of TP)"]:::worker
     WN["Worker[N-1] (GPU N-1, shard N-1 of TP)"]:::worker
@@ -658,7 +589,7 @@ Vision, audio, and image-generation extensions follow the same framework pattern
 
 vLLM, SGLang, and TRT-LLM all support major VLMs. The encoder forward pass is typically a separate model execution that produces embeddings; these are then treated as additional "tokens" by the LLM's prefill step. Framework differences are in which encoder architectures are supported and how efficiently the encoder weights are managed (loaded/unloaded, shared across requests).
 
-Dynamo 1.0's Multimodal E/P/D (encode/prefill/decode disaggregation) takes this further by running each stage on dedicated GPU pools, achieving 30% faster TTFT on image inputs. SGLang v0.5.12's SGLang-Diffusion extends the framework into image and video generation, using the same radix tree for prompt caching on diffusion pipelines.
+Dynamo 1.8.0 supports separate image-encoder workers for TensorRT-LLM. Compare a shared prefill/decode pool with an independent pool for each of the three stages. Include the embedding transfers and KV handoff in TTFT. [Dynamo multimodal release notes](https://github.com/ai-dynamo/dynamo/releases/tag/v1.8.0)
 
 ---
 
@@ -692,7 +623,7 @@ Dynamo 1.0's Multimodal E/P/D (encode/prefill/decode disaggregation) takes this 
 | Sustainable offered rate per GPU | maximum rate satisfying the selected joint SLO | include the GPU count and quality target |
 | Prefix reuse | matched tokens per request | separate cache-hit from cache-miss latency |
 | Deployment startup | process launch to ready | record checkpoint loading and warm-up conditions |
-| Chunked-prefill chunk size | default 512–4096 tokens | interleaves long prompts with decode |
+| Chunked-prefill chunk size | remaining token budget, subject to scheduler policy | interleaves long prompts with decode |
 | Operating point | matched workload, quality and latency bounds | see the worked replay in §15 |
 | Engine anatomy | scheduler + block manager + model runner + workers | the shape every framework shares |
 
@@ -703,11 +634,11 @@ Dynamo 1.0's Multimodal E/P/D (encode/prefill/decode disaggregation) takes this 
 - Kwon et al., "Efficient Memory Management for Large Language Model Serving with PagedAttention" (SOSP 2023) — the vLLM paper.
 - Zheng et al., "SGLang: Efficient Execution of Structured Language Model Programs" (NeurIPS 2024) — RadixAttention and the SGLang engine.
 - [TensorRT-LLM v1.3.0 migration guide](https://nvidia.github.io/TensorRT-LLM/1.3.0/legacy/tensorrt-backend-removal.html).
-- NVIDIA Dynamo 1.0 documentation and GTC 2026 talks — disaggregated serving, KV Block Manager, Grove, Planner, AIConfigurator.
-- llm-d project repository (CNCF Sandbox) — open-source disaggregated serving stack, v0.6 performance data.
+- [NVIDIA Dynamo v1.8.0 release](https://github.com/ai-dynamo/dynamo/releases/tag/v1.8.0).
+- [llm-d v1.1.0 release](https://github.com/llm-d/llm-d/releases/tag/v1.1.0).
 - BitNet / bitnet.cpp (Microsoft) — 1-bit LLM inference framework, CPU and GPU kernels.
-- [vLLM v0.21.0 release notes](https://github.com/vllm-project/vllm/releases/tag/v0.21.0).
-- SGLang v0.5.12 release notes — Spec Decoding V2, piecewise CUDA graphs, NIXL-EP, MLX backend, SGLang-Diffusion.
+- [vLLM v0.36.0 release](https://github.com/vllm-project/vllm/releases/tag/v0.36.0).
+- [SGLang v1.0.1 release](https://github.com/sgl-project/sglang/releases/tag/v1.0.1).
 - "Deep Dive into LLM Inference Acceleration" — Anyscale, Mosaic AI, and NVIDIA technical blogs.
 
 ---

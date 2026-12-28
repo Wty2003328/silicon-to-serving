@@ -1,14 +1,12 @@
 # vLLM Internals — Engine Architecture, Scheduler, and Block Manager
 
-> **Version covered:** v0.21.0 (May 2025). **Layer:** L8. **Prerequisites:** [Inference_Frameworks](08_Inference_Frameworks.md), [KV_Cache](01_KV_Cache.md), [Batching_and_Scheduling](03_Batching_and_Scheduling.md). **Hands off to:** [Production_Architecture](15_Production_Architecture.md), [Kubernetes_and_Orchestration](13_Kubernetes_and_Orchestration.md).
+> **Reviewed 2026-12-27.** Architecture and scheduler examples use v0.35.0–v0.36.0. Historical examples carry explicit versions. **Layer:** L8. **Prerequisites:** [Inference_Frameworks](08_Inference_Frameworks.md), [KV_Cache](01_KV_Cache.md), [Batching_and_Scheduling](03_Batching_and_Scheduling.md). **Hands off to:** [Production_Architecture](15_Production_Architecture.md), [Kubernetes_and_Orchestration](13_Kubernetes_and_Orchestration.md).
 
 ---
 
 ## 0. Why This Page Exists
 
-vLLM is the most studied open-source LLM inference engine and the reference implementation for PagedAttention, continuous batching, and automatic prefix caching. Understanding its internals is a forcing function for understanding every other serving system: SGLang, TensorRT-LLM, Dynamo, and llm-d all implement variants of the same scheduler--block-manager--worker decomposition.
-
-This page is a code-level architectural tour. It traces a single request from HTTP arrival to streamed output, dissects the V1 engine's process topology, derives the scheduler's per-step decision loop, explains the block manager's virtual-memory-inspired allocation and copy-on-write prefix sharing, and maps every component back to its source module. v0.21.0 brings a redesigned ModelRunner (V2), a compiler-style IR layer, heterogeneous multi-tier memory, TurboQuant KV cache presets, bi-directional disaggregated KV transfers, NIXL/Mooncake connectors, thinking budgets for reasoning models, and speculative decoding integrations. Every design choice is grounded in the scheduling theory from [Batching_and_Scheduling](03_Batching_and_Scheduling.md) and the memory math from [KV_Cache](01_KV_Cache.md).
+Trace the request from the API process to GPU execution and back. Keep three questions in view. How many positions does the scheduler assign to each request? Which physical slots hold their KV entries? What work does the selected kernel perform per position? The [v0.36.0 release](https://github.com/vllm-project/vllm/releases/tag/v0.36.0) adds a useful test of this model because cache precision can now differ between full and sliding-window attention layers.
 
 ### Invariants
 
@@ -16,7 +14,7 @@ This page is a code-level architectural tour. It traces a single request from HT
 |--------|---------|---------------|
 | $B_{\text{tok}}$ | Per-step token budget (`max_num_batched_tokens`) | 2048--8192 |
 | $B_{\text{seq}}$ | Maximum concurrent sequences (`max_num_seqs`) | 64--4096 |
-| $B_s$ | KV block size in tokens | 16 (default) |
+| $B_s$ | KV block size in tokens | 16 in the worked examples |
 | $M_{\text{KV}}$ | Total KV cache memory pool | 10--85 GB |
 | $N_{\text{blk}}$ | Number of physical KV blocks in pool | 5K--40K |
 | $n_l$ | Transformer layers | 32--126 |
@@ -31,45 +29,22 @@ This page is a code-level architectural tour. It traces a single request from HT
 
 ### 1.1 Process topology
 
-The V1 engine (shipped late 2024, default since v0.6) separates the scheduling critical path from the model execution path by placing them in different processes connected via shared-memory queues.
+For the standard multiprocess server, API processes receive and tokenize requests, engine cores own scheduling and KV metadata, and GPU workers run the model and store KV tensors. One engine core manages a data-parallel replica. A coordinator synchronizes data-parallel work where required. [v0.35.0 process diagram and counts](https://docs.vllm.ai/en/v0.35.0/design/arch_overview/)
 
-```mermaid
-%%{init: {"flowchart": {"defaultRenderer": "elk", "nodeSpacing": 60, "rankSpacing": 60, "htmlLabels": false}}}%%
-flowchart TD
-    CLIENT["Client<br/>HTTP / gRPC / SDK"] -->|"POST /v1/chat/completions"| FRONTEND["Frontend Process<br/>AsyncLLMEngine<br/>tokenization, request obj"]
-    FRONTEND -->|"zmq push<br/>Request proto"| CORE["EngineCore Process<br/>scheduler + block manager"]
-    CORE -->|"zmq push<br/>ModelInput proto"| WORKER0["Worker Process 0<br/>GPU 0<br/>ModelRunner"]
-    CORE -->|"zmq push<br/>ModelInput proto"| WORKER1["Worker Process 1<br/>GPU 1<br/>ModelRunner"]
-    CORE -->|"zmq push<br/>ModelInput proto"| WORKERN["Worker Process N-1<br/>GPU N-1<br/>ModelRunner"]
-    WORKER0 -->|"zmq push<br/>SampleResult"| CORE
-    WORKER1 -->|"zmq push<br/>SampleResult"| CORE
-    WORKERN -->|"zmq push<br/>SampleResult"| CORE
-    CORE -->|"zmq push<br/>RequestOutput"| FRONTEND
-    FRONTEND -->|"SSE stream"| CLIENT
-
-    style CORE fill:#dbeafe,stroke:#1e40af,color:#000
-    style FRONTEND fill:#fef3c7,stroke:#92400e,color:#000
-    style WORKER0 fill:#d1fae5,stroke:#065f46,color:#000
-    style WORKER1 fill:#d1fae5,stroke:#065f46,color:#000
-    style WORKERN fill:#d1fae5,stroke:#065f46,color:#000
-```
-
-Each Worker process is pinned to one GPU and holds its own model-weight copy (or shard under tensor parallelism). The EngineCore process owns the scheduler and block manager -- it never touches the GPU. Communication is entirely via zero-copy shared-memory queues (multiprocessing queues for intra-node, zmq for the API layer), eliminating Python GIL contention between scheduling and execution.
+**Trace the processes.** Suppose tensor parallelism is two and data parallelism is three, with no pipeline split. Three replicas each use two GPUs. With the documented default of one API server per replica, count three API servers, three engine cores, six workers and one data-parallel coordinator, for 13 processes. Check the actual launch mode when budgeting CPU cores.
 
 ### 1.2 Component responsibilities
 
 | Component | Process | Responsibilities |
 |-----------|---------|-----------------|
-| AsyncLLMEngine | Frontend | HTTP/gRPC API, tokenization, Request object creation, output streaming |
+| API server | Frontend | HTTP API, tokenization, request processing and output streaming |
 | EngineCore | Core | Admission, scheduling, KV block allocation, prefix cache lookup, preemption |
 | Worker | Per-GPU | ModelRunner forward pass, KV cache tensors, sampling, custom kernel dispatch |
 | ModelRunner | Inside Worker | Layer-by-layer execution, input tensor packing, slot mapping |
 
 ### 1.3 Why the split?
 
-The V0 engine ran scheduler and workers in the same Python process. The GIL serialized Python work on the scheduling path against Python work on the post-processing path. At high batch sizes this added 2--5 ms of scheduling overhead per step -- material when decode steps themselves are 20--50 ms. The V1 split removes scheduling from the GPU-critical path entirely: by the time the Worker finishes one forward pass, the next step's ModelInput is already waiting in the queue.
-
-Performance impact: roughly 1.5--2$\times$ higher peak throughput at identical model code, with the gains concentrated at high batch sizes where scheduling overhead was previously the binding constraint.
+Tokenizing and formatting responses can run concurrently with the engine loop. Inside the loop, host scheduling may also overlap GPU execution. For a toy step with 3 ms of CPU work and 12 ms of GPU work, serialized execution takes 15 ms. With full overlap a steady-state step takes 12 ms. A timeline trace can show how much of the 3 ms is actually exposed.
 
 ---
 
@@ -77,10 +52,9 @@ Performance impact: roughly 1.5--2$\times$ higher peak throughput at identical m
 
 ### 2.1 Arrival
 
-The client sends an OpenAI-compatible request:
+The client sends an OpenAI-compatible request.
 
 ```json
-POST /v1/chat/completions
 {
   "model": "meta-llama/Llama-3.1-70B-Instruct",
   "messages": [{"role": "system", "content": "You are..."}, {"role": "user", "content": "Explain..."}],
@@ -90,11 +64,11 @@ POST /v1/chat/completions
 }
 ```
 
-The frontend tokenizes the chat template into token IDs, wraps them into an internal `Request` object (request ID, token IDs, sampling parameters, output stream reference), and pushes it to the EngineCore via shared memory.
+The client posts this body to `/v1/chat/completions`. The frontend applies the chat template, tokenizes the result and submits token IDs and sampling parameters to the engine core.
 
 ### 2.2 Waiting queue
 
-The EngineCore appends the request to the **waiting queue**. The request remains here until the scheduler admits it (Section 3). If the queue is full or the system is overloaded, the frontend returns HTTP 429 immediately.
+The engine core queues the request. Admission depends on available compute and KV slots. A gateway may have its own limits for queued requests before engine admission.
 
 ### 2.3 Admission and prefix cache lookup
 
@@ -104,7 +78,7 @@ On the next scheduling step, the scheduler evaluates admission (Section 3.1). If
 
 The scheduler allocates a prefill chunk: up to $B_{\text{tok}}$ tokens of the prompt suffix, minus tokens consumed by concurrent decode sequences. For a 4096-token prompt with $B_{\text{tok}} = 2048$ and 32 active decodes: first chunk gets $\min(4096, 2048 - 32) = 2016$ tokens. The remaining 2080 tokens are deferred to subsequent steps.
 
-The scheduler builds a `ModelInput` containing packed token IDs, position IDs, per-sequence block tables, and slot mappings (which physical cache slot each token writes to). This is dispatched to all workers.
+The scheduler returns its decisions to the executor. The model runner prepares the packed inputs, positions, block tables and slot mappings that its kernels need.
 
 ### 2.5 Forward pass and KV write
 
@@ -128,7 +102,7 @@ stateDiagram-v2
     [*] --> Waiting : Request arrives
     Waiting --> Running : Scheduler admits<br/>(KV budget + token budget)
     Running --> Running : Decode step<br/>(1 token per step)
-    Running --> Waiting : Preempted<br/>(recompute or swap)
+    Running --> Waiting : Preempted for recomputation
     Running --> Finished : EOS / max_tokens / stop
     Finished --> [*] : Blocks released<br/>refcount decremented
 ```
@@ -139,38 +113,14 @@ stateDiagram-v2
 
 ### 3.1 Per-step decision loop
 
-The scheduler runs once per step and must decide: which waiting requests to admit, which running sequences to schedule, and whether any preemption is necessary. The decision is greedy and order-dependent.
-
-```mermaid
-%%{init: {"flowchart": {"defaultRenderer": "elk", "nodeSpacing": 60, "rankSpacing": 60, "htmlLabels": false}}}%%
-flowchart TD
-    START["Step begins"] --> SWAP_IN["Swap in preempted sequences<br/>if swap space available"]
-    SWAP_IN --> ADMIT{"Waiting queue<br/>non-empty?"}
-    ADMIT -->|Yes| CHECK_BUDGET{"Token budget +<br/>KV budget available?"}
-    CHECK_BUDGET -->|Yes| PREFIX["Prefix cache lookup<br/>allocate blocks"]
-    PREFIX --> ADMIT_REQ["Move request to Running"]
-    ADMIT_REQ --> ADMIT
-    CHECK_BUDGET -->|No| BUILD["Build batch"]
-    ADMIT -->|No| BUILD
-    BUILD --> CHECK_KV{"Enough KV blocks<br/>for batch?"}
-    CHECK_KV -->|Yes| DISPATCH["Dispatch ModelInput<br/>to Workers"]
-    CHECK_KV -->|No| PREEMPT["Preempt victim<br/>(recompute or swap)"]
-    PREEMPT --> BUILD
-    DISPATCH --> RECEIVE["Receive SampleResults<br/>from Workers"]
-    RECEIVE --> UPDATE["Update sequences<br/>append tokens<br/>check EOS"]
-    UPDATE --> FINISHED{"Any requests<br/>finished?"}
-    FINISHED -->|Yes| RELEASE["Release blocks<br/>decrement refcounts"]
-    RELEASE --> START
-    FINISHED -->|No| START
-
-    style DISPATCH fill:#dbeafe,stroke:#1e40af,color:#000
-    style PREEMPT fill:#fecaca,stroke:#991b1b,color:#000
-    style RELEASE fill:#d1fae5,stroke:#065f46,color:#000
-```
+1. Walk running requests in the scheduling policy's order. Each needs to close a gap between available positions and computed positions, potentially including speculative work. Charge scheduled positions against the step budget and allocate their KV slots.
+2. If allocation fails, the scheduler can preempt a running request. It can then retry using released blocks. Under pressure a step may skip new admissions.
+3. When allowed to admit work, examine waiting requests. Check cached positions, remaining budget, sequence limits and KV availability. Schedule an eligible suffix or a chunk of it.
+4. Send the scheduling decisions to the executor. Update request state as results arrive and release completed requests' block references. [v0.36.0 scheduler](https://github.com/vllm-project/vllm/blob/v0.36.0/vllm/v1/core/sched/scheduler.py)
 
 ### 3.2 Budget enforcement
 
-At each step the scheduler enforces three hard constraints:
+For a simple single-cache-group model with private blocks, ordinary one-token decodes and no lookahead, check three constraints. Shared blocks count once in the physical budget, and speculative verification can charge multiple positions.
 
 $$\sum_{\text{prefill chunks}} C_i + |\text{decodes}| \le B_{\text{tok}}$$
 
@@ -184,84 +134,19 @@ The token budget ($B_{\text{tok}}$) limits total compute per step. The sequence 
 
 A request with a prompt longer than the remaining token budget is split across steps. The scheduler tracks how many prompt tokens have been prefilled so far and only schedules the remaining chunk. Between chunks, the request stays in the running set but does not consume decode tokens -- it is purely in the prefill phase.
 
-The interleaving of prefill chunks with decode tokens is governed by the token budget. If 32 decode sequences consume 32 tokens from the budget and $B_{\text{tok}} = 4096$, the prefill chunk gets at most 4064 tokens. This ensures decode TPOT is not disrupted by large prefills, as analyzed in [Batching_and_Scheduling](03_Batching_and_Scheduling.md) Section 5.
+For example, 32 one-token decode sequences and a 4,096-token budget leave room for at most 4,064 prefill positions. Larger chunks can lengthen a decode step, so measure TPOT at the chosen budget.
 
-### 3.4 V1 vs V0 scheduler differences
+### 3.4 A unified token budget
 
-The V0 scheduler was a single Python class (`Scheduler`) that maintained separate `self.waiting`, `self.running`, and `self.swapped` deques. It ran inside the same Python process as the API server and workers, serialized by the GIL. The V1 scheduler introduces several fundamental changes:
-
-| Dimension | V0 Scheduler | V1 Scheduler |
-|-----------|-------------|--------------|
-| Process | Same Python process as API server + workers | Dedicated EngineCore process |
-| Language | Pure Python (Scheduler class) | C++ core with Python bindings |
-| Queue structure | Separate `waiting`, `running`, `swapped` deques | Unified priority queue with state flags |
-| Prefill/decode distinction | Explicit: requests move between `waiting` (prefill) and `running` (decode) | Implicit: every request in the running set has a `num_computed_tokens` counter; prefill vs decode is determined by whether `num_computed_tokens < total_num_tokens` |
-| Scheduling overhead | ~500 $\mu$s/step (Python iteration + GIL contention) | ~50 $\mu$s/step (C++ iteration, no GIL) |
-| Chunked prefill | Supported but required explicit `running_queue` management for partial prefills | Native: partial-prefill sequences stay in the unified queue with their `num_computed_tokens` counter |
-| Communication | Python `multiprocessing.Queue` (pickle serialization) | Zero-copy shared-memory queues (zmq) |
-
-**Unified scheduling in V1.** The V0 scheduler treated prefill and decode as distinct phases with separate code paths. In V1, the scheduler makes no explicit distinction: it simply iterates over all requests in the running set and checks each request's state:
-
-```text
-for req in running_set:
-    if req.num_computed_tokens < req.num_prompt_tokens:
-        # This request still needs prefill
-        chunk = min(remaining_tokens, tokens_budget)
-        schedule_prefill_chunk(req, chunk)
-        tokens_budget -= chunk
-    else:
-        # This request is in decode phase
-        if tokens_budget >= 1:
-            schedule_decode(req)
-            tokens_budget -= 1
-```
-
-This eliminates the V0 pattern of shuffling requests between separate waiting/running/swapped lists. The unified queue simplifies the code and avoids list-management overhead.
-
-**How V1 handles chunked prefill internally.** When a request with a 6K-token prompt arrives and the token budget is 4096 with 48 active decodes:
-
-1. V1 computes the available prefill budget: $4096 - 48 = 4048$ tokens.
-2. The first chunk processes 4048 tokens. After the forward pass, `req.num_computed_tokens = 4048`.
-3. The request stays in the running set. On the next step, the scheduler sees `num_computed_tokens (4048) < num_prompt_tokens (6144)` and schedules the remaining 1952 tokens as chunk 2.
-4. After chunk 2, `num_computed_tokens = 6144 = num_prompt_tokens`. The first output token is sampled. On subsequent steps, the request is decoded normally.
-
-No explicit state machine transitions between "waiting," "prefilling," and "decoding" -- the `num_computed_tokens` counter implicitly encodes the phase.
+The V1 Python scheduler tracks running and waiting requests. One token accounting rule handles a fresh prompt and a partially completed request. Suppose a 24-token request has 16 computed positions. It needs eight more. If only three positions fit, the new count is 19 and the remaining gap is five. An ordinary decode request with one new position simply has a gap of one. [v0.36.0 scheduling loop](https://github.com/vllm-project/vllm/blob/v0.36.0/vllm/v1/core/sched/scheduler.py)
 
 ### 3.5 Preemption decisions
 
-When the block pool is exhausted but a higher-priority request must be admitted, the scheduler selects a victim for preemption. The decision matrix:
+Preemption frees a request's references to KV blocks and puts the request back in the queue. Blocks still used by other requests remain occupied. When the preempted request resumes, valid prefix hits can reduce recomputation. CPU offload is a separately configured cache mechanism (§5.5).
 
-| Victim type | Mechanism | When preferred |
-|-------------|-----------|---------------|
-| New request not yet decoded | Recompute (drop blocks) | Always: no investment lost |
-| Decode sequence, short context | Recompute | Re-prefill cost is low |
-| Decode sequence, long context, low prefix hit | Swap to CPU | Preserves expensive KV |
-| Decode sequence, long context, high prefix hit | Recompute | Prefix cache absorbs most re-prefill cost |
+### 3.6 Thinking budget
 
-Victim selection among equal-priority candidates: largest KV footprint first (maximizes freed blocks per eviction). Among different priorities: always preempt the lowest priority.
-
-### 3.6 Scheduling policy
-
-V1 uses FCFS (first-come-first-served) as the default admission policy. Priority can be set per-request via the API, mapping to integer priority levels. Within the same priority level, FCFS applies. The scheduler does not implement SRJF or EDF natively; these are left to the routing layer above (see [Production_Architecture](15_Production_Architecture.md)).
-
-### 3.6 Thinking budget (v0.21.0)
-
-Reasoning models (e.g., DeepSeek-R1, o-series) interleave visible "thinking" tokens with the final answer. A single request can consume tens of thousands of thinking tokens before producing any user-visible output, monopolizing KV blocks and decode budget.
-
-The thinking budget ($T_{\text{budget}}$) is a new per-request scheduler parameter that caps the number of thinking tokens a request may generate:
-
-```text
-# API parameter
-"thinking_budget": 8192  # max thinking tokens before forced transition
-```
-
-The scheduler enforces this by tracking a per-sequence thinking token counter. When the counter reaches $T_{\text{budget}}$, the scheduler injects a special control token that signals the model to exit its thinking loop and begin generating the answer. This mechanism:
-
-- **Bounds KV consumption**: A request with `thinking_budget=8192` uses at most $(S_{\text{prompt}} + 8192 + S_{\text{answer}}) / B_s$ blocks, making capacity planning predictable.
-- **Prevents starvation**: Without the budget, a burst of reasoning requests can exhaust the KV pool, forcing preemption of shorter non-reasoning requests.
-- **Enables SLO differentiation**: Different API tiers can offer different thinking budgets (e.g., 2048 for free tier, 32768 for premium).
-
-The budget applies only to thinking tokens (identified by special token IDs that demarcate the thinking region). Tokens in the answer region are governed by `max_tokens` as before.
+For supported models, `thinking_token_budget` is a per-request sampling parameter. Once the reasoning limit is reached, the implementation forces the configured end-of-reasoning marker. The overall `max_tokens` limit still counts generated tokens. For example, a 1,024-token output cap and 256 reasoning tokens leave at most 768 tokens for everything else, including any additional generated delimiters. Cache planning also includes the input prompt and the answer. [v0.35.0 reasoning output guide](https://docs.vllm.ai/en/v0.35.0/features/reasoning_outputs/)
 
 ### 3.7 Speculative tokens and scheduler load
 
@@ -279,22 +164,9 @@ Each Worker is a Python subprocess pinned to one GPU. It holds:
 - **KV cache tensors**: pre-allocated per-layer tensors of shape $(N_{\text{blk}}, 2, B_s, n_{\text{kv}} / \text{TP}, d_h)$.
 - **ModelRunner**: the object that orchestrates the forward pass.
 
-The Worker receives a `ModelInput` from the EngineCore, calls `ModelRunner.execute()`, and returns `SampleResult` (sampled token IDs and related metadata).
+The executor dispatches scheduling decisions to the workers. A worker's model runner updates its local batch, builds device inputs and executes the forward pass. The engine core uses the resulting tokens to advance the request. Transport and process boundaries depend on the executor. [v0.35.0 architecture](https://docs.vllm.ai/en/v0.35.0/design/arch_overview/)
 
-### 4.1.1 How the LLMEngine dispatches to workers
-
-The EngineCore communicates with Workers via shared-memory queues (V1) or multiprocessing queues (V0). The dispatch flow:
-
-1. **EngineCore** runs the scheduler (Section 3), producing a `SchedulerOutput` containing: which sequences are scheduled, their prefill chunks, and any preemption/swapping directives.
-2. The `SchedulerOutput` is serialized into a `ModelInput` proto containing packed `input_ids`, `positions`, `block_tables`, `slot_mapping`, and `seq_lens` tensors.
-3. The `ModelInput` is pushed to each Worker's input queue via zero-copy shared memory. Under TP, all workers receive the *same* `ModelInput` (identical input IDs and block tables; each worker uses its own weight shard).
-4. Each Worker's `ModelRunner.execute()` deserializes the `ModelInput`, moves tensors to GPU, and runs the forward pass.
-5. After the forward pass, the sampler produces `SampleResult` (one token ID per sequence). This is pushed back to the EngineCore via a return queue.
-6. The EngineCore updates sequence states, emits streaming outputs, and begins the next scheduling step.
-
-Under TP, Workers execute in lockstep because the forward pass includes NCCL all-reduce operations that synchronize all ranks. The EngineCore does not proceed to the next step until all Workers have returned their `SampleResult`.
-
-### 4.1.2 Model weight loading
+### 4.1.1 Model weight loading
 
 At startup, each Worker loads model weights through the following path:
 
@@ -304,25 +176,13 @@ At startup, each Worker loads model weights through the following path:
 4. **GPU transfer**: each weight tensor is moved to GPU via `cudaMemcpy` (PCIe) or direct HBM mapping. Total load time: ~30 seconds for a 70B model from local NVMe, dominated by storage read bandwidth.
 5. **Memory accounting**: after all weights are loaded, the remaining GPU memory is computed and the KV cache tensor is allocated to fill the available space (subject to `gpu_memory_utilization`).
 
-### 4.1.3 Attention backend selection
+### 4.1.2 Attention backend selection
 
-vLLM supports multiple attention backends, selected at startup based on GPU architecture, block size, and kernel availability:
-
-| Backend | When selected | Implementation |
-|---------|--------------|----------------|
-| FlashAttention v3 | Hopper GPUs (H100+), FP16/BF16 KV | `flash_attn_varlen_func` with paged KV support |
-| FlashAttention v2 | Ampere+ GPUs (A100+), FP16/BF16 KV | `flash_attn_varlen_func` with block-table wrapper |
-| xFormers | Ampere GPUs, custom block sizes | `memory_efficient_attention_forward` with paged wrapper |
-| ROCm FlashAttention | AMD MI300X, MI250 | ROCm-ported FlashAttention kernel |
-| PagedAttention v1/v2 (custom CUDA) | Fallback for all GPUs | `csrc/attention/attention_kernels.cu` |
-
-Selection priority: FlashAttention v3 > FlashAttention v2 > xFormers > custom PagedAttention. The selection happens in `vllm/attention/selector.py` based on `torch.cuda.get_device_capability()`, KV dtype, and block size. Users can override via `--attention-backend`.
-
-The PagedAttention kernel wraps the selected backend by: (1) resolving block tables to physical memory addresses, (2) constructing the `seq_lens` and `block_tables` tensors in the format expected by the backend, and (3) handling the slot mapping for KV writes. The backend kernel itself is unaware of paging -- the indirection is handled in the wrapper layer.
+Choose a kernel that supports the GPU architecture, head dimensions, attention pattern, block layout and cache dtype. A paged kernel can follow its own block table, so check the selected backend's contract before assuming a contiguous buffer. For example, v0.36.0 includes native FP8-KV attention on Hopper SM90 via FlashAttention 4. [Release notes](https://github.com/vllm-project/vllm/releases/tag/v0.36.0) · [SM90 implementation](https://github.com/vllm-project/vllm/pull/63139)
 
 ### 4.2 ModelRunner forward pass
 
-The ModelRunner unpacks the `ModelInput` into GPU tensors and executes the model layer by layer:
+The following conceptual sketch shows how a worker can use packed inputs and position metadata. Actual operators and fused boundaries depend on the architecture.
 
 | Tensor | Shape | Purpose |
 |--------|-------|---------|
@@ -348,7 +208,7 @@ After the final layer, the **LM head** projects hidden states to logits of shape
 
 ### 4.3 Sampler
 
-The sampler applies per-sequence parameters entirely on GPU:
+A sampling path can include the following operations. The implementation and order depend on the backend and enabled options.
 
 1. Scale logits by temperature: $\ell_i / \tau$.
 2. Apply repetition, frequency, and presence penalties by scanning recent token IDs.
@@ -358,76 +218,38 @@ The sampler applies per-sequence parameters entirely on GPU:
 6. Top-$p$ (nucleus) filtering: cumulative probability cutoff.
 7. Multinomial sample (or argmax for $\tau = 0$).
 
-All stages operate on batched tensors with no host round-trip. The sampler returns one token ID per sequence.
+Ordinary single-token decoding returns one sampled token for each sequence ready to emit a token.
 
-### 4.4 ModelRunner V2 (v0.21.0)
+### 4.4 Model runner and compilation
 
-The original ModelRunner was a monolithic `execute()` method that interleaved Python orchestration with CUDA kernel dispatch. Every layer's Python call overhead, dynamic-shape tensor construction, and conditional branching was paid on every forward pass. At high batch sizes on small models (where step time can be under 10 ms), this Python overhead consumed 15--30% of total step time.
-
-The V2 redesign decomposes execution into a **prepare-compile-execute** pipeline:
-
-1. **Prepare phase** (`prepare_inputs`): Runs in the EngineCore process. Builds a `ModelInput` proto containing all scheduling decisions (block tables, slot mappings, sequence metadata) in a flat, GPU-friendly layout. No Python logic remains in the Worker for this stage.
-
-2. **Compile phase** (`compile_model`): Runs once at startup (and on architecture change). Traces the model's forward pass through the new vLLM IR layer (Section 17) and produces an optimized execution plan. The plan records the exact sequence of kernel launches, memory addresses for intermediate tensors, and fused-operator boundaries. This is analogous to `torch.compile` but tailored for the inference serving loop -- it bakes in the PagedAttention dispatch, quantization dequantization, and all-reduce placement.
-
-3. **Execute phase** (`execute_model`): The hot path. The Worker receives a pre-built `ModelInput`, feeds it to the compiled execution plan, and runs a sequence of pre-scheduled CUDA graph segments or eager kernel launches. Python overhead drops to a single function call per step rather than $2 n_l$ Python-to-C++ transitions.
-
-**Key architectural change:** The V2 ModelRunner no longer owns scheduling logic or dynamic shape computation. Those responsibilities moved to the EngineCore's prepare phase. The Worker is now a pure execution engine -- receive plan, run kernels, return samples.
-
-```mermaid
-%%{init: {"flowchart": {"defaultRenderer": "elk", "nodeSpacing": 60, "rankSpacing": 60, "htmlLabels": false}}}%%
-flowchart TD
-    subgraph "EngineCore Process"
-        PREP["prepare_inputs()<br/>flat ModelInput proto<br/>block tables, slot maps,<br/>seq metadata"]
-    end
-    subgraph "Worker Process (V2)"
-        COMPILE["compile_model()<br/>one-time trace<br/>vLLM IR → execution plan"] --> EXEC["execute_model()<br/>run compiled plan<br/>kernel launches only"]
-    end
-    PREP -->|"serialized ModelInput"| EXEC
-    EXEC -->|"SampleResult"| PREP
-
-    style PREP fill:#dbeafe,stroke:#1e40af,color:#000
-    style COMPILE fill:#fef3c7,stroke:#92400e,color:#000
-    style EXEC fill:#d1fae5,stroke:#065f46,color:#000
-```
-
-**Performance impact:** For Llama-3-8B on a single H100, V2 reduces per-step Python overhead from ~3 ms to ~0.4 ms. At batch size 256, this is a 15--20% throughput improvement. The gains are most pronounced for small models and short decode steps where Python overhead was a larger fraction of total step time.
-
-### 4.5 Execution plan caching
-
-The compiled execution plan is keyed on `(model_architecture, TP_size, PP_rank, kv_cache_dtype, block_size)`. When these parameters do not change across engine restarts, the plan can be serialized and reloaded, eliminating the one-time compile cost (typically 10--60 seconds for large models). This is particularly valuable in Kubernetes environments where pods restart frequently.
+A scheduler can assign 40 tokens to a step without deciding how the GPU executes a normalization or matrix multiplication. The model runner prepares inputs for the selected execution path. Compilation can lower high-level operations into supported kernels, while CUDA graph replay can reduce dispatch work for compatible execution shapes. Check the compiled graph and trace the shape being replayed before attributing a latency change. See §19 for a worked lowering example.
 
 ---
 
 ## 5. The Block Manager
 
-### 5.1 BlockSpaceManager
+### 5.1 KVCacheManager
 
-The `BlockSpaceManager` is the single owner of all KV cache memory. It maintains:
-
-- **Free list**: a stack of available physical block IDs.
-- **Block tables**: `Dict[request_id, List[int]]` mapping each sequence's logical block indices to physical block IDs.
-- **Reference counts**: `Dict[block_id, int]` tracking how many sequences or cache entries reference each block.
-- **Prefix hash table**: `Dict[block_hash, block_id]` for automatic prefix caching.
+In V1 the scheduler calls `KVCacheManager` to look up computed tokens and reserve slots. A coordinator handles groups of layers with different cache requirements. In the examples below we first assume a uniform block pool and one block table per request. [v0.36.0 cache manager](https://github.com/vllm-project/vllm/blob/v0.36.0/vllm/v1/core/kv_cache_manager.py)
 
 ### 5.2 Physical vs virtual blocks
 
-The analogy to OS virtual memory is exact:
+The OS analogy helps interpret the block table. The scheduler explicitly reserves blocks.
 
 | OS Virtual Memory | vLLM Block Manager |
 |-------------------|-------------------|
 | Virtual address space | Logical token positions (0, 1, ..., $S-1$) |
 | Physical pages | Physical KV blocks in the pre-allocated tensor |
 | Page table | Block table per sequence |
-| Page fault (demand paging) | Block allocation on first write to a logical slot |
+| Page allocation | Reserve slots for scheduled positions |
 | Shared memory (`mmap`) | Prefix-shared blocks (refcounted) |
-| Swap to disk | Swap to CPU host memory |
+| Backing store | Optional offload for reuse, with a reload cost |
 
 Logical block $j$ of a sequence spans token positions $[j \cdot B_s,\; (j+1) \cdot B_s - 1]$. When a sequence generates a token at position $p$ that falls into a new logical block, the block manager pops a fresh physical block from the free list and appends it to the sequence's block table.
 
 ### 5.3 Memory math
 
-The pre-allocated KV cache tensor per layer per GPU has shape:
+For a uniform K/V layout with KV heads evenly sharded over TP ranks, no pipeline split, and no replication, use this logical tensor per layer and GPU for sizing. Actual storage order depends on the backend.
 
 $$\text{cache\_shape} = (N_{\text{blk}},\; 2,\; B_s,\; n_{\text{kv}} / \text{TP},\; d_h)$$
 
@@ -435,11 +257,11 @@ Total memory:
 
 $$M_{\text{KV}} = N_{\text{blk}} \times 2 \times B_s \times \frac{n_{\text{kv}}}{\text{TP}} \times d_h \times b \times n_l$$
 
-The system computes $N_{\text{blk}}$ at startup:
+A corresponding startup capacity estimate is
 
 $$N_{\text{blk}} = \left\lfloor \frac{M_{\text{GPU}} \times \text{gpu\_mem\_util} - W - M_{\text{act}}}{B_s \times 2 \times (n_{\text{kv}} / \text{TP}) \times d_h \times b \times n_l} \right\rfloor$$
 
-where $M_{\text{GPU}}$ is total GPU HBM, $W$ is model weight memory, and $M_{\text{act}}$ is activation scratch space.
+where the per-GPU budget includes weights $W$ and a reserve $M_{\text{act}}$ for activations and other runtime overhead. Use the profiled block count for a real server.
 
 ### 5.4 Slot mapping
 
@@ -461,11 +283,22 @@ CPU KV offload is a separate feature. In v0.21.0, `--kv-offloading-size 16` conf
 
 ### 5.6 TurboQuant KV cache backend (v0.21.0)
 
-The `TURBOQUANT` backend stores both vectors in one byte slot per token and KV head. Its logical cache shape is `(num_blocks, block_size, num_kv_heads, slot_size_aligned)`. On write, the engine uses the token's slot mapping to store packed keys and values. The low-bit key path transforms the vector and packs indices into shared Lloyd–Max centroids. The value path packs uniform indices with scale and offset. An FP8-key preset is also available. [vLLM v0.21.0 cache configuration](https://docs.vllm.ai/en/v0.21.0/api/vllm/model_executor/layers/quantization/turboquant/) · [Backend implementation](https://github.com/vllm-project/vllm/blob/v0.21.0/vllm/v1/attention/backends/turboquant_attn.py)
+The `TURBOQUANT` backend stores both vectors in one packed slot per token and KV head. Its logical cache shape is `(num_blocks, block_size, num_kv_heads, slot_size_aligned)`. On write, the engine uses the token's slot mapping to store packed keys and values. The low-bit key path transforms the vector and packs indices into shared Lloyd–Max centroids. The value path packs uniform indices with scale and offset. An FP8-key preset is also available. [vLLM v0.21.0 cache configuration](https://docs.vllm.ai/en/v0.21.0/api/vllm/model_executor/layers/quantization/turboquant/) · [Backend implementation](https://github.com/vllm-project/vllm/blob/v0.21.0/vllm/v1/attention/backends/turboquant_attn.py)
 
 On decode, the backend uses the request's block table to find the packed slots and calls its Triton attention operation. In the low-bit key path, it scores queries and the reconstructed centroids in the rotated basis. The operation unpacks values for accumulation. A fresh prompt can attend to the current batch's raw K/V. A continuation must also read the already packed history. Layers configured to skip quantization have their own native cache allocation. [Backend implementation](https://github.com/vllm-project/vllm/blob/v0.21.0/vllm/v1/attention/backends/turboquant_attn.py)
 
 For `turboquant_4bit_nc` and head width 128, each quantized layer uses 134 bytes per head and position before page-level overhead. Follow the [TurboQuant walkthrough](../L6_Algorithms_and_Models/06_Modern_Quantization_Frontier.md#101-turboquant-for-kv-cache) to derive the size, account for skipped layers and compare the implementation with the original paper.
+
+### 5.7 Precision by layer type in v0.36.0
+
+In a hybrid decoder the full-attention layers keep growing their cache while sliding-window layers eventually stop growing theirs. A mixed recipe allows the two groups to spend different numbers of bits per entry. [v0.36.0 release](https://github.com/vllm-project/vllm/releases/tag/v0.36.0) · [Mixed KV implementation](https://github.com/vllm-project/vllm/pull/69031)
+
+1. Classify the layers. With `--kv-cache-dtype nvfp4_swa_fp8` on a supported backend, the full-attention layers use NVFP4 and the sliding-window layers use FP8.
+2. Count positions **per layer**. In a toy decoder with two full layers, six local layers, a 1,024-token window and an 8,192-token context, the full group stores 16,384 token-layer entries. The local group stores 6,144. Assume block boundaries align and each entry holds 1,024 K+V elements.
+3. Budget the code payload. All-FP8 requires $(16{,}384+6{,}144)\times1{,}024$ bytes, or 22 MiB. Four-bit codes for the full group reduce its share from 16 MiB to 8 MiB. The local group still consumes 6 MiB, giving 14 MiB total, a 36.4% reduction in code bytes.
+4. Add scales, padding, allocator rounding and any unquantized layers when estimating actual capacity. The 14 MiB calculation excludes those bytes. Benchmark quality on both long-range retrieval and local tasks. When splitting prefill and decode, both peers must agree on the per-layer formats.
+
+**Change the context.** At 1,024 tokens, all layers retain equal lengths. The all-FP8 code payload is 8 MiB and the mixed payload is 7 MiB. The same recipe now saves only 12.5%. This difference explains why a single compression factor can mislead a capacity plan.
 
 ---
 
@@ -512,7 +345,7 @@ flowchart TD
     style B2 fill:#fef3c7,stroke:#92400e,color:#000
 ```
 
-Copy-on-write semantics: if a sequence later modifies a shared block (which cannot happen for KV cache -- blocks are append-only), the modification would trigger a physical copy first. In practice, KV blocks are immutable once written, so sharing is always safe without copies.
+The V1 prefix cache indexes completed blocks. A divergent suffix starts in private writable space. Copy-on-write is a useful analogy for other sharing schemes that allow partial blocks. [v0.35.0 prefix caching design](https://docs.vllm.ai/en/v0.35.0/design/prefix_caching/)
 
 ### 6.4 Lookup algorithm
 
@@ -526,17 +359,15 @@ When a new request is admitted:
 
 ### 6.5 Eviction
 
-Unreferenced cached blocks (refcount = 0) are eligible for eviction when the free list is empty. Eviction policy: LRU (least recently used). Evicted blocks are removed from the hash table and returned to the free list. The cost of eviction is zero for active requests because only unreferenced blocks are evicted.
+When a block loses its last active reference it can enter the free queue and remain indexed for reuse. A hit can reclaim it until the allocator repurposes it and evicts the old cached entry. [v0.35.0 cache lifecycle](https://docs.vllm.ai/en/v0.35.0/design/prefix_caching/)
 
 ### 6.6 Throughput impact
 
 For a chat application with a 2048-token shared system prompt and 512-token average user message:
 
-- **Without APC**: every request prefills 2560 tokens. Prefill FLOPs = $2 N \times 2560$.
-- **With APC (full hit)**: only 512 tokens are prefilled. Prefill FLOPs = $2 N \times 512$.
-- **Savings**: $(2560 - 512) / 2560 = 80\%$ of prefill compute eliminated.
-
-TTFT drops proportionally. At 1000 req/s, this frees approximately one GPU's worth of prefill capacity.
+- A cold request computes all 2,560 prompt positions.
+- A warm request reusing the complete prefix computes 512 new prompt positions.
+- The reduction in positions is $(2560-512)/2560=80\%$. The new queries still attend to the cached prefix. Measure TTFT with the actual queueing, lookup and attention costs.
 
 ### 6.7 APC integration with the V1 scheduler and block manager
 
@@ -549,35 +380,7 @@ APC in V1 is not a separate subsystem -- it is deeply integrated into the schedu
 3. At the first hash miss, the walk stops. The remaining suffix length determines how many new blocks to allocate.
 4. The scheduler now knows the *effective* prefill cost: only the suffix tokens need computation. If the suffix is small enough to fit in the remaining token budget, the request is admitted even if the full prompt would not fit.
 
-This means APC directly affects admission control: a request with a 90% prefix cache hit has 10% of the prefill cost and requires 10% of the new blocks. The scheduler can admit more such requests than cold requests.
-
-**Integration with KV block manager V1.** The block manager maintains:
-
-- **Free list**: a stack (LIFO) of available physical block IDs, stored as a bitmask for $O(1)$ pop/push.
-- **Block tables**: `Dict[request_id, List[int]]` -- one list per sequence, mapping logical block index to physical block ID.
-- **Reference counts**: `Dict[int, int]` -- tracks how many sequences and cache entries reference each physical block.
-- **Hash table**: `Dict[Tuple[int, bytes], int]` -- maps `(parent_hash, token_ids)` to physical block ID. The parent hash is the hash of the preceding block, ensuring positional uniqueness.
-- **LRU list**: a doubly-linked list of unreferenced cached blocks, ordered by last access time. Supports $O(1)$ move-to-front on cache hit and $O(1)$ eviction of the tail.
-
-**GPU memory pool management.** At startup, the block manager computes the total number of physical blocks:
-
-$$N_{\text{blk}} = \left\lfloor \frac{M_{\text{GPU}} \times \text{gpu\_mem\_util} - W - M_{\text{act}}}{B_s \times 2 \times (n_{\text{kv}} / \text{TP}) \times d_h \times b \times n_l} \right\rfloor$$
-
-The KV cache is allocated as a single contiguous tensor of shape $(N_{\text{blk}}, 2, B_s, n_{\text{kv}} / \text{TP}, d_h)$ per layer. The total memory reserved is:
-
-$$M_{\text{KV}} = N_{\text{blk}} \times 2 \times B_s \times (n_{\text{kv}} / \text{TP}) \times d_h \times b \times n_l$$
-
-This memory is pre-allocated at startup and never grows or shrinks. The block manager never calls `cudaMalloc` during serving -- all allocation is a metadata operation (pop from free list). This eliminates GPU memory fragmentation and makes allocation latency deterministic ($< 1\;\mu$s per block).
-
-The split between KV cache memory and activation memory is determined by `gpu_memory_utilization` (default 0.90). The remaining 10% is reserved for activation tensors (intermediate layer outputs during the forward pass). If the activation spikes exceed this reservation, the forward pass triggers a CUDA OOM. This is why the default is 0.90 rather than 0.99.
-
-**How APC reduces prefill compute.** When the prefix cache hits $M$ blocks for a new request:
-
-1. The request's block table is pre-populated with $M$ shared physical blocks.
-2. The scheduler constructs the `ModelInput` with `input_ids` containing only the suffix tokens (positions $M \cdot B_s$ through $S-1$).
-3. The `positions` tensor maps these suffix tokens to their correct positions in the sequence (not starting from 0).
-4. The PagedAttention kernel during the forward pass reads the cached prefix KV from the shared blocks and the newly computed suffix KV from the freshly allocated blocks.
-5. The forward pass computes FLOPs proportional to the suffix length, not the full prompt length. For a 90% cache hit: 10% of the FLOPs.
+The 90% hit rate of a single prompt indicates how many positions are reused. For a fleet, record the number of **distinct** physical blocks, the length of each unmatched suffix, and how much history the new queries attend to. A long, shared prefix can consume few additional cache blocks while generating substantial attention reads.
 
 ---
 
@@ -596,7 +399,7 @@ For models too large for one GPU, vLLM uses Megatron-style TP:
 - **MLP**: gate+up column-parallel; down row-parallel with all-reduce.
 - **KV cache**: naturally sharded. Each rank stores $n_{\text{kv}} / \text{TP}$ heads' worth of KV data. Block pool is per-rank.
 
-Workers run in lockstep: every step, all ranks receive the same ModelInput and execute the same forward pass. All-reduce at two points per layer (attention output, MLP output) via NCCL.
+Tensor-parallel workers coordinate work on the same token batch. Each rank computes its shard, with collectives at architecture-specific synchronization points.
 
 ### 7.3 Pipeline parallelism (PP)
 
@@ -604,12 +407,7 @@ Less commonly used for inference (adds pipeline bubbles), but supported. The mod
 
 ### 7.4 Configuration mapping
 
-| CLI flag | Executor | Communication |
-|----------|----------|--------------|
-| `--tensor-parallel-size 1` | UniProcExecutor | None |
-| `--tensor-parallel-size N` (N > 1) | MPClient (multiprocess) | NCCL all-reduce |
-| `--pipeline-parallel-size P` | PipelineParallel | Point-to-point (inter-stage) |
-| Both TP and PP | Combined | NCCL within stage, P2P across stages |
+For 8 GPUs, TP=4 and PP=2 assign four ranks to each of two stages. TP=4 and DP=2 instead create two replicas with independent request scheduling. Benchmark throughput and first-token latency at the same offered load. [vLLM architecture](https://docs.vllm.ai/en/v0.35.0/design/arch_overview/)
 
 ---
 
@@ -635,16 +433,9 @@ For long sequences where a single threadblock would iterate over many blocks, th
 
 Prefill processes multiple query tokens per sequence. vLLM uses FlashAttention-style tiled attention adapted to accept block-table indirection. The query tile is a $C \times d_h$ matrix (where $C$ is the chunk size), and the KV tiles are loaded block-by-block through the block table.
 
-### 8.4 Kernel variants shipped
+### 8.4 Kernel variants
 
-| Variant | Use case |
-|---------|----------|
-| `paged_attention_v1` | Short-to-medium decode ($S \le 4096$) |
-| `paged_attention_v2` | Long-sequence decode ($S > 4096$), split-K |
-| FlashAttention v3 (Hopper) | FA-native paged attention on H100+ |
-| FlashAttention v4 | Blackwell standard-attention path where selected and compatible. See the versioned backend matrix in §8.5. |
-| Quantized variants | FP8 KV cache, INT8 KV cache |
-| TurboQuant Triton backend | Packed KV slots and fused decode attention (§5.6) |
+Treat the preceding examples as algorithm sketches. For an implementation check, record the resolved prefill and decode backends and their actual input layout (§4.1.2).
 
 ### 8.5 MLA cache layout and backend choice
 
@@ -654,95 +445,15 @@ In vLLM v0.21.0, backend selection depends on hardware, head layout, cache type,
 
 ---
 
-## 9. Disaggregated Serving (v0.21.0 Enhancements)
+## 9. Disaggregated Serving
 
-Disaggregated serving separates prefill and decode onto different GPU pools (see [Prefill_Decode_Disaggregation](05_Prefill_Decode_Disaggregation.md) for the full design space). vLLM v0.21.0 introduces three major enhancements to the disaggregated path: bi-directional KV transfers, NIXL native transport, and Mooncake SSD-offload connector.
+Separate prefill and decode pools let the operator tune prompt throughput independently of decode latency. The KV connector must locate the blocks for the prompt and make them readable by the receiving engine. [v0.21.0 disaggregated prefill guide](https://docs.vllm.ai/en/v0.21.0/features/disagg_prefill/) · [DistServe walkthrough](05_Prefill_Decode_Disaggregation.md)
 
-### 9.1 Bi-directional KV transfers
+1. The prefill worker produces KV for the prompt. The handoff identifies the request, the matching prefix and the source blocks.
+2. The receiver reserves local block IDs and arranges the transfer through the selected connector. For example, logical blocks 0 and 1 can live at source IDs 72 and 9 but occupy destination IDs 3 and 41.
+3. The decode worker follows its own block table once the data is ready. A cache-format mismatch can make a seemingly valid transfer unusable. The mixed-dtype change in §5.7 includes a NIXL compatibility check for the sliding-window dtype.
 
-Previous disaggregated implementations supported only unidirectional KV movement: prefill instance computes KV, transfers to decode instance. v0.21.0 adds **bi-directional** transfer, enabling:
-
-1. **Prefill to decode (existing)**: KV computed during prefill is serialized and sent to the decode pool. This remains the primary flow for new requests.
-
-2. **Decode to prefill (new)**: KV from an active decode instance can be migrated back to a prefill instance. This enables:
-   - **Context extension**: A request that needs more context (e.g., tool-use augmentation, RAG document injection) has its existing KV migrated from the decode pool to a prefill pool, new tokens are prefilled and appended, and the combined KV is migrated back.
-   - **Load-aware migration**: When a decode instance is overloaded, its KV blocks for selected sequences are migrated to a less-loaded decode instance via the prefill pool as intermediary, enabling dynamic load balancing without recomputation.
-
-```mermaid
-%%{init: {"flowchart": {"defaultRenderer": "elk", "nodeSpacing": 60, "rankSpacing": 60, "htmlLabels": false}}}%%
-flowchart TD
-    subgraph "Prefill Pool"
-        P1["Prefill GPU 1"] --- P2["Prefill GPU 2"]
-    end
-    subgraph "Decode Pool"
-        D1["Decode GPU 1"] --- D2["Decode GPU 2"]
-    end
-    P1 -->|"KV transfer<br/>(prefill→decode)"| D1
-    D1 -->|"KV migration<br/>(decode→prefill)"| P1
-    P1 -->|"KV transfer<br/>(prefill→decode)"| D2
-    D1 -->|"KV migration<br/>(decode→decode<br/>via prefill)"| D2
-
-    style P1 fill:#d1fae5,stroke:#065f46,color:#000
-    style P2 fill:#d1fae5,stroke:#065f46,color:#000
-    style D1 fill:#dbeafe,stroke:#1e40af,color:#000
-    style D2 fill:#dbeafe,stroke:#1e40af,color:#000
-```
-
-The KV transfer protocol uses a block-level checksum to ensure consistency: each block's hash (the same SHA-256 used by APC) is included in the transfer header. The receiver verifies block hashes before installing them in its block table. A mismatch triggers a discard-and-recompute fallback.
-
-Transfer granularity is at the block level ($B_s$ tokens per transfer unit). This means partial-context transfers are efficient: only the blocks that differ between sender and receiver need to be transmitted.
-
-### 9.2 NIXL connector
-
-NIXL (NVIDIA Inference Exchange Layer) is NVIDIA's high-performance transport layer for disaggregated serving data movement. v0.21.0 adds a native NIXL connector that replaces the previous custom NCCL-based transfer path.
-
-**Architecture.** NIXL provides:
-
-- **RDMA-based zero-copy transfers**: KV block data is transferred directly between GPU memory spaces without staging through host memory. The sender registers its KV cache tensor memory region with NIXL; the receiver does the same. NIXL handles the RDMA setup and transfer scheduling.
-- **Multi-path striping**: For large KV transfers (e.g., a 4096-token prompt's KV for 70B model = ~2.1 GB), NIXL stripes data across all available NVLink and PCIe paths, saturating aggregate bandwidth.
-- **Topology-aware routing**: NIXL queries the system topology (NVLink mesh, PCIe tree, NUMA affinity) and selects optimal paths. For intra-node transfers (prefill and decode GPUs on the same machine), NVLink provides ~900 GB/s. For inter-node transfers, InfiniBand/Ethernet RDMA is used.
-
-**Integration point.** The NIXL connector plugs into vLLM's `KVTransferBackend` abstraction:
-
-```python
-class NIXLConnector(KVTransferBackend):
-    def register_kv_memory(self, kv_cache_tensors: List[torch.Tensor])
-    def send_blocks(self, request_id: str, block_ids: List[int], peer: str)
-    def recv_blocks(self, request_id: str, block_ids: List[int], peer: str)
-    def barrier(self)
-```
-
-The public configuration names the connector using `kv_connector` in `--kv-transfer-config`. The connector transfers blocks for disaggregated prefill and decode. [vLLM v0.21.0 disaggregated prefill](https://docs.vllm.ai/en/v0.21.0/features/disagg_prefill/)
-
-### 9.3 MooncakeStoreConnector
-
-Mooncake is a distributed KV cache store that uses SSD as the primary storage tier for disaggregated KV sharing. v0.21.0 integrates Mooncake as a first-class connector for the disaggregated serving path.
-
-**Use case.** In a disaggregated deployment with many prefill instances and many decode instances, KV blocks produced by any prefill instance need to be accessible by any decode instance. Without a shared store, each prefill instance must send KV blocks directly to the target decode instance, requiring $O(P \times D)$ connections and complex routing.
-
-Mooncake provides a **shared SSD-backed KV store** that decouples producers from consumers:
-
-```ascii-graph
-Prefill Instance → write KV blocks → Mooncake SSD Store → read KV blocks → Decode Instance
-```
-
-**Architecture.** The MooncakeStoreConnector:
-
-1. **Writes**: After prefill, the prefill instance serializes KV blocks and writes them to the Mooncake store, keyed by `(request_id, block_index)`.
-2. **Indexing**: A metadata service maps request IDs to the Mooncake nodes holding their blocks.
-3. **Reads**: When a decode instance needs to begin decoding a request, it fetches the KV blocks from Mooncake, deserializes them into its local KV cache, and begins decode.
-4. **SSD tier**: Mooncake stores blocks on local NVMe SSDs with a DRAM buffer for hot blocks. This provides 100 TB+ aggregate KV storage across a cluster, sufficient for millions of concurrent request contexts.
-
-**Performance characteristics.** For a typical 70B model prefill of 4096 tokens:
-
-- KV data size: ~2.1 GB (FP16) or ~1.05 GB (FP8)
-- Mooncake write throughput: ~12 GB/s (NVMe Gen5)
-- Mooncake read throughput: ~12 GB/s
-- End-to-end transfer latency (prefill write + decode read): ~350 ms for FP16, ~175 ms for FP8
-
-The transfer latency is amortized by batching: a decode instance pulls multiple requests' KV data in parallel, saturating the SSD bandwidth. For workloads with high concurrency (>100 concurrent requests), the per-request transfer cost becomes negligible compared to the compute savings from disaggregation.
-
-**Configuration.** Enabled via `--kv-transfer-config '{"connector": "mooncake", "mooncake_config": "/path/to/mooncake.yaml"}'`. The Mooncake config specifies the cluster membership, SSD mount paths, and metadata service endpoint.
+For a toy payload of 20 blocks at 5 MiB each, 100 MiB crossing a measured 25 GiB/s link takes at least 3.91 ms. Add allocation, coordination and queue time to estimate the exposed delay. Compare this cost with the prefill/decode interference avoided.
 
 ---
 
@@ -754,7 +465,7 @@ flowchart TD
     ARR["Request arrives<br/>prompt = S tokens"] --> TOK["Tokenize<br/>→ token IDs"]
     TOK --> WAIT["Append to Waiting Queue"]
     WAIT --> ADMIT{"Scheduler:<br/>budget available?"}
-    ADMIT -->|No| REJECT["HTTP 429 / queue"]
+    ADMIT -->|No| REJECT["Wait for a future step"]
     ADMIT -->|Yes| PREFIX["Prefix cache lookup<br/>match M blocks"]
     PREFIX --> ALLOC["Allocate blocks<br/>for unmatched suffix"]
     ALLOC --> PREFILL["Prefill chunk<br/>up to B_tok tokens"]
@@ -781,66 +492,29 @@ flowchart TD
 
 ## 11. Step-by-Step Scheduling Trace
 
-Consider Llama-3-70B on 2$\times$ H100 with TP=2:
+Suppose 2 running requests each need one decode position on every iteration. An 8,192-token uncached prompt arrives. Assume a 4,096-token step budget, enough KV space and no speculative work. With 16 tokens per block, follow the new request only.
 
-- $B_{\text{tok}} = 4096$, $B_{\text{seq}} = 256$
-- $B_s = 16$, $N_{\text{blk}} = 12{,}000$ blocks (~60 GB KV pool)
-- Per-block cost: 5.24 MB (from [KV_Cache](01_KV_Cache.md) Section 4.2)
+| Step | Decode positions | Prompt positions scheduled | Prompt positions remaining | Prompt blocks touched so far |
+|---|---:|---:|---:|---:|
+| 1 | 2 | 4,094 | 4,098 | 256 |
+| 2 | 2 | 4,094 | 4 | 512 |
+| 3 | 2 | 4 | 0 | 512 |
 
-**Trace:**
-
-| Time | Event | Running | Waiting | Blocks used | Step tokens |
-|------|-------|---------|---------|-------------|-------------|
-| $t_0$ | R1 arrives (prompt=2048) | 0 | 1 | 0 | -- |
-| $t_1$ | Admit R1. Prefix cache miss. Allocate 128 blocks. Prefill 2048 tokens. | 1 | 0 | 128 | 2048 |
-| $t_2$ | R1 produces first token. Enters decode. R2 arrives (prompt=512). | 1 | 1 | 129 | -- |
-| $t_3$ | Admit R2. Prefill 512 + R1 decode(1) = 513 tokens. | 2 | 0 | 161 | 513 |
-| $t_4$ | R1 decode + R2 decode. | 2 | 0 | 162 | 2 |
-| $t_5$ | R3 arrives (prompt=8192). Admit. Allocate 512 blocks needed. Prefill chunk 1: 4094 tokens (4096 - 2 decodes). | 3 | 0 | 674 | 4096 |
-| $t_6$ | R3 chunk 2: 4094 tokens + 2 decodes. | 3 | 0 | 674+ | 4096 |
-| $t_7$ | R3 produces first token. 3 decodes. R1 finishes (generated 50 tokens). Release 131 blocks. | 2 | 0 | ~548 | 3 |
-
-**Key observation**: chunked prefill spreads R3's 8192-token prompt across two steps, keeping each step's total tokens at $B_{\text{tok}} = 4096$. Without chunking, R3 would consume 8192 tokens in one step, pushing step time to ~240 ms and causing a TPOT spike for R1 and R2.
+The prompt needs three iterations because the decodes consume four positions over the first two. The last four positions occupy an existing partial block. If both decodes finish before step one, two iterations suffice. Actual chunk alignment and reservations can change the split.
 
 ---
 
 ## 12. Numbers to Know
 
-| # | Quantity | Value | Derivation |
-|---|----------|-------|------------|
-| 1 | Default block size ($B_s$) | 16 tokens | Balance of waste vs. overhead |
-| 2 | Internal fragmentation | $\le 6.25\%$ | $(B_s - 1) / B_s$ worst case |
-| 3 | Block size (Llama-3-70B, GQA, FP16) | 5.24 MB | $16 \times 2 \times 80 \times 8 \times 128 \times 2$ |
-| 4 | Blocks per 4K-token sequence | 256 | $\lceil 4096 / 16 \rceil$ |
-| 5 | KV pool blocks (2x H100, FP8 weights) | ~32K | $(160 - 70 - 5) \text{ GB} / 2.62 \text{ MB}$ |
-| 6 | Default `gpu_memory_utilization` | 0.90 | 90% of HBM for KV after weights |
-| 7 | Typical `max_num_batched_tokens` ($B_{\text{tok}}$) | 2048--8192 | Controls step time |
-| 8 | Typical `max_num_seqs` ($B_{\text{seq}}$) | 64--256 | Caps batch dimension |
-| 9 | V1 scheduling overhead per step | < 0.5 ms | Shared-memory IPC, no Python GIL |
-| 10 | Prefix cache TTFT savings (shared system prompt) | 80--95% | Long prefix fully cached |
-| 11 | APC hash computation cost | ~0.01 ms/block | SHA-256 on 16 token IDs |
-| 12 | PagedAttention indirection overhead | < 0.1% | 1 int read per 4096 B KV |
-| 13 | Prefill chunk compute time (512 tokens, 70B, H100) | ~15--25 ms | Compute-bound on tensor cores |
-| 14 | Decode step time (B=64, S=2K, 70B, 2xH100) | ~45 ms | Bandwidth-bound |
-| 15 | PCIe swap-in time (2.5 GB) | ~39 ms | $2.5 / 64$ GB/s |
-| 16 | V1 vs V0 throughput improvement | 1.5--2x | Eliminates GIL scheduling overhead |
-| 17 | NCCL all-reduce per layer (TP=2, NVLink) | ~0.05 ms | 900 GB/s interconnect |
-| 18 | Sampler latency (B=128, top-p) | ~0.2 ms | All-GPU, no host trip |
-| 19 | Block allocation latency | ~0.001 ms | Free-list pop |
-| 20 | APC prefix match length (shared chat template) | 64--2048 tokens | Depends on template length |
-| 21 | V2 ModelRunner Python overhead per step | ~0.4 ms | Eliminates $2n_l$ Python-to-C++ transitions |
-| 22 | Toy hybrid allocation at token 96 | 8 blocks | 6 full-attention blocks + 2 sliding-window blocks in §5.5 |
-| 23 | `turboquant_4bit_nc` at head width 128 | 134 B per K+V slot | Key indices and norm, value indices and scale/offset (§5.6) |
-| 24 | Matching FP16 K+V slot at head width 128 | 512 B | $2$ vectors × $128$ elements × $2$ bytes |
-| 25 | DeepSeek-V3 BF16 MLA payload | 70,272 bytes/token across 61 layers | includes both latent and decoupled positional key (§8.5) |
-| 26 | NIXL intra-node KV transfer bandwidth (NVLink) | ~900 GB/s | Zero-copy RDMA |
-| 27 | NIXL inter-node KV transfer bandwidth (InfiniBand) | ~50--100 GB/s | Depends on IB fabric |
-| 28 | Mooncake SSD write throughput | ~12 GB/s | NVMe Gen5 |
-| 29 | Mooncake end-to-end KV transfer (4096 tokens, 70B, FP16) | ~350 ms | Write + read, amortized by batching |
-| 30 | vLLM IR compilation time | 10--60 seconds | At startup, not offline |
-| 31 | vLLM IR throughput vs TRT-LLM | ~85--95% | Trades peak perf for dynamic shapes + PagedAttention |
-| 32 | Draft length under load | configured or measured per engine | compare committed tokens and decode latency (§3.7) |
-| 33 | Thinking budget default range | 0--32768 tokens | Per-request scheduler parameter |
+| Quantity | Result | Assumptions |
+|---|---|---|
+| Unused positions in the tail of a sequence | 0–15 | 16-token blocks, at most one incomplete tail |
+| FP16 GQA block across 80 layers | 5,242,880 bytes | 16 positions × 2 vectors × 80 layers × 8 heads × 128 elements × 2 bytes |
+| Blocks per 4,096 positions | 256 | 16-token blocks |
+| Hybrid allocation at token 96 | 8 blocks | 6 full-attention blocks and 2 local blocks in §5.5 |
+| `turboquant_4bit_nc` at width 128 | 134 B per K+V slot | v0.21.0 layout in §5.6 |
+| Matching FP16 K+V slot | 512 B | 2 vectors × 128 elements × 2 bytes |
+| DeepSeek-V3 BF16 MLA payload | 70,272 bytes/token | 61 layers including the positional key (§8.5) |
 
 ---
 
@@ -848,7 +522,7 @@ Consider Llama-3-70B on 2$\times$ H100 with TP=2:
 
 ### Problem 1: Block Pool Capacity
 
-**Q:** Llama-3-70B ($n_l=80$, $n_{\text{kv}}=8$, $d_h=128$) runs on a single H100 (80 GB) with FP16 weights (140 GB is too large; use FP8 at 70 GB) and 5 GB activation overhead. Block size $B_s = 16$, FP16 KV. How many KV blocks fit? How many concurrent 4K-token sequences?
+**Q.** A toy 70B GQA model has 80 layers, eight KV heads and width 128. Assume 70 GB of FP8 weights and 5 GB of total non-KV overhead on an 80 GB GPU. Use all remaining capacity for KV. With 16-token blocks and FP16 KV, how many concurrent 4,096-token contexts fit?
 
 **A:**
 
@@ -862,7 +536,7 @@ Blocks per 4K sequence: $\lceil 4096 / 16 \rceil = 256$ blocks.
 
 Concurrent sequences: $\lfloor 953 / 256 \rfloor = 3$ sequences.
 
-This is why 70B on a single H100 requires FP8 KV cache or multi-GPU TP. With FP8 KV ($b = 1$), per-block cost halves to 2.62 MB, yielding 1906 blocks and 7 concurrent 4K sequences.
+With FP8 KV and the same overhead assumption, the per-block cost halves to 2,621,440 bytes. This yields 1,907 blocks and seven concurrent 4,096-token contexts before generation headroom.
 
 ### Problem 2: Prefill Budget Allocation
 
@@ -872,11 +546,9 @@ This is why 70B on a single H100 requires FP8 KV cache or multi-GPU TP. With FP8
 
 Step 1: decode budget = 48 tokens. Prefill budget = $4096 - 48 = 4048$. Chunk 1 = 4048 tokens. Remaining: $6000 - 4048 = 1952$ tokens.
 
-Step 2: decode budget = 48 (same sequences, plus the new one now in running state adds 1 decode token = 49). Prefill budget = $4096 - 49 = 4047$. Chunk 2 = 1952 tokens (fits in budget).
+Step 2 has the same 48 one-token decodes. The new request is still prefilling, so it consumes only the remaining 1,952 prompt positions. That makes 2,000 positions for this step.
 
-Total steps: 2. TTFT = $2 \times T_{\text{step}}$. At $T_{\text{step}} \approx 45$ ms: TTFT $\approx 90$ ms.
-
-Without chunked prefill: TTFT would be dominated by a single step processing all 6000 + 48 = 6048 tokens, taking $\sim 180$ ms and causing a TPOT spike for all 48 decoders.
+TTFT includes queue delay, both iterations and output overhead. If each iteration takes an illustrative 45 ms, the two iterations contribute 90 ms.
 
 ### Problem 3: Prefix Caching Hit Rate
 
@@ -886,7 +558,7 @@ Without chunked prefill: TTFT would be dominated by a single step processing all
 
 System prompt: 1024 tokens = 64 blocks. User message: 256 tokens = 16 blocks. Total: 80 blocks.
 
-Prefix cache hit: the first 64 blocks (1024 tokens) are an exact match of the shared system prompt. The 65th block straddles the boundary: tokens 1024--1039 contain the tail of the system prompt (0 tokens) and the start of the user message (16 tokens). The hash for block 64 depends on the user message content -- different for each request. So only blocks 0--63 (the full 1024-token prefix) are shared.
+With a cached system prompt and a new user message, the first 64 blocks match exactly. Block 65 starts at the first user token because the system prompt ends on a block boundary.
 
 Hit rate: $64 / 80 = 80\%$ of blocks served from cache.
 
@@ -898,13 +570,7 @@ Prefill work reduction: only 256 tokens (the user message) need prefilling, vs 1
 
 **A:**
 
-**Sequence A:** 8192 tokens = 512 blocks. Recompute cost = re-prefill all 8192 tokens ($2 N \times 8192$ FLOPs) because prefix cache hit rate is 0. Swap cost = $8192 \times 320 \text{ KB} / 64 \text{ GB/s} \approx 41$ ms.
-
-**Sequence B:** 1024 tokens = 64 blocks. Recompute cost = re-prefill only $0.25 \times 1024 = 256$ tokens (75% hits prefix cache). Swap cost = $1024 \times 320 \text{ KB} / 64 \text{ GB/s} \approx 5$ ms.
-
-**Decision:** Preempt Sequence A. Although it frees more blocks (512 vs 64), the high-priority request needs $4096/16 = 256$ blocks -- Sequence A frees enough in one eviction; Sequence B would require evicting multiple victims. The recompute cost is irrelevant to the decision because it is borne by Sequence A when it is re-admitted, not by the high-priority request. The priority system explicitly accepts this cost to serve the urgent request.
-
-If Sequence B were sufficient (only 256 blocks needed): preempt Sequence B. Its recompute cost is minimal (256 tokens with 75% cache hit = 64 tokens to re-prefill), and it frees enough blocks.
+For this planning exercise assume a full prompt reservation for the new request and private candidate blocks. A occupies 512 blocks and B occupies 64. The new request needs 256 blocks, so only A can free enough in a single preemption. If the scheduler can admit a 512-token chunk instead, it needs only 32 blocks. B would free enough, and if 75% of its context remains reusable, it needs 256 recomputed tokens upon resumption. Actual victim choice depends on the scheduling policy and shared references.
 
 ### Problem 5: TP Memory Math
 
@@ -919,77 +585,30 @@ Usable per GPU: $80 \times 0.9 = 72$ GB. KV budget per GPU: $72 - 35 - 3 = 34$ G
 Per-block cost per GPU (TP=4, so $n_{\text{kv}} / 4 = 2$ heads per rank):
 $16 \times 2 \times 80 \times 2 \times 128 \times 2 = 1{,}310{,}720$ B $\approx 1.31$ MB per block per rank.
 
-Blocks per GPU: $\lfloor 34 \times 10^9 / 1{,}310{,}720 \rfloor = 25{,}936$ blocks.
-
-Total logical blocks across all 4 GPUs: 25{,}936 (each block is sharded across ranks; the block table is identical on all ranks). This serves $\lfloor 25{,}936 / 256 \rfloor = 101$ concurrent 4K-token sequences -- a significant improvement over the single-GPU case (3 sequences).
+Blocks per GPU equal the floor of 34,000,000,000 / 1,310,720, giving 25,939. Each logical block spans all four ranks, so the group has 25,939 logical blocks. At 256 blocks per sequence this supports 101 full 4,096-token contexts before generation headroom.
 
 ---
 
 ## 14. Source Map
 
-The V1 codebase (approximate; rapidly evolving, as of v0.21.0):
-
-```mermaid
-%%{init: {"flowchart": {"defaultRenderer": "elk", "nodeSpacing": 60, "rankSpacing": 60, "htmlLabels": false}}}%%
-flowchart TB
-    subgraph vllm["vllm/"]
-        subgraph eng["engine/"]
-            A["async_llm_engine.py — AsyncLLMEngine (frontend entry point)"]:::py
-            B["engine_core.py — EngineCore (scheduler + coordinator)"]:::py
-        end
-        subgraph core["core/"]
-            C["scheduler.py — Per-step scheduling, thinking budget, speculative token scheduling"]:::py
-            D["block_manager.py — KV pool, block tables, free list"]:::py
-            E["prefix_caching.py — Hash-chain prefix cache"]:::py
-        end
-        subgraph wrk["worker/"]
-            F["worker.py — Per-GPU process, weight loading"]:::py
-            G["model_runner.py — V2 prepare-compile-execute pipeline"]:::py
-        end
-        subgraph mx["model_executor/"]
-            H["models/ — Per-architecture model definitions"]:::py
-            I["layers/ — TP-aware building blocks"]:::py
-            O["layers/quantization/turboquant/ — cache presets and centroid tables"]:::py
-        end
-        subgraph ir["compiler/"]
-            J["ir/ — IR node definitions, tracer, optimization passes"]:::py
-            K["execution_plan.py — Lowered execution plan for V2 ModelRunner"]:::py
-        end
-        subgraph disagg["distributed/"]
-            L["kv_transfer/ — Bi-directional KV transfer protocol"]:::py
-            M["nixl_connector.py — NIXL RDMA transport"]:::py
-            N["mooncake_connector.py — Mooncake SSD store connector"]:::py
-        end
-    end
-    classDef py fill:#fde68a,stroke:#b45309,color:#000
-```
-
-Additional key directories: `attention/` (PagedAttention dispatch, FA3/FA4 backend selection including MLA path), `csrc/` (custom CUDA/Triton kernels for paged attention, attention variants), `entrypoints/openai/` (OpenAI-compatible HTTP frontend), and `sampling/sampler.py` (top-k, top-p, grammar, penalties, thinking token detection).
-
-Major debugging concentrates in `engine_core.py` (scheduling decisions), `block_manager.py` (KV allocation and prefix cache), and `model_runner.py` (forward pass correctness).
+Start with the [v0.36.0 scheduler](https://github.com/vllm-project/vllm/blob/v0.36.0/vllm/v1/core/sched/scheduler.py) for the token budget and the [v0.36.0 KV cache manager](https://github.com/vllm-project/vllm/blob/v0.36.0/vllm/v1/core/kv_cache_manager.py) for prefix lookup and slot allocation. Follow the [V1 architecture diagram](https://docs.vllm.ai/en/v0.35.0/design/arch_overview/) to distinguish decisions made in the engine core from computation on the worker.
 
 ---
 
 ## 15. Performance Tuning Knobs
 
-| Flag | Default | Effect |
-|------|---------|--------|
-| `--max-num-batched-tokens` | 2048 (varies) | Per-step token budget. Higher = bigger prefill chunks, lower = smoother decode TPOT |
-| `--max-num-seqs` | 256 | Maximum concurrent sequences. Increase until TPOT SLO breaks |
-| `--gpu-memory-utilization` | 0.90 | Fraction of HBM for KV pool after weights. Too high risks OOM during activation spikes |
-| `--block-size` | 16 | KV block size in tokens. Rarely needs changing |
-| `--swap-space` | 4 GB | CPU swap buffer for preempted sequences |
-| `--enable-prefix-caching` | On (V1) | Toggle APC. Off for workloads with no prefix sharing |
-| `--enable-chunked-prefill` | On (V1) | Toggle chunked prefill. Off only for latency-insensitive batch processing |
-| `--tensor-parallel-size` | 1 | TP degree. Must match GPU count |
-| `--pipeline-parallel-size` | 1 | PP degree. Rarely needed for inference |
-| `--kv-cache-dtype` | auto | Select cache storage format. On compatible backends, `turboquant_4bit_nc` packs 4-bit keys and values with norm correction (§5.6). |
-| `--quantization` | None | Weight quantization (awq, gptq, fp8). Frees HBM for KV |
-| `--kv-transfer-config` | None (v0.21.0) | JSON config for disaggregated KV transfer. `"connector": "nixl"` or `"mooncake"` |
-| `--thinking-budget` | None (v0.21.0) | Per-request cap on thinking tokens for reasoning models |
-| `--speculative-config` | unset | Configures a supported drafter and token budget. See the versioned example in §3.7. |
-| `--kv-offloading-size` | unset (v0.21.0) | CPU KV offload buffer in GiB, total across TP ranks |
-| `--kv-offloading-backend` | native (v0.21.0) | Select native or LMCache offload when a buffer is configured |
+| Setting | What it controls |
+|---|---|
+| `--max-num-batched-tokens` | Aggregate step budget, including prefill chunks |
+| `--max-num-seqs` | Maximum sequences in an iteration |
+| `--gpu-memory-utilization` | Per-instance GPU memory budget, including weights and runtime allocations |
+| `--block-size` | Tokens per KV block where supported |
+| `--kv-cache-dtype` | Cache layout and precision, including the mixed recipe in §5.7 |
+| `--kv-transfer-config` | Connector and role for transfers between engines |
+| `thinking_token_budget` | Per-request sampling control for supported reasoning formats (§3.6) |
+| `--kv-offloading-size` | Host buffer size in GiB, summed across TP ranks in the §5.5 example |
+
+Check the installed version's help and startup configuration for resolved defaults. [vLLM serve reference](https://docs.vllm.ai/en/v0.35.0/cli/serve/)
 
 **Tuning heuristic.** Replay a fixed workload while varying batch-token and sequence limits. Measure TTFT, TPOT, and cache preemption together. If adding CPU offload for reusable blocks, include CPU-to-GPU reload latency in the measurements.
 
@@ -997,63 +616,23 @@ Major debugging concentrates in `engine_core.py` (scheduling decisions), `block_
 
 ## 15B. Speculative Decoding Integration
 
-Speculative decoding (draft-then-verify) accelerates decode throughput by having a small draft model propose $k$ candidate tokens that the target model verifies in a single batched forward pass. In vLLM, this flows through the scheduler and block manager as follows.
+Speculative decoding gives the target model several candidate positions to check in one forward pass. The scheduler must reserve enough token and cache capacity for the verification step. Committed output length depends on how many drafts the verifier accepts.
 
-### 15.1 Draft token generation and speculative slots
+1. Let the proposed token have draft probability $q=0.6$ and target probability $p=0.3$. In ordinary speculative sampling, accept it with probability $\min(1,p/q)=0.5$. A uniform draw of 0.4 accepts it.
+2. A draw of 0.8 instead rejects it. Sample a correction from the normalized positive part of $p-q$ over the vocabulary. Discard later proposals conditioned on the rejected token.
+3. Only the accepted prefix of candidate state can be used by subsequent steps. Rejected slots become reusable. A partly filled physical block may still contain committed state, so reclaiming a slot need not free the entire block.
 
-When speculative decoding is enabled, the scheduler allocates **speculative slots** in the block table for $k$ draft tokens (typically $k = 5$) *before* verification. The draft model (a smaller model sharing the same tokenizer) runs a lightweight forward pass to produce the $k$ candidates. These tokens are appended to the sequence's KV cache speculatively -- the block manager allocates blocks for them as if they were real decode output, but marks them as unverified.
-
-### 15.2 Block manager handling of draft tokens
-
-Draft tokens are written into the KV cache immediately. The block manager appends them to the sequence's block table using the normal allocation path (pop from free list). If the verification pass rejects some or all draft tokens, the block manager **truncates back** to the last verified position: the blocks beyond the accepted length have their reference counts decremented and return to the free list. If all $k$ tokens are accepted, the blocks are committed and the sequence advances by $k+1$ positions (the $k$ draft tokens plus the one token the target model itself produces at the acceptance boundary).
-
-### 15.3 Verification pass
-
-The target model runs a single batched verification forward pass over all $k$ draft tokens simultaneously -- not sequentially. The acceptance check produces a mask that determines how many tokens to keep. The acceptance criterion is the standard rejection-sampling check: draft token $t_i$ is accepted iff the target model's probability $p_{\text{target}}(t_i) \ge p_{\text{draft}}(t_i)$, with a resampled token drawn from $p_{\text{target}} - p_{\text{draft}}$ (clamped to non-negative) at the first rejection point.
-
-### 15.4 Scheduler changes
-
-The token budget must account for both draft and verified tokens. When a speculative sequence is scheduled for verification, the scheduler reserves $k$ tokens in the budget (one per draft position to verify), not just the single decode token. The scheduler must know the draft model's speculative length $k$ at configuration time (`--speculative-max-model-len` or `num_speculative_tokens`). Prefill sequences are never speculatively decoded -- only decode-phase sequences participate.
-
-### 15.5 Integration with PagedAttention
-
-Speculative blocks use the same block pool as normal decode blocks. Rejected draft tokens simply free their blocks via the standard free-list return path. No copy-on-write is needed because speculative blocks are only referenced by one sequence -- there is no sharing scenario. The slot mapping for draft tokens uses the same `physical_block * B_s + offset` computation as regular decode tokens.
+Follow the [full probability calculation](04_Speculative_Decoding.md#2-vanilla-speculative-decoding).
 
 ---
 
-## 16. V1 vs V0 Benchmark Comparison
+## 16. Benchmarking Changes to the Scheduler
 
-The V1 architectural changes (Section 1.3) yield measurable throughput and latency improvements. The table below summarizes approximate figures from public benchmarks (vLLM blog posts, SGLang comparison papers, and community benchmarks). Exact numbers vary by hardware, model, and workload.
-
-| Metric | V0 (async engine) | V1 (single-process) | Improvement |
-|--------|-------------------|---------------------|-------------|
-| TTFT (Llama-3-8B, $S=1024$) | ~45 ms | ~32 ms | 1.4x |
-| Decode throughput (8B, $B=256$) | ~12,000 tok/s | ~18,500 tok/s | 1.54x |
-| Decode throughput (70B, $B=64$) | ~1,100 tok/s | ~1,400 tok/s | 1.27x |
-| End-to-end latency (streaming) | Higher (IPC overhead) | Lower (no IPC) | ~30% |
-| GIL contention (Python-heavy) | Present | Eliminated | Major |
-| Scheduling overhead per step | ~500 $\mu$s | ~50 $\mu$s | 10x |
-
-**Sources of V1 gains:**
-
-1. **Eliminating inter-process IPC.** The V0 engine used Python `multiprocessing.Queue` between the API server, scheduler, and workers. Each queue hop added serialization and deserialization overhead. V1 uses zero-copy shared-memory queues.
-2. **Removing the Python GIL from the scheduling hot path.** V0's scheduler ran in the same Python interpreter as post-processing code. V1 isolates scheduling into a dedicated path with minimal Python.
-3. **Fused scheduling + sampling kernel.** V1 co-designs the scheduler output format with the sampler input, avoiding redundant tensor construction.
-4. **Zero-copy tensor sharing.** The scheduler and model runner share GPU tensor memory directly, avoiding host-device copies for metadata.
-
----
+Replay identical request arrivals with the same model, input and output lengths, hardware, precision and SLO. Record the fraction of requests meeting both latency targets alongside raw throughput. Isolate one change at a time, including cache warmth and whether asynchronous scheduling is enabled. [Worked replay](08_Inference_Frameworks.md#15-performance-comparison)
 
 ## 17. KV Transfer for Disaggregated Prefill
 
-vLLM supports a KV transfer API (`--kv-transfer-config` or the `kv_transfer` flag) that serializes KV blocks from dedicated prefill workers to dedicated decode workers, enabling **disaggregated prefill** (see [Prefill_Decode_Disaggregation](05_Prefill_Decode_Disaggregation.md)).
-
-**Block-level granularity.** Entire PagedAttention blocks are transferred, not individual token KV vectors. When a prefill worker finishes computing the prompt's KV cache, it serializes the filled blocks (physical block IDs + their KV tensor data) and sends them to the decode worker pool.
-
-**Transport.** Intra-node transfer uses NCCL (GPU-to-GPU over NVLink or PCIe). Inter-node transfer uses PyNIXL or custom RDMA transports. The transfer is pipelined: the prefill worker begins sending completed blocks before the full prefill finishes.
-
-**Decode-side allocation.** The decode worker allocates matching blocks in its local pool and populates them from the received data. The block table on the decode side mirrors the prefill worker's logical-to-physical mapping, but with the decode worker's own physical block IDs.
-
-**Mooncake-style disaggregation.** This enables architectures where prefill runs on a pool of high-compute GPUs (e.g., H100 with high tensor-core FLOPS) and decode runs on a pool of high-bandwidth GPUs (e.g., H100 with high HBM bandwidth), connected via RDMA. The prefill workers never run decode steps; the decode workers never run prefill. KV transfer is the bridge.
+Use the block trace in §9. Measure how long each request waits between the last prefill computation and its first usable decode step. Record both the transferred payload and the time exposed on the critical path.
 
 ---
 
@@ -1066,91 +645,18 @@ vLLM supports a KV transfer API (`--kv-transfer-config` or the `kv_transfer` fla
 | TPOT spikes correlate with long-prompt arrivals | Chunked prefill not aggressive enough | Lower `max_num_batched_tokens` |
 | Prefix cache hit rate near zero | Prompt prefixes vary (e.g., dynamic system prompts, different tokenizers) | Fix shared prefix length; verify tokenizer consistency |
 | Workers hung on NCCL | NCCL timeout or GPU link failure | Set `NCCL_DEBUG=INFO`; increase `NCCL_TIMEOUT_MS` |
-| High scheduling overhead (>5 ms/step) | V0 engine (Python GIL) | Upgrade to V1; check that EngineCore runs in separate process |
+| Long idle gaps between kernels | Host scheduling, input preparation or synchronization | Trace the scheduler and worker under the same load |
 | Frequent preemption under load | KV pool too small for offered concurrency | Quantize weights to free HBM; reduce `max_num_seqs`; add GPUs |
 
 ---
 
-## 19. vLLM Intermediate Representation (IR) (v0.21.0)
+## 19. vLLM Intermediate Representation
 
-### 19.1 Motivation
+A model layer describes the operation it needs. A kernel implementation decides how to execute it on a particular device. vLLM IR represents operations such as RMS normalization in a PyTorch FX graph until the compiler can choose an implementation. [v0.35.0 IR design](https://docs.vllm.ai/en/v0.35.0/design/vllm_ir/)
 
-vLLM's original execution path was pure eager-mode PyTorch: the ModelRunner called each layer as a Python function, PyTorch's autograd dispatcher routed to CUDA kernels via the PyTorch operator registry, and every forward pass traversed the full Python-to-C++ dispatch chain. This is flexible but leaves optimization opportunities on the table:
-
-- **No global view of the compute graph**: Each layer is an island. The runtime cannot fuse operations across layer boundaries (e.g., fusing the attention output projection with the subsequent RMSNorm).
-- **No ahead-of-time memory planning**: Activation tensors are allocated on-the-fly by PyTorch's caching allocator, which can cause fragmentation and suboptimal reuse.
-- **No target-specific lowering**: The same eager PyTorch code runs on every GPU architecture, missing opportunities for hardware-specific optimization.
-
-TensorRT-LLM takes the opposite extreme: the entire model is compiled to a static execution plan at build time. This yields excellent performance but at the cost of long build times (10--60 minutes), limited dynamism (changing batch sizes or sequence lengths requires recompilation), and poor support for features like prefix caching that require runtime-determined memory access patterns.
-
-The vLLM IR is a middle ground: a compiler-style intermediate representation that captures the model's computation graph once at startup, applies graph-level optimizations, and produces an execution plan that retains the dynamism needed for inference serving (variable batch sizes, dynamic block tables, chunked prefill).
-
-### 19.2 IR structure
-
-The IR is a directed acyclic graph (DAG) of **operations** connected by **tensors**. Each operation corresponds to a logical compute step:
-
-```python
-@dataclass
-class IROperation:
-    op_type: str              # e.g., "attention", "linear", "rms_norm", "all_reduce"
-    inputs: List[IRTensor]    # input tensor references
-    outputs: List[IRTensor]   # output tensor references
-    attrs: Dict[str, Any]     # operation-specific attributes
-    metadata: OpMetadata      # scheduling hints (memory estimate, kernel preference)
-```
-
-The IR is produced by tracing the model's forward pass with dummy inputs and capturing the operator calls. Unlike `torch.fx` tracing, the vLLM IR tracer handles:
-
-- **Data-dependent control flow**: MoE models like DeepSeek-V3 use routing decisions that vary per-token. The IR captures both branches and marks the routing gate as a runtime-resolved selector.
-- **Dynamic shapes**: PagedAttention's block tables and slot mappings change every step. The IR represents these as symbolic dimensions that are resolved at execution time.
-- **Custom CUDA kernels**: PagedAttention, FlashAttention, and quantization kernels are represented as opaque IR operations with known input/output signatures.
-
-### 19.3 Optimization passes
-
-Once the IR is constructed, the compiler applies a sequence of optimization passes:
-
-| Pass | Description |
-|------|-------------|
-| **FuseNorm** | Fuses RMSNorm with the preceding linear projection into a single kernel launch |
-| **FuseQKV** | Fuses Q, K, V projections into a single GEMM, reducing kernel launch overhead and improving tensor core utilization |
-| **FuseMLP** | Fuses gate + up projections and SwiGLU activation into one kernel |
-| **MemoryPlan** | Assigns activation tensors to pre-allocated memory pools with planned reuse, eliminating PyTorch allocator overhead |
-| **QuantizeInsert** | Inserts quantization/dequantization nodes for FP8/INT8 weight and KV cache paths |
-| **AllReduceSchedule** | Schedules NCCL all-reduce operations to overlap with compute (compute next layer's independent ops during all-reduce) |
-| **KernelSelect** | Chooses the optimal kernel variant per operation (FA3 vs FA4, paged vs FlashAttention, cuBLAS vs custom GEMM) based on GPU architecture and input sizes |
-
-### 19.4 Execution plan
-
-After optimization, the IR is lowered to an **execution plan**: an ordered list of kernel launches with pre-computed memory offsets. The execution plan is executed by the V2 ModelRunner's `execute_model()` method (Section 4.4).
-
-```mermaid
-%%{init: {"flowchart": {"defaultRenderer": "elk", "nodeSpacing": 60, "rankSpacing": 60, "htmlLabels": false}}}%%
-flowchart TD
-    MODEL["PyTorch<br/>Model Definition"] -->|"trace"| IR["vLLM IR<br/>(DAG of ops)"]
-    IR -->|"optimize"| OPT_IR["Optimized IR<br/>(fused, planned)"]
-    OPT_IR -->|"lower"| PLAN["Execution Plan<br/>(kernel launch schedule)"]
-    PLAN -->|"execute"| GPU["GPU Execution<br/>(V2 ModelRunner)"]
-
-    style MODEL fill:#fef3c7,stroke:#92400e,color:#000
-    style IR fill:#dbeafe,stroke:#1e40af,color:#000
-    style OPT_IR fill:#dbeafe,stroke:#1e40af,color:#000
-    style PLAN fill:#d1fae5,stroke:#065f46,color:#000
-    style GPU fill:#d1fae5,stroke:#065f46,color:#000
-```
-
-### 19.5 Relationship to TensorRT-LLM
-
-| Aspect | vLLM IR (v0.21.0) | TensorRT-LLM |
-|--------|--------------------|---------------|
-| Compilation time | 10--60 seconds (at startup) | 10--60 minutes (offline build) |
-| Dynamic shapes | Full support (symbolic dims) | Limited (requires padding/recompilation) |
-| PagedAttention | First-class IR operation | Not supported (contiguous KV only) |
-| Prefix caching | Compatible (block tables are runtime inputs) | Not supported |
-| Quantization | Runtime-inserted dequant nodes | Baked into engine at build time |
-| Kernel fusion | Conservative (proven-safe fusions) | Aggressive (extensive fusion) |
-| Peak throughput | ~85--95% of TRT-LLM | Baseline (100%) |
-
-The vLLM IR trades some peak performance for operational flexibility: no offline build step, support for runtime-dynamic features (PagedAttention, prefix caching, variable batch sizes), and fast iteration during development. As the optimization passes mature, the throughput gap is expected to narrow further.
+1. A model asks for RMS normalization. For the toy vector $(3,4)$ with unit gains and zero epsilon, the root mean square is $\sqrt{(9+16)/2}=\sqrt{12.5}$. The normalized result is approximately $(0.849,1.131)$.
+2. A compiler pass can recognize the normalization followed by quantization. A supported fused implementation can avoid a separate write and reread of the normalized vector.
+3. Lower the IR operation to the selected implementation. Test the numerical output against the reference at the expected precision and profile whether intermediate traffic actually falls. For 4,096 BF16 values, avoiding one materialized round trip would remove 16 KiB of logical writes plus reads.
 
 ---
 
@@ -1158,7 +664,7 @@ The vLLM IR trades some peak performance for operational flexibility: no offline
 
 1. Kwon, W. et al. (2023). "Efficient Memory Management for Large Language Model Serving with PagedAttention." *SOSP 2023*.
 2. vLLM Project. "vLLM: Easy, Fast, and Cheap LLM Serving." [GitHub](https://github.com/vllm-project/vllm).
-3. vLLM Blog (2024--2025). "V1 Engine Architecture," "Automatic Prefix Caching," "Structured Output," "v0.21.0 Release Notes."
+3. [vLLM v0.36.0 release notes](https://github.com/vllm-project/vllm/releases/tag/v0.36.0) · [v0.35.0 V1 overview](https://docs.vllm.ai/en/v0.35.0/design/arch_overview/).
 4. Yu, G.I. et al. (2022). "Orca: A Distributed Serving System for Transformer-Based Generative Models." *OSDI 2022*.
 5. Zheng, L. et al. (2024). "SGLang: Efficient Execution of Structured Language Model Programs." *NeurIPS 2024*.
 6. Holmes, C. et al. (2024). "Sarathi-Serve: Taming Compute-Utilization and Memory-Bottlenecks in LLM Serving." *OSDI 2024*.

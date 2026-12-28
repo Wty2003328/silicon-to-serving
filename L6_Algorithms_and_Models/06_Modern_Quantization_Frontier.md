@@ -16,57 +16,15 @@ This page covers the **full stack** of modern low-bit quantization: the number f
 
 ## 1. FP8: the two-encoding split
 
-FP8 was standardized by NVIDIA, AMD, and ARM jointly in 2022. It is *not* one format — it is two, each optimized for a different phase of training and inference.
+The [FP8 proposal](https://arxiv.org/abs/2209.05433) describes two common encodings. Check the exact variant used by the kernel. For either format a normal magnitude is $(1+M/2^m)2^{E-b}$ with fraction field $M$, fraction width $m$ and bias $b$. At exponent field zero, use $(M/2^m)2^{1-b}$ instead.
 
 ### 1.1 E4M3: 4 exponent bits, 3 mantissa bits
 
-$$
-V = (-1)^S \cdot (1.M_2) \cdot 2^{E - 7}, \quad E \in \{0, \ldots, 14\}
-$$
-
-$S$ = 1 sign bit, $E$ = 4 exponent bits, $M$ = 3 mantissa bits. Bias = $2^{4-1} - 1 = 7$. The implicit leading 1 gives 4 effective mantissa bits.
-
-**Dynamic range derivation.** NVIDIA's E4M3 extends to $E = 15$ for finite values (no Inf/NaN encoding in the standard, unlike IEEE). The maximum representable value occurs when $E = 15$ and $M = 111_2$:
-
-$$
-V_{\max} = (1.111_2) \cdot 2^{15 - 7} = 1.875 \cdot 2^8 = 448
-$$
-
-Minimum positive normal: $E = 0, M = 000$:
-
-$$
-V_{\min}^+ = 1.0 \cdot 2^{0 - 7} = 2^{-7} \approx 0.0078
-$$
-
-Dynamic range: $448 / 2^{-7} = 448 \cdot 128 = 57\,344 \approx 2^{15.8}$.
-
-Precision: 3 mantissa bits give $2^3 = 8$ distinct values per binade. Relative precision $= 2^{-3} = 12.5\%$.
-
-**Usage.** Weights, forward-pass activations. The 4 exponent bits suffice because weight distributions are narrow and activations within a single layer span limited dynamic range.
+Bias is 7. In E4M3FN the all-ones exponent with fraction `111` represents NaN. The largest finite value therefore uses fraction `110`. Its magnitude is $(1+6/8)2^{15-7}=448$. The smallest normal is $2^{-6}$ and the smallest positive subnormal is $2^{-9}$. Between 1 and 2 the spacing is $1/8$.
 
 ### 1.2 E5M2: 5 exponent bits, 2 mantissa bits
 
-$$
-V = (-1)^S \cdot (1.M_2) \cdot 2^{E - 15}, \quad E \in \{0, \ldots, 25\} \text{ (normal)}
-$$
-
-Bias = $2^{5-1} - 1 = 15$. E5M2 reserves $E = 30$ for Inf and $E = 31$ for NaN (IEEE-style).
-
-**Dynamic range derivation.** Maximum finite value ($E = 29, M = 11_2$):
-
-$$
-V_{\max} = (1.11_2) \cdot 2^{29 - 15} = 1.75 \cdot 2^{14} = 28\,672
-$$
-
-With subnormal support through $E = 0$: the full representable range spans $\pm 57\,344$ (including the sign bit's negative range).
-
-Minimum positive normal: $2^{0 - 15} = 2^{-15} \approx 3.05 \times 10^{-5}$.
-
-Dynamic range: $57\,344 / 2^{-15} \approx 1.88 \times 10^9 \approx 2^{30.8}$.
-
-Precision: 2 mantissa bits give $2^2 = 4$ values per binade. Relative precision $= 2^{-2} = 25\%$.
-
-**Usage.** Gradients (backward pass). Gradients have fat tails and wide dynamic range; the extra exponent bit is worth the mantissa loss because gradient noise is already large.
+Bias is 15. Exponent 31 represents infinities and NaNs. The largest finite magnitude is $(1+3/4)2^{30-15}=57{,}344$. The smallest normal is $2^{-14}$ and the smallest positive subnormal is $2^{-16}$. Between 1 and 2 the spacing is $1/4$. This extra exponent bit accommodates larger gradients at the cost of coarser rounding.
 
 ### 1.3 Why two encodings instead of one
 
@@ -76,10 +34,10 @@ A single FP8 encoding cannot simultaneously offer large dynamic range *and* reas
 |---|---|---|
 | (4, 3) E4M3 | $\pm 448$ | 12.5% |
 | (5, 2) E5M2 | $\pm 57\,344$ | 25% |
-| (3, 4) E3M4 | $\pm 30$ | 6.25% |
-| (6, 1) E6M1 | $\pm 393\,216$ | 50% |
 
-Forward-pass values cluster tightly; backward gradients spread wide. Two encodings is the Pareto-optimal solution.
+
+
+In a mixed FP8 recipe, choose E4M3 for finer spacing near 1 and E5M2 when the available range matters more. Check actual tensor statistics before assigning a format.
 
 ---
 
@@ -89,13 +47,11 @@ FP6 occupies a research niche between FP8 and FP4. Several encodings have been e
 
 | Encoding | $e$ | $m$ | Bias | $V_{\max}$ | Rel. precision | Notes |
 |---|---|---|---|---|---|---|
-| E2M3 | 2 | 3 | 1 | $\pm 6$ | 12.5% | Narrow range, high precision |
+| E2M3 | 2 | 3 | 1 | $\pm 7.5$ | 12.5% | Narrow range, high precision |
 | E3M2 | 3 | 2 | 3 | $\pm 28$ | 25% | Balanced |
 | E2M3 + block exp | 2 | 3 | 1 + shared | varies | 12.5% | MX-style rescue |
 
-**The problem with FP6:** 6 bits do not divide evenly into power-of-two memory words. Packing requires either (a) 4 elements in 3 bytes ($24/4 = 6$ bits each) with complex bit-level addressing, or (b) padding to 8 bits and wasting 25% of storage. Option (a) costs ~10% throughput on the unpacking path; option (b) negates the compression advantage. NVIDIA's Blackwell tensor cores support FP6 as a "soft" format — present in the ISA but with lower scheduling priority than FP8 or FP4, yielding ~10% lower $f_{\max}$ vs FP8 despite the narrower mantissa multiplier.
-
-FP6's real value is as a **training activation format** in mixed-precision stacks: FP6 activations with FP4 weights give more headroom than FP4-activations while being cheaper than FP8-activations (see Section 6, Transformer Engine v2).
+Four packed FP6 values occupy 24 bits, or three bytes. Padding each to a full byte instead uses four bytes, one of which is padding. Check whether the kernel consumes packed inputs or expands them before the matrix multiply.
 
 ---
 
@@ -103,28 +59,16 @@ FP6's real value is as a **training activation format** in mixed-precision stack
 
 ### 3.1 The E2M1 encoding
 
-The base FP4 element:
+With bias 1 and one fraction bit $M$, a normal magnitude is $(1+M/2)2^{E-1}$. Exponent zero drops the implicit leading one. The [OCP microscaling specification](https://www.opencompute.org/documents/ocp-microscaling-formats-mx-v1-0-spec-final-pdf) uses every bit pattern for finite values.
 
-$$
-V = (-1)^S \cdot (1.M_2) \cdot 2^{E - 1}, \quad E \in \{0, 1, 2\}
-$$
+| Exponent | Fraction 0 | Fraction 1 |
+|---|---:|---:|
+| 0 | 0 | 0.5 |
+| 1 | 1 | 1.5 |
+| 2 | 2 | 3 |
+| 3 | 4 | 6 |
 
-$S$ = 1 sign bit, $E$ = 2 exponent bits, $M$ = 1 mantissa bit. Bias = $2^{2-1} - 1 = 1$. The implicit leading 1 gives 2 effective mantissa bits.
-
-**Representable values** (positive only; negative by sign flip):
-
-| $E$ | $M$ | Value |
-|---|---|---|
-| 0 | 0 | $1.0 \cdot 2^{-1} = 0.5$ |
-| 0 | 1 | $1.5 \cdot 2^{-1} = 0.75$ |
-| 1 | 0 | $1.0 \cdot 2^{0} = 1.0$ |
-| 1 | 1 | $1.5 \cdot 2^{0} = 1.5$ |
-| 2 | 0 | $1.0 \cdot 2^{1} = 2.0$ |
-| 2 | 1 | $1.5 \cdot 2^{1} = 3.0$ |
-
-$V_{\max} = 3.0 \cdot 2^{1} = 6.0$ (with $E=3$ excluded or mapped to the top binade). Six positive values, six negative, and zero: **13 total representable values**.
-
-Dynamic range: $6.0 / 0.5 = 12 = 2^{3.6}$. This is catastrophically narrow for neural network tensors. Per-tensor FP4 is unusable.
+The sign bit gives 15 distinct numbers because both zeros have the same numerical value. With a common dequantization scale of 2, the smallest nonzero magnitude becomes 1 and the largest becomes 12. No choice of this scale can represent both 0.25 and 12 exactly in one group.
 
 ### 3.2 OCP MX (Microscaling) formats
 
@@ -134,7 +78,7 @@ The fix: share an exponent across a block of $K$ elements. OCP MX standard (v1.0
 - Shared scale: 8-bit exponent in E8M0 format (no mantissa, just a power of two).
 - Per-element: 4-bit FP4 (E2M1), or 6-bit FP6, or 8-bit FP8.
 
-For MXFP4, the value of element $i$ in a block is:
+For a normal MXFP4 element, the value of element $i$ in a block is:
 
 $$
 V_i = (-1)^{S_i} \cdot (1 + 0.5 \cdot M_i) \cdot 2^{E_i - 1} \cdot 2^{E_{\text{shared}} - 127}
@@ -144,15 +88,15 @@ where $E_{\text{shared}} \in [0, 254]$ is the 8-bit shared exponent and 127 is t
 
 **Amortized storage:** $32 \times 4 + 8 = 136$ bits per block $= 4.25$ bits per element.
 
-**Effective dynamic range** with shared exponent: the E8M0 scale spans $2^{-127}$ to $2^{127}$, giving an effective range of $\approx 2^{254}$ — far exceeding even FP32. Within a block, the 6 FP4 values span a factor of $6.0 / 0.5 = 12 \times$.
+**Within-block range.** The seven positive magnitudes span a factor of 12. The E8M0 scale ranges from $2^{-127}$ to $2^{127}$ across blocks. Subnormal and zero elements follow §3.1 before applying the shared scale.
 
 **MXFP8:** same structure with 8-bit per-element values. Storage: $32 \times 8 + 8 = 264$ bits per block $= 8.25$ bits per element. Slightly worse compression than bare FP8 but with the shared exponent guaranteeing alignment.
 
-**Hardware path.** The tensor core reads $E_{\text{shared}}$ once, performs 32 tiny integer multiplications ($2 \times 2$ bit mantissa multipliers), sums the products as integers, then applies the shared exponent shift once (the "sum-together" optimization from [FP_Unit_Design](../L2_Digital_Design_for_AI/02_FP_Unit_Design.md)).
+**Dot product.** With aligned block scales $s_x,s_y$, the block contribution is $s_xs_y\sum_i x_i y_i$ where $x_i,y_i$ are the low-precision values. Accumulate contributions from all blocks.
 
 ### 3.3 NVFP4: NVIDIA's variant
 
-NVFP4 differs from OCP MXFP4 in three ways:
+For a row-scaled operand, compare the formats as follows.
 
 | Property | MXFP4 (OCP) | NVFP4 (NVIDIA) |
 |---|---|---|
@@ -162,7 +106,7 @@ NVFP4 differs from OCP MXFP4 in three ways:
 
 The smaller block ($K = 16$) gives finer-grained scaling: two scale factors where MXFP4 uses one. The FP8 (rather than E8M0) shared scale provides sub-exponent precision — a fractional multiplier rather than a pure power of two. Cost: $16 \times 4 + 8 = 72$ bits per block $= 4.5$ bits per element (vs 4.25 for MXFP4).
 
-NVIDIA's Blackwell tensor cores support both formats. NVFP4 is the default for W4A4 inference; MXFP4 is available for OCP-compliant deployments.
+NVFP4 also stores a tensor-level FP32 scale. Confirm the packing and supported operand shapes with the backend.
 
 ---
 
@@ -251,186 +195,57 @@ $D_s$ is chosen so that $X' = X D_s^{-1}$ has reduced outlier magnitude (smoothe
 
 ## 6. Transformer Engine v2
 
-> The FP8 foundation TE v2 builds on — delayed scaling, amax history, and the FP8 GEMM training recipe — is in [Training_Optimization](../L7_Training_Stack/04_Training_Optimization.md) §5.
+Use the [v2.22.0 recipe definitions](https://github.com/NVIDIA/TransformerEngine/blob/v2.22.0/transformer_engine/common/recipe/__init__.py) to identify what shares a scale and when that scale becomes available. The recipe can differ for activations, weights and gradients.
 
-### 6.1 Architecture
+### 6.1 Delayed and current scaling
 
-NVIDIA's Transformer Engine (TE) is the software layer that manages precision selection at runtime. TE v2 (2024–2025) extends beyond FP8 to support FP6 and FP4:
+Take the dequantization scale $s$ in $\hat x=s\,Q(x/s)$. Assume saturation, zero margin and a simple E4M3 scale equal to the chosen absolute maximum divided by 448.
 
-```mermaid
-%%{init: {"flowchart": {"defaultRenderer": "elk", "nodeSpacing": 60, "rankSpacing": 60, "htmlLabels": false}}}%%
-flowchart TD
-    MODEL["PyTorch Model<br/>(FP32/BF16 weights)"] --> TE["TE.Linear wrapper"]
-    TE --> QW["Quantize weights<br/>per-block FP4/FP8<br/>(one-time at load)"]
-    TE --> COLLECT["Collect act. statistics<br/>(running max per tensor)"]
-    COLLECT --> QA["Quantize activations<br/>per-tensor FP8 or per-block FP4"]
-    QW --> GEMM["FP4 or FP8 GEMM<br/>(cuBLASLt tensor-core)"]
-    QA --> GEMM
-    GEMM --> DEQUANT["Dequantize output<br/>to BF16 for residual"]
-    DEQUANT --> NEXT["Next layer"]
-```
+1. The last tensor peaked at 2. A delayed recipe using the most recent maximum selects $s=2/448$ before reading the next tensor.
+2. The next tensor contains 4. Its scaled magnitude is 896, which saturates to 448. Reconstruction gives 2. Recording today's peak helps the next step.
+3. A current-scaling recipe reads the current maximum first. For a peak of 4, $s=4/448$ and the same value reconstructs to 4. Measure the extra reduction work and the rate of clipping to choose between the paths.
+4. A history maximum can protect against repeated spikes. If older peaks were 8 and 2, choosing 8 covers 4 but shifts the smallest representable nonzero magnitude upward.
 
-### 6.2 Delayed scaling
+### 6.2 Block scaling
 
-The key engineering trick in TE: **do not quantize the current layer's activations using the current layer's statistics.** Instead, use statistics from the *previous* forward pass (delayed by one step):
-
-$$
-S_t = \max(|A_{t-1}|) / V_{\max}
-$$
-
-where $A_{t-1}$ is the activation tensor from step $t-1$ and $V_{\max}$ is the format's maximum representable value (448 for E4M3).
-
-Why delayed? Computing $\max(|A_t|)$ requires scanning the full activation tensor *before* the GEMM can start — a serializing dependency. With delayed scaling, the scale is already available when the activation tensor arrives, so quantization and GEMM issue immediately. Cost: one training step of stale statistics. In practice, activation magnitudes change slowly across steps, so the error is negligible.
-
-### 6.3 Dynamic scaling (TE v2)
-
-Delayed scaling works for training (stable distributions across steps). For inference with variable-length inputs and changing batch composition, TE v2 adds **dynamic scaling**: compute $\max(|A|)$ on-the-fly from the activation tile currently in shared memory, then quantize and launch GEMM. This adds ~2% overhead (one parallel-reduce per tile) but guarantees optimal scale for every inference call.
-
-### 6.4 FP8 GEMM on Hopper
-
-Hopper's wgmma (WGMMA) instruction accepts FP8 E4M3 inputs and accumulates in FP32:
-
-$$
-D_{m \times n} = \sum_{k=1}^{K/d_k} A_{m \times d_k}^{\text{FP8}} \cdot B_{d_k \times n}^{\text{FP8}} \;\;\text{(accum FP32)}
-$$
-
-where $d_k = 16$ for FP8 (vs $d_k = 32$ for FP16 — the same 128-bit physical operand bus carries twice as many FP8 elements). Throughput: 1979 TFLOPS on H100 SXM, exactly 2$\times$ the 990 TFLOPS FP16/BF16.
-
-### 6.5 FP4 GEMM on Blackwell
-
-Blackwell's 5th-gen tensor cores extend wgmma to FP4/MXFP4/NVFP4:
-
-$$
-D_{m \times n} = \sum_{k=1}^{K/d_k} A_{m \times d_k}^{\text{FP4}} \cdot B_{d_k \times n}^{\text{FP4}} \;\;\text{(accum FP32)}
-$$
-
-with $d_k = 32$ for FP4 (the 128-bit bus carries 4$\times$ the elements of FP16, but the throughput gain is exactly 2$\times$ due to the accumulator-area bottleneck derived in [FP_Unit_Design](../L2_Digital_Design_for_AI/02_FP_Unit_Design.md)).
-
-Throughput: B200 dense FP4 = 4500 TFLOPS (sparse FP4 = 9000 TFLOPS with 2:4 structured sparsity).
-
----
+MXFP8 assigns a scale to 32 values. The NVFP4 recipe can group 16 values along a row for activations and use 16-by-16 weight blocks. Quantizing after transposing a matrix can change which values share a scale. When testing a backward pass, verify the layout of the transposed operand as well.
 
 ## 7. Format comparison: dynamic range, precision, throughput
 
-### 7.1 Numerical properties
+A packed row of 4,096 values illustrates the metadata cost. Count the FP4 payload first, then add one byte per group.
 
-| Format | Total bits | Exp bits | Mant bits | $V_{\max}$ | Dynamic range | Rel. precision | Representable values |
-|---|---|---|---|---|---|---|---|
-| FP16 | 16 | 5 | 10 | 65\,504 | $2^{30}$ | 0.1% | 30\,720 |
-| BF16 | 16 | 8 | 7 | $3.4 \times 10^{38}$ | $2^{256}$ | 0.8% | 32\,512 |
-| FP8 E4M3 | 8 | 4 | 3 | 448 | $2^{15.8}$ | 12.5% | 240 |
-| FP8 E5M2 | 8 | 5 | 2 | 57\,344 | $2^{30.8}$ | 25% | 240 |
-| FP6 E3M2 | 6 | 3 | 2 | 28 | $2^{9.8}$ | 25% | 48 |
-| FP4 E2M1 | 4 | 2 | 1 | 6 | $2^{3.6}$ | 50% | 12 |
-| MXFP4 | 4.25 eff. | 2+8 shared | 1 | $2^{127} \cdot 6$ | $2^{254}$ | 50% (in-block) | 12 per block |
-| NVFP4 | 4.5 eff. | 2+8 shared | 1 | FP8 scale $\times$ 6 | $2^{254}$ | 50% (in-block) | 12 per block |
+| Representation | Values | Group scales | Total before alignment and tensor scales |
+|---|---:|---:|---:|
+| FP16 | 8,192 B | 0 | 8,192 B |
+| MXFP4, 32 per scale | 2,048 B | 128 B | 2,176 B |
+| NVFP4, 16 per scale | 2,048 B | 256 B | 2,304 B |
 
-### 7.2 Throughput on Hopper and Blackwell
+The last row also needs a tensor-level FP32 scale. Amortize its four bytes across the entire tensor. If this row is the whole tensor, the storage ratio is $8192/2308=3.55$. To estimate throughput, measure the actual matrix shapes and include casts, reductions and any format conversion.
 
-| Format | H100 dense TFLOPS | B200 dense TFLOPS | B200 sparse TFLOPS | Notes |
-|---|---|---|---|---|
-| FP16/BF16 | 990 | 2\,250 | 4\,500 | Baseline |
-| FP8 E4M3/E5M2 | 1\,979 | 4\,500 | 9\,000 | 2$\times$ FP16 |
-| FP6 E3M2 | N/A | ~3\,500 | ~7\,000 | Lower priority path |
-| FP4 / MXFP4 / NVFP4 | N/A (SW only) | 4\,500 | 9\,000 | 2$\times$ FP8, native on Blackwell |
-| INT8 | 1\,979 | 4\,500 | 9\,000 | Uniform quant, same throughput as FP8 |
+### 7.1 Which operation needs more precision?
 
-Hopper has no FP4 hardware path. FP4 on Hopper requires software dequantization to FP8 or FP16 before the GEMM — no throughput gain.
+[What Matters for NVFP4 Training?](https://arxiv.org/abs/2610.24343) studies a dense 8B model and a 30B-A3B MoE at training scales up to one trillion tokens. Its ablations make a practical experiment possible. For $Y=XW$, the forward calculation uses $X,W$, the activation gradient uses $dY,W^\top$, and the weight gradient uses $X^\top,dY$.
 
-### 7.3 Accuracy benchmarks
-
-Representative results on Llama-3.1-70B (calibrated with 256 samples, AWQ + per-block scaling):
-
-| Precision | Wikitext-2 PPL | MMLU (5-shot) | GSM8K | Quality delta vs BF16 |
-|---|---|---|---|---|
-| BF16 (baseline) | 5.41 | 72.1% | 79.2% | — |
-| W8A8 FP8 | 5.44 | 71.9% | 78.8% | <0.5% MMLU |
-| W4A8 (FP4 weights, FP8 acts) | 5.52 | 71.5% | 77.9% | ~0.8% MMLU |
-| W4A4 MXFP4 + AWQ | 5.71 | 70.6% | 76.1% | ~2.1% MMLU |
-| W4A4 MXFP4 + AWQ + SpinQuant | 5.58 | 71.2% | 77.5% | ~1.2% MMLU |
-| W4A4 MXFP4 + QAT (0.5B tokens) | 5.47 | 71.8% | 78.5% | <0.5% MMLU |
-| W4A16 INT4 (GPTQ, gs=128) | 5.50 | 71.4% | 77.5% | ~1.0% MMLU |
-
-Key takeaway: W4A4 with SpinQuant + AWQ is competitive with GPTQ INT4 weight-only, while offering 2$\times$ the tensor-core throughput. Brief QAT closes the gap to near-BF16 quality.
-
----
+Start from a higher-precision reference with the same data and initialization. Reduce precision for one of those three products at a time. Record the loss gap and runtime, then combine the changes and rerun. For example, if the gap appears only in the weight-gradient trial, keep that product in higher precision while testing the forward and activation-gradient products together. This is a diagnostic procedure. Each model still needs an end-to-end quality check.
 
 ## 8. Quantization for MoE Models
 
-### 8.1 Why MoE quantization is a distinct problem
+### 8.1 Count parameters from a checkpoint
 
-Mixture-of-Experts (MoE) models (see [Frontier_Models_2025_2026](07_Frontier_Models_2025_2026.md)) contain 2--10x more *total* parameters than a dense model of equivalent *active* compute, because only a subset of experts (typically 2--8 out of 64--256) are activated per token. The inactive experts still occupy memory. For a model like DeepSeek-V3:
+The [DeepSeek-V3 configuration](https://huggingface.co/deepseek-ai/DeepSeek-V3/blob/main/config.json) specifies 61 layers with three initial dense layers, 256 routed experts per MoE layer, hidden width 7,168 and expert width 2,048.
 
-- 256 routed experts, each with ~0.5B parameters = ~128B total expert parameters.
-- Only 8 experts active per token = ~4B active expert parameters per forward pass.
-- The inactive 124B parameters are pure memory overhead.
+1. A gated expert has gate, up and down projections. Together they contain $3\cdot7168\cdot2048=44{,}040{,}192$ parameters.
+2. Each of the 58 MoE layers has its own 256 experts. Multiply by $58\cdot256$ to get 653,908,770,816 routed parameters.
+3. At two bytes each these require 1,307.82 GB. At four bits each they need 326.95 GB before scales. Add shared experts, attention, dense layers, embeddings, routers and runtime storage separately.
+4. One token selects eight routed experts per layer. Its routed path touches $8/256$ of the parameters in step 2. A batch can touch many more distinct experts.
 
-This makes quantization even more critical for MoE than for dense models: the memory-to-compute ratio is inherently higher, and reducing the footprint of inactive experts directly translates to more experts fitting in GPU HBM (or fewer GPUs required).
+### 8.2 Calibrate experts with unequal traffic
 
-### 8.2 Expert-specific outlier patterns
+Log token counts per expert during calibration. If one expert sees 2,000 assignments and a second sees only four, their observed maxima carry different evidence about rare outliers. Add representative prompts that reach the second expert and compare reconstruction errors on held-out routed activations. If coverage remains poor, test a higher precision for that expert and check whether the backend supports mixed layouts.
 
-A key finding from MoE quantization research: **different experts develop very different activation distributions** during training. This happens because each expert specializes in particular token patterns (code, math, reasoning, different languages, etc.), and the activation statistics reflect that specialization.
+### 8.3 Can an expert arrive in time?
 
-| Expert specialization | Typical activation range | Outlier fraction |
-|---|---|---|
-| Code / structured data | Narrow, near-Gaussian | 0.05% |
-| Natural language reasoning | Medium, moderate tails | 0.1% |
-| Mathematical / symbolic | Wide, heavy tails | 0.5--1% |
-| Rare-token handling | Very wide, extreme outliers | 1--2% |
-
-A single global calibration that treats all experts identically will over-quantize outlier-heavy experts and waste precision on narrow experts. **Per-expert calibration** (computing separate scale factors for each expert's weight matrices) is essential.
-
-### 8.3 Expert weight quantization strategies
-
-**W4A16 (weight-only INT4).** The most common MoE quantization strategy. Expert weights are static and known at calibration time, making GPTQ and AWQ directly applicable:
-
-- GPTQ with per-group ($G = 128$) calibration per expert yields ~0.2 perplexity delta vs FP16, matching dense-model quality.
-- AWQ with activation-aware scaling per expert is faster to calibrate (important when calibrating 256 experts) with comparable quality.
-- For DeepSeek-V3: 128B expert params at W4A16 = ~64 GB for expert weights alone, fitting comfortably on 8 x H100 (80 GB each) with room for shared attention layers and KV cache.
-
-**W8A8 (full INT8).** Expert weights and activations both at INT8, using SmoothQuant-style activation smoothing per expert. This enables full INT8 tensor-core utilization for expert computations but requires per-expert calibration of the smoothing factors.
-
-**Per-expert vs. shared calibration.** Shared attention layers (self-attention, shared MLP) use standard dense-model calibration. Only the routed experts require per-expert calibration. This is a practical advantage: most MoE models have far fewer shared parameters than expert parameters, so the per-expert calibration overhead is proportionally smaller than it seems.
-
-### 8.4 Dynamic expert loading and CPU offloading
-
-Quantized experts are physically smaller, which enables **CPU-offloading strategies** that are impractical at FP16:
-
-| Expert size (0.5B params) | FP16 bytes | W4A16 bytes | Load time at PCIe Gen5 (~64 GB/s) |
-|---|---|---|---|
-| Per expert | 1.0 GB | 0.25 GB | 15.6 ms vs 3.9 ms |
-
-The load time is proportional to bytes transferred:
-
-$$
-t_{\mathrm{load}} = \frac{\text{size}}{\beta_{\mathrm{PCIe}}}
-$$
-
-The 4x reduction in expert size means 4x faster loading from CPU RAM or NVMe. This enables strategies where only the most-frequently-used experts are kept in GPU HBM, while the tail of the expert distribution resides in CPU memory and is loaded on-demand. With W4A16, the loading latency is short enough that it can be hidden behind the computation of other experts in the same layer.
-
-### 8.5 DeepSeek-V3: a concrete example
-
-DeepSeek-V3 uses 256 routed experts with ~0.5B parameters each (plus shared attention layers totaling ~5B active parameters):
-
-| Component | Parameters | FP16 size | W4A16 size |
-|---|---|---|---|
-| Routed experts (total) | 128B | 256 GB | 64 GB |
-| Shared layers (attention + shared MLP) | ~5B | 10 GB | 2.5 GB |
-| **Total** | ~133B | ~266 GB | ~66.5 GB |
-
-On 8 x H100 (640 GB total HBM): FP16 fits with ~374 GB free for KV cache and activations. W4A16 fits with ~573 GB free — a 53% increase in available memory for batch size and KV cache.
-
-At W4A16, the 64 GB of expert weights can be distributed as 8 GB per GPU (each GPU holds ~32 experts), with the shared layers replicated across all GPUs. This is a natural mapping that avoids the inter-GPU communication overhead of expert parallelism for most tokens.
-
-### 8.6 Token routing precision
-
-The gating function (typically a linear layer + softmax or Top-K selection) determines which experts each token is routed to. This function **must run at higher precision** (FP16 or BF16):
-
-- The gating decision is discrete: token $t$ goes to expert $e_1$ or $e_2$, not a weighted average. Small perturbations in the gating logits can flip the Top-K selection, routing a token to a completely different expert.
-- A mis-routed token receives computation from the wrong expert, producing an output that is unrelated to what the model was trained to produce. Unlike weight quantization error (which is continuous and bounded), routing errors are **catastrophic and discrete**.
-- The routing error compounds through the network: a mis-routed token at layer $l$ produces a corrupted residual that affects routing decisions at all subsequent layers.
-
-**Practical guideline.** Keep the gating linear layer in FP16/BF16. The cost is negligible (the gating layer is tiny — typically $d_{\mathrm{model}} \times n_{\mathrm{experts}}$, which is 7168 x 256 = 1.8M parameters for DeepSeek-V3, or <4 MB in FP16). The accuracy benefit is outsized.
+One packed four-bit expert requires 22,020,096 bytes before metadata. At an assumed sustained 64 GB/s, its transfer takes at least $22{,}020{,}096/(64\cdot10^9)=0.344$ ms. A 0.20 ms prefetch window leaves at least 0.144 ms exposed even with perfect prediction. Measure how often requests reuse resident experts before choosing an offload policy.
 
 ---
 
@@ -639,7 +454,7 @@ flowchart TD
     I --> J["But FP32 accumulator dominates MAC area"]
     J --> K["FP4 throughput = exactly 2x FP8,<br/>not 4x (accumulator bottleneck)"]
 
-    L["TE v2 delayed scaling<br/>avoids serializing max() before GEMM"] --> M["FP8 GEMM runs at full throughput<br/>with <0.1% scale staleness error"]
+    L["TE delayed scaling uses previous maxima"] --> M["Check clipping when peaks change"]
 
     N["SpinQuant rotation spreads<br/>outlier energy across all dims"] --> O["Post-rotation distribution ≈ narrow Gaussian"]
     O --> P["W4A4 FP4 accuracy improves<br/>~1% MMLU at zero training cost"]
@@ -661,75 +476,39 @@ flowchart TD
 | 2 | FP8 E5M2 $V_{\max}$ | 57\,344 | Gradient format range; same order as FP16 |
 | 3 | FP8 E4M3 bias | 7 | $2^{4-1}-1$; used in dequantization formula |
 | 4 | FP8 E5M2 bias | 15 | $2^{5-1}-1$; wider range encoding |
-| 5 | FP4 E2M1 $V_{\max}$ | 6.0 | Only 13 total representable values — per-block scaling mandatory |
+| 5 | FP4 E2M1 maximum | 6 | 15 distinct numerical values |
 | 6 | FP4 E2M1 mantissa precision | 50% ($2^{-1}$) | 1 mantissa bit = 2 values per binade |
 | 7 | MXFP4 block size $K$ | 32 | OCP standard; amortizes 8-bit scale over 32 elements |
 | 8 | NVFP4 block size $K$ | 16 | NVIDIA variant; finer-grained at higher metadata cost |
 | 9 | MXFP4 amortized bits/element | 4.25 | $(32 \times 4 + 8)/32$ |
 | 10 | NVFP4 amortized bits/element | 4.5 | $(16 \times 4 + 8)/16$ |
-| 11 | FP8 throughput on H100 | 1\,979 TFLOPS | Exactly 2$\times$ FP16/BF16 |
-| 12 | FP4 throughput on B200 | 4\,500 TFLOPS dense | Exactly 2$\times$ FP8 on same die |
-| 13 | FP4 sparse throughput on B200 | 9\,000 TFLOPS | With 2:4 structured sparsity |
-| 14 | SpinQuant W4A4 MMLU recovery | ~1% absolute | vs RTN baseline on 70B models |
-| 15 | W4A4 QAT compute overhead | ~0.5B tokens | <0.5% of pretraining compute for 70B |
-| 16 | TE delayed scaling staleness | 1 step | Negligible for training (distributions change slowly) |
-| 17 | Calibration sample count | 128–512 sequences | Sufficient for per-block scale convergence |
-| 18 | SmoothQuant migration strength $\alpha$ | 0.5–0.75 | Balances act vs weight difficulty |
-| 19 | FP6 packing waste | 25% | 6 bits doesn't divide into bytes |
-| 20 | FP4/FP8 throughput ratio | exactly 2.0$\times$ | Structural consequence of accumulator bottleneck |
+| 11 | E4M3FN smallest positive subnormal | $2^{-9}$ | Before scaling |
+| 12 | E5M2 smallest positive subnormal | $2^{-16}$ | Before scaling |
+| 13 | DeepSeek-V3 routed weight payload | 326.95 GB | Packed four-bit values only |
 
 ---
 
 ## 13. Worked problems
 
-**Q1. Derive the FP8 E4M3 dynamic range from first principles.**
+**Q1. What is the E4M3FN dynamic range?**
 
-The format has 1 sign bit, 4 exponent bits, 3 mantissa bits. Bias $= 2^{4-1} - 1 = 7$. With NVIDIA's convention where $E = 15$ encodes finite values (no Inf/NaN in E4M3):
+Divide the largest finite magnitude by the smallest positive normal to get $448/2^{-6}=28{,}672$. Including subnormals increases this ratio to $448/2^{-9}=229{,}376$. State the convention when comparing formats.
 
-$$
-V_{\max} = (1 + 2^{-1} + 2^{-2} + 2^{-3}) \cdot 2^{15-7} = (1.875) \cdot 2^8 = 448
-$$
+**Q2. Can a wide scale range rescue a single FP4 block?**
 
-$$
-V_{\min}^+ = 1.0 \cdot 2^{0 - 7} = 2^{-7} = 0.0078125
-$$
+For a block containing 12 and 0.25, avoiding clipping at the top requires $s\ge2$. Representing 0.25 exactly requires $s\le0.5$. Separate blocks could choose scales 2 and 0.5 respectively. The range of values *within* a block remains a constraint.
 
-Dynamic range $= 448 / 2^{-7} = 448 \times 128 = 57\,344 \approx 2^{15.8}$. Relative precision at any binade is $2^{-3} = 12.5\%$.
+**Q3. Does halving operand width double throughput?**
 
-**Q2. Show that MXFP4 with block size $K=32$ has effective dynamic range $\gg$ FP32.**
+Suppose a step spends 60 ms on matrix multiplication and 40 ms elsewhere. Even if the matrix product takes half as long, the new time is 70 ms. Adding 5 ms for conversion gives a speedup of $100/75=1.33$. Use matching dense or sparse peaks when comparing [GPU specifications](https://www.nvidia.com/en-us/data-center/dgx-b200/).
 
-The per-element E2M1 has max value 6 and min 0.5, giving a per-block range of $6/0.5 = 12$. The E8M0 shared exponent ranges from $2^{-127}$ to $2^{127}$, spanning a factor of $2^{254}$. Combined:
+**Q4. How would you diagnose a quality regression after FP4 conversion?**
 
-$$
-\text{Effective range} = 12 \cdot 2^{254} \approx 2^{257.6}
-$$
+Keep the evaluation prompts fixed and collect layer outputs for the higher-precision reference. Locate the first layer where error jumps. Restore it and repeat the evaluation. If the score recovers, compare a learned rotation, better calibration data and a precision exception separately, including their latency costs.
 
-FP32's dynamic range is $\approx 2^{256}$ (exponent spans $2^{-126}$ to $2^{127}$). So MXFP4's effective range slightly exceeds FP32. The constraint is not range but precision: within any single block, values can only span a factor of 12, and only 12 distinct positive values exist.
+**Q5. When can delayed scaling lose information?**
 
-**Q3. An H100 achieves 1\,979 TFLOPS FP8. A B200 achieves 4\,500 TFLOPS FP4. Verify that the 2$\times$ ratio is consistent with the multiplier-area model.**
-
-From [FP_Unit_Design](../L2_Digital_Design_for_AI/02_FP_Unit_Design.md), the FP4/FP8 throughput ratio on the same die is exactly 2.0$\times$ due to two multiplicative factors:
-
-(a) MAC area ratio: FP8 mantissa multiplier is $4 \times 4 = 16$ area units; FP4 is $2 \times 2 = 4$ units. But the FP32 accumulator costs 16 units for both. Total MAC ratio $= (16+16+4) / (4+16+4) = 36/24 = 1.5\times$.
-
-(b) Operand bandwidth: FP4 packs 2 elements/byte vs 1 for FP8. Same SMEM port feeds $2\times$ more FP4 MACs.
-
-Combined: $1.5 \times (2/1.5) = 2.0\times$ exactly.
-
-For a cross-generation ratio, match dense to dense (or sparse to sparse) and check the GPU SKU, precision, and measurement basis. The [NVIDIA DGX B200 specifications](https://www.nvidia.com/en-us/data-center/dgx-b200/) label sparsity explicitly in their peak-performance table.
-
-**Q4. You are calibrating a 70B model for W4A4 MXFP4 inference. After calibration with 256 samples, MMLU drops 2.1pp vs BF16. What interventions would you try, in order?**
-
-1. **SpinQuant rotation.** Apply learned rotations before quantization. Expected recovery: ~1pp MMLU at zero extra training cost.
-2. **AWQ-style salient channel scaling.** Identify and protect high-importance channels during calibration. Expected additional recovery: ~0.3pp.
-3. **Increase calibration data.** Move from 256 to 1024 samples, ensuring the calibration set includes chat templates, code, and long-context sequences.
-4. **Refine SmoothQuant migration strength.** Tune $\alpha$ from the default 0.5 upward to 0.7, shifting more difficulty to weights.
-5. **Brief QAT.** Fine-tune for 0.5B tokens with fake-FP4 quantization. Expected final gap: <0.5pp MMLU.
-6. **Mixed-precision fallback.** Keep the first/last layers and LM head at FP8, quantize only the interior to FP4.
-
-**Q5. Explain why delayed scaling in Transformer Engine does not work well for inference with highly variable input lengths.**
-
-Delayed scaling uses $S_t = f(A_{t-1})$. In training, consecutive batches have similar length distributions, so $S_t \approx S_{t-1}$. In inference, a batch of 128 short prompts (128 tokens each) may be followed by a single long prompt (8192 tokens). The scale from the short-prompt step may be too small (underflow) or too large (wasted range) for the long-prompt activations. Dynamic scaling (computing $\max(|A|)$ per tile) fixes this at ~2% overhead, which is why TE v2 uses dynamic scaling by default for inference workloads.
+In §6.1 the previous peak of 2 leaves half of a new value of 4 unrecoverable after saturation. If the peak remains at 4, updating the history corrects subsequent steps. Compare the observed distribution of peak changes across batches before changing recipes.
 
 ---
 

@@ -74,14 +74,14 @@ The roofline is *per memory tier*: HBM, L2, SMEM, RF each have their own $\beta$
 | H200 | 990 | 1 980 | – | 4.8 | 206 | 412 | – |
 | B200 | 2 250 | 4 500 | 9 000 | 8.0 | 281 | 562 | 1 125 |
 | B300 | 2 700 | 5 400 | 10 800 | 8.0 | 337 | 675 | 1 350 |
-| Rubin R100 (proj.) | 12 500 | 25 000 | 50 000 | 22.0 | 568 | 1 136 | 2 273 |
+| [Rubin GPU](https://www.nvidia.com/en-us/data-center/vera-rubin-nvl72/) | 4,000 | 17,500 | 35,000 | 19.2 | 208 | 911 | 1,823 |
 | MI300X | 1 300 | 2 600 | – | 5.3 | 245 | 491 | – |
-| MI355X | 5 050 | 10 100 | 20 100 | 8.0 | 631 | 1 263 | 2 513 |
+| [MI355X](05_AMD_Instinct.md#32-mfma-throughput) | 2,500 | 5,000 | 10,100 MXFP4 | 8.0 | 313 | 625 | 1,263 |
 | TPU v5p | 459 (BF16) | – | – | 2.7 | 170 | – | – |
 | TPU v7 Ironwood | 2 307 (BF16) | 4 614 | – | 7.37 | 313 | 626 | – |
 | Cerebras WSE-3 | 125 000 (FP16) | – | – | 21 000 (SRAM) | **6** | – | – |
 
-Cerebras inverts the roofline: with on-die SRAM at 21 PB/s instead of HBM at TB/s, the ridge point collapses to 6 FLOP/B — almost every kernel becomes compute-bound. This is the entire reason wafer-scale exists.
+**Read the footnotes before dividing.** The [Rubin product table](https://www.nvidia.com/en-us/data-center/vera-rubin-nvl72/) lists dense NVFP4 training at 35 PFLOP/s and sparse NVFP4 inference at 50 PFLOP/s. The dense ridge is `35,000 / 19.2 ≈ 1,823 FLOP/byte`. Using the sparse numerator instead gives 2,604 FLOP/byte. Only apply that second number when the kernel uses the required sparsity and counts equivalent work consistently. For the wafer example the denominator is on-chip SRAM bandwidth. Off-wafer transfers require their own calculation.
 
 ---
 
@@ -112,7 +112,7 @@ $$W = 2MNK = 2 \times 4096 \times 4096 \times 4096 = 137{,}438{,}953{,}472 \;\te
 
 Bytes moved (loading A, B; storing C):
 
-$$Q = (MN + NK + MK) \times 2\text{B} = 3 \times 4096 \times 4096 \times 2 = 100{,}663{,}296 \;\text{B} \approx 96 \;\text{MB}$$
+$$Q = (MN + NK + MK) \times 2\text{B} = 3 \times 4096 \times 4096 \times 2 = 100{,}663{,}296 \;\text{B} \approx 96 \;\text{MiB}$$
 
 $$I = \frac{W}{Q} = \frac{137.4 \times 10^9}{100.7 \times 10^6} = 1{,}365 \;\text{FLOP/B}$$
 
@@ -139,15 +139,7 @@ Bytes for Q/K/V reads (each element is 2 bytes):
 - V read: same as K ≈ 1 GB
 - O write: $64 \times 32 \times 128 \times 2 = 524{,}288$ B (tiny)
 
-$$Q_{\text{attn}} \approx 2 \times 10^9 \;\text{B} = 2 \;\text{GB}$$
-
-$$I_{\text{decode-attn}} = \frac{2.15 \times 10^9}{2 \times 10^9} = 1.075 \;\text{FLOP/B}$$
-
-$I = 1.075 \ll 295$ → **catastrophically memory-bound**.
-
-$$P_{\text{achievable}} = I \cdot \beta = 1.075 \times 3.35 = 3.6 \;\text{TFLOPS}$$
-
-That is **0.36% of peak**. Even with FP8, $I$ only reaches 2.15 and achievable is 7.2 TFLOPS (0.36% of FP8 peak). This single calculation explains why decode is the hardest problem in AI systems — the arithmetic intensity is irreducibly low for single-token generation.
+Including the query read and output write gives 2,148,532,224 bytes. Dividing 2,147,483,648 FLOPs by this byte count gives 0.9995 FLOP/byte. At 3.35 TB/s the roofline is approximately 3.35 TFLOP/s, about 0.34% of a 990 TFLOP/s peak. This counts the two matrix products and assumes no KV sharing across query heads. Sharing KV heads changes the number of bytes read.
 
 ---
 
@@ -164,9 +156,9 @@ $$
 I \;=\; \frac{2 M N K}{M K + K N + M N} \cdot \frac{1}{\text{bytes}}
 $$
 
-For square $M = N = K = 8192$, FP16 (2 B): $I = 2 \cdot 8192 / 3 \cdot 2 = 2730$ FLOP/B. Vastly above any modern ridge → compute-bound. B200 BF16 effective: ~70% of 2 250 = 1 575 TFLOPS.
+For square $M = N = K = 8192$, FP16 (2 B): $I = 2 \cdot 8192 / (3 \cdot 2) \approx 2731$ FLOP/B. Vastly above any modern ridge → compute-bound. B200 BF16 effective: ~70% of 2 250 = 1 575 TFLOPS.
 
-For small matrices ($M=N=K=128$), FP16: $I = 2 \cdot 128 / 3 \cdot 2 = 42$ FLOP/B. Below B200's BF16 ridge of 281 → memory-bound.
+For small matrices ($M=N=K=128$), FP16: $I = 2 \cdot 128 / (3 \cdot 2) \approx 42.7$ FLOP/B. Below B200's BF16 ridge of 281 → memory-bound.
 
 ### 3.2 LLM decode (catastrophic memory-bound regime)
 
@@ -187,15 +179,7 @@ $$
 | FP8 | 2.0 |
 | FP4 | 4.0 |
 
-Below ANY chip's ridge by 100×. Effective decode performance:
-
-$$
-P_{\text{decode}} \;=\; I \cdot \beta \;=\; \text{constant in HBM bandwidth}
-$$
-
-For a 70 B FP8 model on B200: $P = 2 \cdot 8 = 16$ TFLOPS effective vs 4 500 peak ⇒ **0.36% utilization**. Tokens/s = $\beta / N \cdot \text{bytes} = 8 \text{ TB/s} / 70 \text{ GB} = 114$ tok/s.
-
-This is the entire L8 problem. Every "speed up decode" technique (KV compression, MQA/GQA/MLA, speculative decoding, batching) is a way to *increase $I$* by reusing weight reads across more tokens / requests.
+For a 70B FP8 model on B200, a weight-only batch of one has a bandwidth ceiling of `2 FLOP/B × 8 TB/s = 16 TFLOP/s`. Reading 70 GB per step gives at most about 114 tokens/s. This ignores cache traffic, quantization scales and launch costs. Batching amortizes the weight read. Cache compression reduces a different term, the bytes fetched for each sequence.
 
 ### 3.3 LLM prefill (compute-bound regime)
 
@@ -208,27 +192,19 @@ $$
 I \;=\; \frac{2 N S}{N \cdot \text{bytes}} \;=\; \frac{2 S}{\text{bytes}}
 $$
 
-For $S = 4 096$ FP8: $I = 2 \cdot 4096 / 1 = 8 192$ FLOP/B. **Compute-bound**. B200 FP8 effective: ~70% of 4 500 ≈ 3 150 TFLOPS. Prefill is the easy part.
+At 4,096 tokens with FP8 weights, the weight-only intensity reaches 8,192 FLOP/byte. Activation traffic, attention and communication can lower the effective intensity. Check them before declaring the entire prefill compute-bound.
 
 ### 3.4 The decode/prefill bifurcation drives serving architecture
 
 Different rooflines per phase ⇒ different optimal hardware ⇒ disaggregated serving (L8). Prefill needs FLOPS; decode needs HBM bandwidth. Mixing them on the same GPU creates head-of-line blocking. NVIDIA Dynamo, llm-d, Mooncake, DistServe, Splitwise all separate prefill and decode pools.
 
-### 3.5 Attention (FlashAttention regime)
+### 3.5 Attention and HBM traffic
 
-Attention is the interesting middle case. Naïve implementation:
+For one dense, unmasked attention head the two matrix products do about $4S^2 d$ FLOPs. A naive implementation can write and reread an $S \times S$ array of scores, then do the same for probabilities. [FlashAttention](../L5_Kernels_and_Programming/05_FlashAttention_Deep_Dive.md) keeps partial softmax statistics and accumulators on chip.
 
-- $W = O(S^2 d)$ FLOPs for sequence length $S$, head dim $d$.
-- $Q = O(S^2)$ HBM bytes for the $S \times S$ score matrix.
+**An optimistic bound.** At $S=2048$, $d=128$ and FP16, reading Q, K and V once and writing O once moves $4 \times 2048 \times 128 \times 2 = 2$ MiB. The two products perform about 2.15 GFLOPs, so the best case under these assumptions is 1,024 FLOP/byte.
 
-$I = O(d) \approx 64$ — borderline compute-bound on H100 (ridge ~295), memory-bound on B200 FP4 (ridge ~1 125).
-
-FlashAttention's trick: fuse the softmax into the matmul, avoid materializing the $S \times S$ score matrix in HBM. New:
-
-- $W = O(S^2 d)$ unchanged.
-- $Q = O(S d)$ — only Q/K/V/O moved to HBM.
-
-$I = O(2S/3)$ — for $S = 2048$, $I \approx 1365$ FLOP/B → compute-bound everywhere. This is why FlashAttention exists: it converts an HBM-bound algorithm into an SMEM-bound one.
+**Change one assumption.** Suppose eight query tiles each fetch K and V from HBM. Count one Q read, one O write and sixteen input reads, for 9 MiB total. Intensity drops to about 228 FLOP/byte, below the H100 FP16 ridge. Cache reuse, tile dimensions and masking determine which traffic model is closer. Measure HBM bytes instead of inferring them from the absence of a score matrix.
 
 ### 3.6 Multi-chip roofline analysis
 
@@ -248,19 +224,9 @@ $$
 \pi_{\text{eff}} = \pi \cdot \frac{t_{\text{compute}}}{t_{\text{compute}} + t_{\text{AllReduce}}}
 $$
 
-For TP on NVLink (1.8 TB/s on GB200), the AllReduce time for a hidden dimension $d$ with batch size $B$ and sequence length $S$:
+For an ideal ring AllReduce of $M$ bytes over $P$ ranks, each rank sends $2M(P-1)/P$ bytes. Divide by sustained **one-way** send bandwidth and add any exposed synchronization time. For 8 ranks and a 64 MiB tensor that is 112 MiB per rank. At an assumed 400 GB/s, the transfer alone takes about 0.294 ms.
 
-$$
-t_{\text{AllReduce}} \approx \frac{2 \cdot B \cdot S \cdot d \cdot \text{bytes}}{\beta_{\text{NVLink}}} \cdot \frac{P - 1}{P}
-$$
-
-The effective ridge point increases:
-
-$$
-I_{\text{ridge,eff}} = \frac{\pi_{\text{eff}}}{\beta} > \frac{\pi}{\beta}
-$$
-
-The system is effectively "more memory-bound" than the per-chip roofline suggests. For TP=8 on a B200 cluster with NVLink-5: the AllReduce overhead is ~5–10% of compute time for large GEMM (compute-bound regime, negligible impact) but ~30–50% for decode (where $t_{\text{compute}}$ is already tiny). This is why TP is efficient for prefill but costly for decode.
+If the compute phase takes 1 ms and none of this transfer overlaps, the compute rate averaged over the step falls to $1/1.294 \approx 77.3\%$ of its original value. Hardware peak and the chip’s HBM ridge stay unchanged. The new time belongs to the communication path.
 
 #### 3.6.2 Pipeline parallelism (PP)
 
@@ -274,37 +240,15 @@ where $m$ is the number of microbatches. Each stage's roofline is analyzed indep
 
 Key insight: PP does not change the roofline of any individual stage. It only reduces utilization via the bubble. The remedy is to increase $m$ (more microbatches, better amortization of the bubble) and to balance stages so that each has similar $t_{\text{compute}} + t_{\text{communication}}$.
 
-#### 3.6.3 Expert parallelism (EP)
+#### 3.6.3 Expert parallelism
 
-EP changes the bandwidth/compute ratio depending on the active-expert fraction. For an MoE model with $E$ experts and top-$k$ routing:
+For $N$ tokens routed to $k$ experts on $P$ ranks, a uniform assignment gives $Nk/P$ expert inputs per rank on average. If each message has $d$ elements of $b$ bytes, a simple dispatch and return sends approximately $2Nkdb(P-1)/P$ bytes across all ranks. This assumes independent placement and no combining of messages to experts on the same destination.
 
-- Each GPU holds $E/P$ experts and receives $N \cdot k / P$ tokens (on average).
-- Compute: $k \cdot 2 d \cdot d_{\text{ff}} \cdot N / P$ per GPU.
-- All-to-all communication: $2 \cdot N \cdot d \cdot k \cdot (P-1)/P \cdot \text{bytes}$ per MoE layer.
+Try 1,024 tokens, top-2 routing, width 4,096, two bytes per element and eight ranks. The 2,048 routes would move 32 MiB round trip if all were remote. Under uniform routing, one eighth are local, leaving 28 MiB across ranks. A single overloaded destination can still set the completion time.
 
-The effective AI for the compute phase is unchanged (same as single-GPU MoE). But the all-to-all adds communication overhead that, like TP's AllReduce, reduces the effective throughput:
+#### 3.6.4 System-level bound
 
-$$
-\pi_{\text{eff,EP}} = \pi \cdot \frac{t_{\text{expert compute}}}{t_{\text{expert compute}} + t_{\text{all-to-all}}}
-$$
-
-For fine-grained MoE (DeepSeek V3 style) on NVL72, the all-to-all is ~25–50 $\mu$s per layer while expert compute is ~18 $\mu$s (Section 7.2 of Modern_MoE). Communication dominates, and the effective roofline is communication-bound — a qualitatively different regime than single-chip compute-bound.
-
-#### 3.6.4 System-level ridge point
-
-The effective ridge point of a multi-chip system is **higher** (worse) than the per-chip ridge point due to communication overhead:
-
-$$
-I_{\text{ridge,cluster}} = \frac{\pi_{\text{eff}}}{\beta_{\text{eff}}} \geq I_{\text{ridge,chip}}
-$$
-
-where $\pi_{\text{eff}} < \pi$ due to communication and $\beta_{\text{eff}} \approx \beta$ (each chip still reads from its own HBM). The system is effectively more bandwidth-bound than any single chip. This has practical consequences:
-
-- **Training** (large batch, compute-bound on each chip): communication is a modest overhead (~10–20% of total time). The system-level roofline is close to per-chip.
-- **Inference decode** (batch-1, memory-bound on each chip): communication is a large fraction of total time. The system-level roofline is much worse — the overhead of AllReduce/all-to-all can exceed the compute time.
-- **Inference prefill** (large $S$, compute-bound): similar to training — communication is a modest overhead.
-
-This asymmetry is why disaggregated serving (L8) separates prefill (run on fewer, larger-GPU clusters with TP) from decode (run on many individual GPUs with EP, avoiding multi-chip communication where possible).
+Use the slower of local compute and memory time as a first bound. Add communication that runs serially. When the schedule overlaps independent work, count only the exposed part of each interval. Inspect the slowest rank and compare the model with a timeline. A communication stall does not by itself imply an HBM bottleneck.
 
 ---
 
@@ -330,30 +274,21 @@ Fused: matmul → in-register GeLU → write final. $Q = M N$ — eliminate two 
 
 $I$ rises 3×; the workload shifts toward compute-bound. Triton / cudnn / cuBLASLt all do this fusion automatically for common epilogues.
 
-### 4.3 Tiling (capture data in faster tier)
+### 4.3 Tiling
 
-Block the kernel so the working set fits in L2 or SMEM. The relevant $\beta$ becomes the higher tier's bandwidth, raising effective $\pi/\beta$ on the *outer* loop while staying compute-bound on the inner loop.
+Load a tile once and reuse it across several products. This reduces HBM traffic, but the inner loop still reads operands from shared memory or registers. Check the limiting bandwidth at each level separately.
 
-For GEMM tiled to fit SMEM: outer loop sees $\beta_{\text{HBM}}$ and a coarse arithmetic intensity proportional to $K_{\text{outer}}$; inner loop sees $\beta_{\text{SMEM}}$ and is always compute-bound.
+### 4.4 Batching
 
-### 4.4 Batching (amortize across requests)
+For weights alone, a dense network with N parameters and batch B does roughly 2NB FLOPs and reads N times the bytes per weight. At FP8, the resulting intensity goes from 2 FLOP/byte for one request to 64 for 32 requests, a factor of 32. [Adding KV reads](../L8_Inference_and_Serving/03_Batching_and_Scheduling.md#13-numerical-example-with-a-sharded-70b-model) makes the gain smaller.
 
-For decode, batching $B$ requests through the same weight read changes:
+### 4.5 KV-cache compression
 
-- $W = 2 N B$ (per step).
-- $Q = N \cdot \text{bytes}$ (weights loaded once).
-
-$I = 2B / \text{bytes}$. At $B = 32$ FP8: $I = 64$ — still memory-bound on B200 (ridge 562) but **64× higher than batch-1**, so 64× more tokens/sec aggregate.
-
-This is the entire reason continuous batching exists.
-
-### 4.5 KV-cache compression (MLA, MQA, GQA)
-
-For attention specifically, KV cache reads dominate decode HBM traffic at long context. MLA (DeepSeek) cuts KV bytes by 30×, raising $I$ on the decode path proportionally.
+Count the stored dimensions in each layout. [Compressed MLA](../L8_Inference_and_Serving/02_Modern_KV_Compression.md#6-mla-at-serving-time) changes both memory traffic and projection work. If KV accounts for half of the original bytes and you halve KV alone, total traffic falls by one quarter.
 
 ### 4.6 Speculative decoding
 
-Verify $K$ candidate tokens in one weight read; if $\alpha$ are accepted, you got $\alpha K$ tokens for one weight load. Effective $I$ rises by $\alpha K$.
+Measure committed tokens per verification pass. With two guesses whose conditional acceptance probabilities are 0.8 and 0.5, standard speculative sampling emits an expected `1 + 0.8 + 0.8 × 0.5 = 2.2` tokens including the correction or bonus, assuming no early termination. Compare draft plus verification time against 2.2 ordinary steps.
 
 ---
 
@@ -383,62 +318,15 @@ flowchart TD
 
 ## 6. Memory tiers re-examined
 
-### 6.1 Complete latency/throughput hierarchy (H100 SXM5 numbers)
+### 6.1 Follow a tile across memory tiers
 
-| Tier | Latency (cycles) | Latency (ns @ 1.83 GHz) | Bandwidth (per SM) | Bandwidth (aggregate) | Capacity | Access method |
-|---|---|---|---|---|---|---|
-| **Register File** | 1 | 0.55 | ~100 TB/s | ~14.4 PB/s (144 SMs) | 256 KB total (64 KB per PB) | Direct register read; bank-conflict penalty |
-| **TMEM (Blackwell+)** | 2–4 | 1.1–2.2 | ~50 TB/s | ~7.2 PB/s (144 SMs) | 256 KB/SM | Tensor-core-only via wgmma descriptor |
-| **SMEM / L1** | 8–20 | 4.4–11 | ~30 TB/s | ~4.3 PB/s (144 SMs) | 256 KB/SM (configurable) | 32 banks, 4B interleaved; bank conflict serializes |
-| **L2 Cache** | 30–80 | 16–44 | N/A | ~10 TB/s | ~50 MB chip-wide | Hardware-managed; sliced across memory controllers |
-| **HBM3** | 300–500 | 164–273 | N/A | 3.35 TB/s | 80 GB | Via L2 miss → memory controller → DRAM channel |
+An FP16 tile of 128 × 64 elements occupies 16 KiB. Suppose eight consumers use that same tile. Eight independent HBM fetches would move 128 KiB. One shared load followed by eight on-chip reads moves 16 KiB across the HBM interface and 128 KiB across the on-chip read path. Both support the same arithmetic. A cache hit can reduce the first figure even without explicit staging.
 
-**Bandwidth ratio derivation:**
+On Hopper, a warpgroup MMA can consume shared-memory descriptors and accumulate in registers. On Blackwell SM100, [fifth-generation Tensor Core instructions](https://docs.nvidia.com/cuda/parallel-thread-execution/index.html#tensorcore-5th-generation) can accumulate in dedicated tensor memory (TMEM). The [Blackwell example](04_Blackwell_Architecture.md#4-tmem--tightly-coupled-memory-for-tensor-cores) traces how the epilogue gets those results.
 
-$$\frac{\beta_{\text{RF}}}{\beta_{\text{SMEM}}} = \frac{100}{30} \approx 3.3\times$$
+### 6.2 Compare rates over the same scope
 
-$$\frac{\beta_{\text{SMEM}}}{\beta_{\text{L2}}} = \frac{30{,}000}{10{,}000} \approx 3\times \;\text{(per SM, but L2 is shared across all SMs)}$$
-
-$$\frac{\beta_{\text{L2}}}{\beta_{\text{HBM}}} = \frac{10{,}000}{3{,}350} \approx 3\times$$
-
-The "~3–10× per tier" rule holds across the stack. Each tier is roughly one order of magnitude slower but one order of magnitude larger.
-
-**Per-tier roofline ridge points (H100 FP16, $\pi = 990$ TFLOPS):**
-
-| Memory tier | $\beta$ | $I_{\text{ridge}} = \pi / \beta$ | Implication |
-|---|---|---|---|
-| RF (per SM) | ~100 TB/s/SM | ~7 FLOP/B | Any compute-resident kernel is compute-bound |
-| SMEM (per SM) | ~30 TB/s/SM | ~22 FLOP/B | Tiled GEMM inner loop is compute-bound |
-| L2 (aggregate) | ~10 TB/s | ~99 FLOP/B | Medium-size attention tiles can be compute-bound |
-| HBM (aggregate) | 3.35 TB/s | 295 FLOP/B | Most LLM ops are memory-bound at this tier |
-
-A kernel that fits its working set in SMEM sees an effective ridge of 22 FLOP/B — meaning even a modest algorithm with $I > 22$ is compute-bound. This is the fundamental reason tiling works: it shifts the bottleneck from the HBM roofline to the SMEM roofline.
-
-### 6.2 Bandwidth ratios
-
-```mermaid
-%%{init: {"flowchart": {"defaultRenderer": "elk", "nodeSpacing": 60, "rankSpacing": 60, "htmlLabels": false}}}%%
-flowchart TD
-    HBM["HBM ~10 TB/s/package<br/>~400 cycle latency"]:::off
-    L2["L2 ~10 TB/s aggregate<br/>30–80 cycle latency"]:::l2
-    SMEM["SMEM ~30 TB/s/SM<br/>8–20 cycle latency"]:::smem
-    TMEM["TMEM ~80 TB/s/SM<br/>2–4 cycle latency"]:::tmem
-    RF["RF ~100 TB/s/SM<br/>1 cycle latency"]:::rf
-    HBM --> L2 --> SMEM --> TMEM --> RF
-    classDef off fill:#fca5a5,stroke:#991b1b,color:#000
-    classDef l2 fill:#fdba74,stroke:#c2410c,color:#000
-    classDef smem fill:#fde68a,stroke:#b45309,color:#000
-    classDef tmem fill:#bbf7d0,stroke:#15803d,color:#000
-    classDef rf fill:#bae6fd,stroke:#0369a1,color:#000
-```
-
-The 10× per-tier rule. Each tier-shift is a step-function in throughput. Kernel design = choreographing *which tier each access lands in*.
-
-### 6.2 The implicit roofline per tier
-
-For SMEM-resident operands, $\beta_{\text{SMEM}} = 30$ TB/s/SM, $\pi_{\text{SM}} = 100$ TFLOPS at FP16 → $I_{\text{ridge,SMEM}} \approx 3$ FLOP/B. Trivially compute-bound. So once you're tile-resident in SMEM, throughput is bounded by tensor-core arithmetic, not memory.
-
-This is *why* tiling works.
+For each tier divide FLOPs by the bytes that cross **that tier**. Pair a per-SM bandwidth with per-SM compute, or a whole-device bandwidth with whole-device compute. If one launch does 1 GFLOP, reads 10 MB from HBM and reads 80 MB from shared memory across all SMs, the two intensities are 100 and 12.5 FLOP/byte. Divide each byte total by its corresponding aggregate rate and compare the times.
 
 ---
 
@@ -512,17 +400,15 @@ flowchart TD
 | H100 ridge point FP8 | 591 FLOP/B | Doubled by precision |
 | B200 ridge point FP4 | 1 125 FLOP/B | Frontier reference |
 | B300 ridge point FP4 | 1 350 FLOP/B | Slightly higher π |
-| Rubin ridge point FP4 | ~2 273 FLOP/B | Wider gap, more challenging |
+| Rubin dense NVFP4 training ridge | 1,823 FLOP/B | 35,000 TFLOP/s divided by 19.2 TB/s |
 | Cerebras ridge point FP16 | ~6 FLOP/B | SRAM only — flips the model |
 | Decode AI FP16 | 1 FLOP/B | $2/\text{bytes}$ |
 | Decode AI FP8 | 2 FLOP/B | doubled |
 | Decode AI FP4 | 4 FLOP/B | doubled again |
 | Prefill AI (S=4096) FP8 | ~8 192 FLOP/B | compute-bound |
-| FlashAttention AI | $O(2S/3)$ | 1 365 at S=2048 |
-| Tiled-GEMM SMEM ridge | ~3 FLOP/B | trivially compute-bound |
-| Continuous batching at B=32 FP8 | I = 64 FLOP/B | 32× decode tokens/s |
-| MLA KV reduction | 30× | Effective decode AI ×30 |
-| Speculative-decode gain | $\alpha K$ on AI | typically 2–4× |
+| Example attention intensity | 1,024 or 228 FLOP/B | Depends on KV reloads in §3.5 |
+| Batch of 32, FP8 weights | 64 FLOP/B | Weight-only model |
+| Speculation example | 2.2 expected outputs | Two guesses and a correction or bonus |
 
 ---
 

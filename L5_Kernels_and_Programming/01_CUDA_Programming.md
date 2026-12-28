@@ -343,7 +343,7 @@ __global__ void kernel(...) {
 }
 ```
 
-Cooperative groups provide a uniform interface that generalizes `__syncthreads`, `__syncwarp`, and shuffle operations. CUTLASS 3.x and modern kernel libraries use cooperative groups exclusively.
+Cooperative groups give a collective an explicit group of participating threads. The group can be a whole block or a tile within it. All members must reach a collective on their group.
 
 ---
 
@@ -599,6 +599,14 @@ for (int step = 0; step < N; step++)
 vLLM and TensorRT-LLM both use CUDA graphs for the decode loop, amortizing launch overhead across thousands of inference steps.
 
 For variable batch sizes (common in LLM decode), re-capturing the graph per step defeats the purpose. Instead, use `cudaGraphExecKernelNodeSetParams` to update kernel node arguments and grid dimensions on an already-instantiated graph. The graph topology is preserved; only the launch parameters change. This reduces per-step overhead to the graph launch cost (~2-3 $\mu$s) versus ~50-100 $\mu$s for re-capture. See [Tensor_Core_Programming](03_Tensor_Core_Programming.md) §8 for a complete code example.
+
+---
+
+### 6.5 Batched copies in a CUDA graph
+
+CUDA 13.5 adds graph capture for batched one-dimensional copies. NVIDIA lists 13.5.1 as the December 2026 toolkit update. A graph can replay a batch and update compatible copy addresses or sizes while retaining the batch structure. [CUDA 13.5 graph features](https://developer.nvidia.com/blog/nvidia-cuda-13-5-brings-nvidia-vera-rubin-ga-support/) · [Toolkit archive](https://developer.nvidia.com/cuda-toolkit-archive)
+
+Suppose each inference step copies three independent arrays of 4, 8 and 12 KiB, then launches a consumer kernel. Capture the batched copy and the dependent kernel on the stream. For a new batch, supply compatible pointers to the new buffers, then replay. The consumer must wait for the copy operation. A 24 KiB payload still moves on each replay. Measure CPU submission time separately from the device copy time. If a copy reads the result of an earlier one, express that dependency as separate ordered operations.
 
 ---
 

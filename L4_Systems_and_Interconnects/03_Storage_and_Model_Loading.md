@@ -15,7 +15,7 @@ The storage subsystem is the least glamorous but most critical part of AI infras
 The four invariants:
 
 1. **Checkpoint size scales as 3× model weight size** — Adam optimizer stores momentum + variance alongside weights.
-2. **PCIe is the bottleneck between NVMe and HBM** — 63 GB/s per GPU (Gen5 x16), compared to 7 GB/s per NVMe drive and 1,800 GB/s NVLink.
+2. **Find the narrowest path.** An ideal PCIe Gen5 x16 path carries about 63 GB/s one way. Eight drives at 7 GB/s each supply 56 GB/s. Twelve can offer 84 GB/s, making the shared PCIe link a potential bottleneck.
 3. **GPUDirect Storage eliminates the CPU bounce buffer** — but the throughput ceiling is still the slower of NVMe or PCIe.
 4. **Safetensors is the only format that enables zero-copy mmap loading** — PyTorch pickle requires deserialization, adding 2–5× latency overhead.
 
@@ -116,35 +116,27 @@ Savings: 4.9 s → 2.5 s = 49% reduction. More importantly, CPU utilization drop
 
 ### 2.3 Model Load Time Math
 
-For a range of model sizes and storage configurations:
+Divide bytes by sustained **one-way** bandwidth. The table models one path streaming all bytes, with ideal rates and no startup costs. [NVLink 5](../L3_Microarchitecture/04_Blackwell_Architecture.md#61-nvlink-5-signaling-and-lane-architecture) gives 900 GB/s per direction under a symmetric split. The peer path assumes already loaded source data. Larger checkpoints need multiple devices or staged transfers.
 
-| Model | Params | FP16 Size | 1× NVMe (7 GB/s) | 8× NVMe GDS (56 GB/s) | NVLink P2P (1.8 TB/s) |
-|---|---|---|---|---|---|
-| Llama-3 8B | 8B | 16 GB | 2.3 s | 0.29 s | 8.9 ms |
-| Llama-3 70B | 70B | 140 GB | 20.0 s | 2.5 s | 78 ms |
-| Llama-4 400B (MoE) | 400B | 800 GB | 114 s | 14.3 s | 444 ms |
-| DeepSeek-V3 671B (MoE) | 671B | 1,342 GB | 192 s | 24.0 s | 746 ms |
-| 1T Dense | 1T | 2,000 GB | 286 s | 35.7 s | 1.11 s |
+| Parameter count | Two-byte weights | 1× NVMe (7 GB/s) | 8× NVMe GDS (56 GB/s) | NVLink peer (900 GB/s) |
+|---|---:|---:|---:|---:|
+| 8B | 16 GB | 2.3 s | 0.29 s | 17.8 ms |
+| 70B | 140 GB | 20.0 s | 2.5 s | 156 ms |
+| 400B | 800 GB | 114 s | 14.3 s | 889 ms |
+| 671B | 1,342 GB | 192 s | 24.0 s | 1.49 s |
+| 1T | 2,000 GB | 286 s | 35.7 s | 2.22 s |
 
-For MoE models, not all parameters need to be loaded for inference — only the active expert parameters. DeepSeek-V3 with 256 routed experts and top-8 activation needs only ~8/256 = 3.1% of expert weights per token. But for training, all expert weights must be in memory.
+For MoE, distinguish the active experts per token from the set of experts the service must be able to reach. With top-8 routing across 256 experts, one token selects 3.125% of them in a layer, but the next token can select eight others. Either keep the complete model distributed across devices or budget for fetching missing experts.
 
 ### 2.4 Sharded Checkpoint Formats
 
 In distributed training, the model is sharded across GPUs. The checkpoint must be saved and loaded in a way that respects the sharding:
 
-**FSDP (Fully Sharded Data Parallel)**: Each rank saves only its local shard. A 1T model with 72 ranks creates 72 files, each ~28 GB (FP16). Loading requires each rank to read only its own file.
+**FSDP.** Suppose the checkpoint stores 2 TB of weights in 72 equal shards and the runtime assigns one to each rank. Each reads 27.78 GB. At 56 GB/s per rank, the ideal time is 0.496 s. To sustain that rate across all ranks, the source needs 72 × 56 = 4,032 GB/s. If they share a single 56 GB/s array, the floor is 2,000 / 56 ≈ 35.7 s instead.
 
-$$T_{FSDP\_load} = \frac{28 \text{ GB}}{56 \text{ GB/s (GDS)}} = 0.50 \text{ s per rank}$$
+**Tensor and pipeline parallelism.** For TP = 8 and PP = 4, there are 32 distinct pairs of rank coordinates. A checkpoint may store these as 32 files or use a different layout. Changing the parallel configuration at restore time can require redistributing tensors.
 
-All ranks load in parallel: total time = 0.50 s.
-
-**Megatron-LM TP/PP sharding**: Tensor-parallel and pipeline-parallel sharding creates one file per combination of (TP rank, PP rank). For TP=8, PP=4: 32 files. Each file is smaller but the loading requires all TP ranks in a pipeline stage to load before the pipeline can start.
-
-**Consolidated checkpoint**: A single file containing the full model (used for distribution and conversion). This requires a "consolidation" step that gathers all shards onto one node. For a 2 TB model:
-
-$$T_{consolidate} = \frac{2 \text{ TB}}{BW_{network}}$$
-
-Over NDR (400 Gb/s = 50 GB/s per link): $2{,}000 / 50 = 40$ s. Over NVLink within an NVL72: $2{,}000 / 1{,}800 = 1.1$ s.
+**Consolidation.** If a writer gathers all 2 TB through a single 400 Gb/s NDR link, the transfer alone takes at least 40 s. Streaming the bytes through one Blackwell NVLink endpoint at 900 GB/s takes at least 2.22 s. The receiving path still needs staging space and an output device with sufficient throughput.
 
 ---
 
@@ -461,7 +453,7 @@ flowchart TB
 
 | Tier | Latency | Bandwidth | Capacity (per node) | Use Case |
 |---|---|---|---|---|
-| GPU HBM | ~1 ns | 12 TB/s | 192 GB | Active token KV, hot prefix |
+| GPU HBM | access-pattern dependent | 12 TB/s assumed | 192 GB assumed | Active token KV, hot prefix |
 | Host DDR5 | ~100 ns | ~200 GB/s | 1–2 TB | Swapped-out KV pages, prefix cache |
 | CXL-attached | ~500 ns | ~63 GB/s | Multi-TB | Extended KV pool, disaggregated |
 | Local NVMe | ~10 μs | ~56 GB/s | 30+ TB | KV checkpoint, cold offload |
@@ -532,7 +524,7 @@ flowchart TD
 | S3 first-byte latency | ~100–200 ms | Cold-start overhead |
 | KV cache per token (70B) | ~4 MB/token | Drives memory tier architecture |
 | HBM ↔ DDR5 swap BW | ~50 GB/s via PCIe | Tier-0 to tier-1 KV offload |
-| NVLink P2P load (1.8 TB/s) | 78 ms for 140 GB | Warm-pool model distribution |
+| Blackwell NVLink P2P load | 156 ms for 140 GB | Ideal one-way transfer at 900 GB/s |
 | Fork overhead for async checkpoint | ~1–2 ms | vs 30–60 s sync checkpoint for 70B |
 | COW memory overhead during ckpt | ~10–20% of model size | Extra pages during checkpoint window |
 | S3 upload for 6 TB checkpoint | ~120 s over 400 Gb/s | Overlapped with training; decoupled from ckpt frequency |

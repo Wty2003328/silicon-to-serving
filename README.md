@@ -8,6 +8,8 @@ Built for engineers who want to understand, implement, and evaluate AI infrastru
 
 This notebook covers the AI-infrastructure half of the original combined project. The digital IC design / hardware half now lives in its own sibling notebook: **Silicon Design Notebook** (RISC-V CPU microarchitecture, RTL/verification, synthesis, physical design, signoff, fabrication).
 
+**New in the [December 2026 review](Index.md#december-2026-research-updates)** · Follow a sparse attention query, check when a cache transfer pays off, or trace an overloaded serving worker. The [six introductory walkthroughs](Index.md#learn-serving-by-walking-through-the-methods) include TurboQuant and DistServe.
+
 ## Getting Started
 
 ```bash
@@ -57,18 +59,18 @@ ai_infra_intro/                       AI infrastructure (silicon → inference s
 
 66 content pages (plus layer indexes) organized in 9 layers following a strict bottom-up dependency chain. Each layer assumes the content of all layers below it. Pages within each folder are numbered in reading order.
 
-| Layer | Pages | Lines | Coverage |
-|-------|-------|-------|----------|
-| L0 — Silicon & Process | 1 | 800 | CMOS scaling, process nodes, wafer economics |
-| L1 — Packaging & Memory | 2 | 1,234 | CoWoS, HBM3/3E/4, chiplets, TSVs |
-| L2 — Digital Design | 4 | 3,116 | FP units, systolic arrays, SRAM, RTL |
-| L3 — Microarchitecture | 10 | 4,872 | GPU hardware/software and memory hierarchy, H100/B200/Rubin, TPU 8t/8i, AMD MI455X, roofline |
-| L4 — Systems & Interconnects | 3 | 1,986 | NVLink, InfiniBand, NVL72, liquid cooling |
-| L5 — Kernels & Programming | 7 | 4,969 | CUDA, tensor-core programming (WGMMA/TMA/warp specialization), Triton, FlashAttention v1–v4, CUTLASS 3.x, ML compilers (torch.compile/XLA/MLIR) |
-| L6 — Algorithms & Models | 7 | 5,441 | Transformers, MLA, MoE, quantization, SSMs |
-| L7 — Training Stack | 6 | 4,671 | 3D parallelism, NCCL, FSDP, GRPO, reasoning models |
-| L8 — Inference & Serving | 15 | 10,418 | vLLM, SGLang, KV cache, disaggregation, agentic serving, GPU multi-tenancy, K8s, prod |
-| Interview Prep | 11 | — | See [interview_prep/](interview_prep) — per-layer Q&A (L0-L8) plus system design, common Q&A, and coding patterns |
+| Layer | Pages | Coverage |
+|-------|-------|----------|
+| L0 — Silicon & Process | 1 | CMOS scaling, process nodes, wafer economics |
+| L1 — Packaging & Memory | 2 | CoWoS, HBM3/3E/4/4E, chiplets, TSVs |
+| L2 — Digital Design | 4 | FP units, systolic arrays, SRAM, RTL |
+| L3 — Microarchitecture | 10 | GPU hardware/software and memory hierarchy, H100/B200/Rubin, TPU 8t/8i, AMD MI455X, roofline |
+| L4 — Systems & Interconnects | 3 | NVLink, InfiniBand, NVL72, liquid cooling |
+| L5 — Kernels & Programming | 7 | CUDA, tensor-core programming (WGMMA/TMA/warp specialization), Triton, FlashAttention v1–v4, CUTLASS and CuTe DSL, ML compilers (torch.compile/XLA/MLIR) |
+| L6 — Algorithms & Models | 7 | Transformers, MLA, MoE, quantization, SSMs |
+| L7 — Training Stack | 6 | 3D parallelism, NCCL, FSDP, GRPO, reasoning models |
+| L8 — Inference & Serving | 15 | vLLM, SGLang, KV cache, disaggregation, agentic serving, GPU multi-tenancy, K8s, prod |
+| Interview Prep | 11 | See [interview_prep/](interview_prep) — per-layer Q&A (L0-L8) plus system design, common Q&A, and coding patterns |
 
 **Topics:** GPU/TPU/ASIC architectures, CUDA/Triton kernels, ML compilers (torch.compile, CUDA Graphs, XLA/GSPMD, MLIR), transformer internals, MoE, quantization (FP8/FP4/MX), distributed training (FSDP/ZeRO/3D parallelism), KV cache, continuous batching, speculative decoding, prefill-decode disaggregation, agentic/tool-calling inference, GPU multi-tenancy (MIG/MPS/DRA), vLLM/SGLang/TRT-LLM internals, Kubernetes orchestration, production serving.
 
@@ -92,7 +94,7 @@ Use the [contribution guide](CONTRIBUTING.md) when adding a paper or changing a 
 
 ## Currency
 
-Reviewed November 29, 2026. The [November research updates](Index.md#november-2026-research-updates) cover Rubin and Helios rack measurements and specifications, Google TPU system variants, DeepSeek and Kimi cache design, Meta collective offload, tier-aware KV scheduling, and agentic serving benchmarks.
+The [December 27, 2026 review](Index.md#december-2026-research-updates) revisits time-sensitive hardware, software and research claims across all nine layers. Dates refer to the sources checked. A preprint, a vendor specification and a released implementation answer different questions. Worked examples use stated assumptions unless a measurement is attributed to a source. The [November reading list](Index.md#november-2026-research-updates) remains available.
 
 ## History
 

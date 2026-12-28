@@ -1,4 +1,4 @@
-# Disaggregated Serving 2025 — Mooncake, Dynamo, and the Future of LLM Serving
+# Disaggregated serving — from placement to autoscaling
 
 > **Layer:** L8. **Prerequisites:** [Prefill_Decode_Disaggregation](05_Prefill_Decode_Disaggregation.md), [KV_Cache](01_KV_Cache.md), [Networking_and_Interconnect](../L4_Systems_and_Interconnects/01_Networking_and_Interconnect.md). **Hands off to:** [Production_Architecture](15_Production_Architecture.md), [Kubernetes_and_Orchestration](13_Kubernetes_and_Orchestration.md).
 
@@ -6,13 +6,11 @@
 
 ## 0. Why This Page Exists
 
-[Prefill_Decode_Disaggregation](05_Prefill_Decode_Disaggregation.md) established the roofline argument: prefill is compute-bound, decode is memory-bound, and mixing them on one pool wastes both resources. That page covered the mechanism — separate GPU pools, KV transfer, pool sizing math. This page covers what happened next: an explosion of systems research and production deployments that took disaggregation from a thesis to the default serving architecture at every major lab.
+[Prefill and decode disaggregation](05_Prefill_Decode_Disaggregation.md) introduced separate pools for two phases with different resource demands. Splitting the phases lets operators choose different batch sizes and hardware. It also introduces a second queue and a KV handoff. When does the saved interference outweigh those costs?
 
-Four research systems defined the design space. Splitwise (Microsoft, ISCA 2024) proved that heterogeneous hardware assignment saves money. DistServe (OSDI 2024) separated the phases and searched for a placement that maximized per-GPU goodput under latency constraints. Sarathi-Serve (OSDI 2024) asked whether chunked prefill could substitute for disaggregation at lower complexity. Mooncake (Moonshot AI, 2024) extended disaggregation across the cluster with a global KV pool, achieving prefix-cache hit rates of 80%+ at fleet scale versus 30--50% per replica.
+Splitwise compares hardware assignments. DistServe searches for placement under latency constraints. Sarathi-Serve keeps the phases together and chunks long prompts. Mooncake tracks which prompt prefixes a cluster can reuse. Start with the decision each method makes, then follow the same request through a deployed system.
 
-By 2025, the ideas landed in production. NVIDIA Dynamo ships disaggregated prefill/decode as a first-class feature with NIXL transport and global KV pooling. Meta's llm-d provides a vendor-neutral open-source counterpart. SGLang and vLLM both support disaggregated modes natively.
-
-This page covers all six systems, the engineering patterns they share, the economics that drive adoption, and the regime where disaggregation wins versus where simpler alternatives suffice.
+**Deployment review, 2026-12-27.** [§4](#4-production-stacks) follows the handoff in NVIDIA Dynamo 1.8.0 and the llm-d 1.1 Kubernetes guide. Use the [prefill scaling example](#how-many-prefill-pods-do-we-need) to predict how many workers a warm cache can save when the prompt lengths stay fixed.
 
 ---
 
@@ -20,19 +18,9 @@ This page covers all six systems, the engineering patterns they share, the econo
 
 ### 1.1 Splitwise — Heterogeneous Hardware for Each Phase
 
-Splitwise (Patel et al., ISCA 2024) observed that prefill and decode have not just different bottlenecks but different hardware optima. Prefill wants maximum FLOPS; decode wants maximum HBM bandwidth. A cost-minimizing deployment can therefore assign different GPU tiers to each phase.
+[Patel et al., Splitwise (ISCA 2024)](https://www.microsoft.com/en-us/research/publication/splitwise-efficient-generative-llm-inference-using-phase-splitting/) ask whether both phases need the same machine. Prompt processing can use substantial compute, while a small decoding batch may leave much of that compute idle. The scheduler can put the two phases on different machines, moving the request's KV before generation. Compare both homogeneous and heterogeneous clusters under a common cost or power budget.
 
-**Key results on Llama-2-70B:**
-
-| Configuration | Throughput (tok/s/GPU) | TTFT SLO < 500 ms | TPOT SLO < 50 ms |
-|---------------|----------------------|-------------------|------------------|
-| Coupled baseline | 210 | 87% | 78% |
-| Disaggregated, homogeneous (A100-80GB both pools) | 320 (+52%) | 99% | 98% |
-| Disaggregated, heterogeneous (A100-80GB prefill, A100-40GB decode) | 380 (+81%) | 99% | 98% |
-
-The heterogeneous configuration uses cheaper A100-40GB GPUs for decode because decode does not require 80 GB of HBM at moderate batch sizes. The savings are not just in hardware cost but in power and rack density.
-
-**Limitation:** Splitwise assumes static pool sizes and does not address dynamic workload shifts where the prefill-to-decode ratio changes over time.
+**Toy placement.** Suppose a prompt machine can process 12 requests/s, a generation machine can sustain 4 requests/s at the target output length and the target is 10 requests/s. One prompt machine and three generation machines have enough standalone capacity. If every request sends 1 GiB over a shared 8 GiB/s link, only eight requests/s can cross. A cheaper decoder leaves this limit unchanged. Change the placement or increase usable bandwidth before adding another decoder.
 
 ### 1.2 DistServe placement for goodput
 
@@ -107,21 +95,15 @@ Hold time to the first token, the 10 ms decode wait and the 20 ms decode steps f
 
 ### 1.3 Sarathi-Serve — Chunked Prefill as an Alternative
 
-Sarathi-Serve (Holmes et al., OSDI 2024) took a different path. Instead of disaggregating, it eliminates interference within a single pool via **chunked prefill**: each scheduling step processes a small chunk of prompt tokens alongside ongoing decode sequences. Long prompts are spread across many steps, preventing any single prefill from monopolizing compute.
+[Agrawal et al., Sarathi-Serve (OSDI 2024)](https://www.usenix.org/conference/osdi24/presentation/agrawal) keep prompt processing and generation on the same workers. A large prefill can monopolize a step. Split the prompt into chunks so active decodes can keep making progress.
 
-**Stall-free scheduling.** Sarathi-Serve's key innovation is the stall-free batch: the number of decode tokens in each step is fixed, and prefill chunks are admitted only in the remaining compute budget. This guarantees that decode TPOT is bounded by the step time of a pure-decode batch, regardless of prompt length.
-
-**Production impact.** Chunked prefill is now the default in vLLM, SGLang, and TensorRT-LLM. The technique is complementary to disaggregation: even in a disaggregated system, the prefill pool uses chunked prefill to batch multiple requests' prompt chunks together.
+**Toy schedule.** Reserve 64 slots for 64 active decodes in a 512-token step. A 1,000-token prompt fits in three successive chunks of 448, 448 and 104 tokens if those decodes stay active. Each stream gets three generation steps during that prefill. The mixed steps can still take longer than pure decode. Tune the token budget against measured inter-token latency.
 
 ### 1.4 Mooncake — Cluster-Scale KV Pool
 
-Mooncake (Qin et al., 2024) extended disaggregation from a per-node or per-rack concern to a cluster-wide architecture. The key innovation is a **global KV pool** — a distributed tier of KV cache blocks stored across the CPU RAM of all nodes in the cluster.
+[Qin et al., Mooncake (2024)](https://arxiv.org/html/2407.00079v1) use CPU memory and storage across the cluster to retain KV blocks. The scheduler, Conductor, takes account of both the cached prefix and the queue at each candidate prefill instance. Messenger handles transfers over RDMA.
 
-**Architecture.** Three tiers: prefill replicas, decode replicas, and a global KV pool. Prefill replicas compute prompt KV and write it to local HBM plus the global pool (CPU RAM tier). Decode replicas pull cached blocks from the pool when starting a new sequence. A distributed hash table (DHT) indexes every KV block by content hash.
-
-**Prefix-cache hit rate.** At cluster scale, the effective cache is the union of all replicas' KV pools. Mooncake reports 80%+ prefix-cache hit rates on chat workloads, versus 30--50% on single-replica caches. The throughput improvement comes primarily from avoiding redundant prefill computation on shared prefixes (system prompts, conversation history, RAG documents).
-
-**Transfer mechanism.** Remote KV blocks are fetched via RDMA from the host node's CPU RAM. For chat workloads where hits are frequent and prompts average 10K tokens, the 10--50 ms fetch is dramatically faster than recomputing the full prefill.
+**Toy dispatch.** A warm worker predicts 15 ms of remaining prompt work after 60 ms in its queue. A colder worker predicts 55 ms of prompt work after a 5 ms wait. Given equal downstream costs, Conductor's time estimate favors the colder worker, 60 ms versus 75 ms. If the warm worker's queue drops to 10 ms, the choice reverses. [Mooncake, Algorithm 1](https://arxiv.org/html/2407.00079v1)
 
 ---
 
@@ -132,7 +114,7 @@ Mooncake (Qin et al., 2024) extended disaggregation from a per-node or per-rack 
 flowchart TB
     subgraph Splitwise["Splitwise (ISCA 2024)"]
         direction TB
-        SP["Prefill<br/>A100-80GB"] -->|"KV transfer"| SD["Decode<br/>A100-40GB"]
+        SP["Prompt machine"] -->|"KV transfer"| SD["Generation machine"]
     end
 
     subgraph DistServe["DistServe (OSDI 2024)"]
@@ -166,54 +148,43 @@ flowchart TB
 | Dimension | Splitwise | DistServe | Sarathi-Serve | Mooncake |
 |-----------|-----------|-----------|---------------|----------|
 | Core insight | Heterogeneous HW per phase | Bandwidth-aware placement under TTFT and TPOT objectives | Chunked prefill avoids stalls | Global KV pool for prefix reuse |
-| Minimum scale | 2 GPU types | 2+ replicas | 1 GPU | Cluster (10+ nodes) |
+| Resource decision | Which hardware for each phase? | How many replicas and where? | How much prefill per step? | Where is reusable state? |
 | KV transfer | Required | Required (intra-node copies or cross-node GPU communication) | None | Required (RDMA to/from pool) |
-| Prefix caching | Per-replica | Per-replica | Per-replica | Cluster-wide DHT |
+| Key constraint | Cost or power budget | Joint TTFT and TPOT attainment | Inter-token latency | Queueing plus remaining prefill work |
 | Hardware specialization | Yes | Optional | No | Optional |
 | Complexity | Moderate | Moderate | Low | High |
-| Throughput gain vs coupled | 52--81% | 2.0–4.6× per-GPU request rate on ShareGPT at 90% attainment (§1.2) | 30--60% | 1.5--2x |
+| Worked comparison | 8 requests/s link limit (§1.1) | 2.0–4.6× per-GPU request rate on ShareGPT at 90% attainment (§1.2) | Three mixed steps (§1.3) | 60 ms vs 75 ms (§1.4) |
 | Best for | Cost-sensitive fleet | SLO-strict production | Small/medium scale | Large chat/agentic fleet |
 
 ---
 
 ## 3. Mooncake Deep Dive
 
-### 3.1 Block Hashing and the Distributed Hash Table
+### 3.1 Block hashing and prefix matching
 
 Each KV block is hashed by a chain that encodes both content and position:
 
 $$h_i = \text{Hash}(h_{i-1},\ \text{token\_ids}[i \cdot B_s : (i+1) \cdot B_s])$$
 
-where $B_s$ is the block size (typically 16 tokens) and $h_{-1} = 0$. The hash is registered in a distributed hash table (DHT) keyed by $h_i$, valued by the physical location (node ID + block address).
+Take a toy block size of two tokens and a common starting value for the chain. The cached prompt `[A,B,C,D]` has two keys. Now process `[A,B,X,Y,C,D]`.
 
-When a new request arrives:
+1. The first block `[A,B]` has the same key. Reuse its two tokens.
+2. The next block `[X,Y]` is a miss. The final `[C,D]` follows a different prefix, so its chained key differs from the cached one.
+3. Compute four tokens. A search using only each block's own tokens could have reused `[C,D]` with the wrong attention history.
 
-1. Tokenize the prompt and compute block hashes greedily from position 0.
-2. Query the DHT for each block hash in sequence.
-3. On first miss, stop. All preceding hits are reusable; the suffix must be prefilled.
-4. During prefill, skip matched blocks. Transfer cached blocks from their host nodes via RDMA.
+[Mooncake, Figure 3 and Algorithm 1](https://arxiv.org/html/2407.00079v1) describe chained keys and comparison against the keys at each prefill instance. Scope the lookup to the correct model and adapter.
 
 ### 3.2 The Bandwidth Tradeoff
 
-Cluster-wide pooling trades local access speed for effective cache size. A local HBM prefix cache delivers at 3+ TB/s bandwidth. A remote fetch from another node's CPU RAM via RDMA delivers at 50--100 GB/s. For a chat workload where hits avoid recomputing thousands of tokens of prefill, the 10--50 ms fetch delay is a net win:
-
-$$\text{Prefill time for } K \text{ tokens} = \frac{2 \cdot N \cdot K}{\eta_p \cdot \pi} \gg \frac{K \cdot c_{\text{token}} \cdot B_s}{\beta_{\text{RDMA}}} = \text{fetch time}$$
-
-For Llama-3-70B at $K = 2000$ tokens, prefill takes ~200 ms. Fetching the same KV from a remote node at 100 GB/s takes $2000 \times 320\text{ KB} / 100\text{ GB/s} \approx 6.4$ ms. The fetch is 30x faster.
+For a matched prefix of `K` tokens, multiply `K` by bytes **per token** once. At 320 KiB/token, 2,000 tokens occupy 655,360,000 bytes. At a sustained 100 GB/s, a serialized fetch takes 6.55 ms before setup. If recomputing those tokens takes 20 ms, retrieval saves time only while the remaining retrieval overhead is below 13.45 ms, assuming equal queues.
 
 ### 3.3 Hit-Rate Economics
 
-| Scale | Effective cache size | Prefix hit rate (chat) | Prefill FLOPs saved |
-|-------|---------------------|----------------------|-------------------|
-| 1 replica | 80 GB HBM | 30--50% | 30--50% of prompt tokens |
-| 4 replicas, shared index | 320 GB HBM | 50--65% | Moderate |
-| 10+ nodes, global CPU pool | 5+ TB CPU RAM | 80%+ | Majority of shared prefixes |
-
-The hit rate improves because system prompts, RAG documents, and conversation history are shared across users. At fleet scale, a small number of hot prefixes account for a large fraction of all prompt tokens. The global pool captures these; per-replica caches cannot.
+Suppose eight of ten requests reuse 2,048 tokens of a 2,448-token prompt and two reuse nothing. The request hit rate is 80%. The fraction of prompt tokens reused is `8 × 2,048 / (10 × 2,448) ≈ 66.9%`. Use the token fraction for [prefill scaling](#how-many-prefill-pods-do-we-need). Attention over a long cached context still costs time, so measure the per-pod rate at the target context lengths.
 
 ### 3.4 Eviction and Consistency
 
-The global pool uses LRU eviction per node. A KV block is evicted only when the host node's CPU RAM is full and the block has zero references from any active sequence. Consistency is eventual: stale blocks (from a model update) are detected by including the model version in the block hash input. A version mismatch forces a cache miss and fresh prefill.
+The [Mooncake paper, Figure 3](https://arxiv.org/html/2407.00079v1) discusses alternatives including LRU and LFU. An index entry may outlive the block. Before consuming a hit, check that its owner can still supply compatible data. On eviction, fall back to a shorter valid prefix or recompute.
 
 ---
 
@@ -221,114 +192,72 @@ The global pool uses LRU eviction per node. A KV block is evicted only when the 
 
 ### 4.1 NVIDIA Dynamo
 
-NVIDIA's flagship multi-node inference fabric, generally available in 2024--2025. Dynamo integrates disaggregated serving with KV transport, prefix caching, and autoscaling.
+The router chooses workers. The engine coordinates the KV handoff. [Dynamo 1.8.0](https://github.com/ai-dynamo/dynamo/releases/tag/v1.8.0) supports a sidecar alongside vLLM, SGLang or TensorRT-LLM, so operators can keep the engine's native launch command. Follow a split deployment from creation to one request.
 
-**Components:**
+1. **Choose the topology.** On Kubernetes, submit a `DynamoGraphDeploymentRequest` (DGDR) with the model, representative traffic, latency targets and hardware limits. The Profiler evaluates configurations and emits a `DynamoGraphDeployment` (DGD) with the worker roles, parallelism and replica counts. Set `autoApply: false` to inspect it first. Operators who already know their topology can supply a DGD directly. The optional Planner adjusts replica counts after startup. [Auto deployment in 1.8.0](https://docs.nvidia.com/dynamo/v1.8.0/kubernetes/auto-deployment)
+2. **Choose workers for the request.** A CPU-resident prefix can save prefill work and still require a copy. Walk through the [GPU and CPU routing example](08_Inference_Frameworks.md#73-what-is-a-prefix-in-cpu-memory-worth) to see when queueing reverses the choice.
+3. **Move the prompt state.** The engine's transfer layer coordinates the handoff. With NIXL, vLLM uses `NixlConnector`, SGLang uses its NIXL backend and TensorRT-LLM uses a cache transceiver. Control messages identify the peer and memory locations. NIXL moves the bytes. Fetching an older prefix from another worker's host memory is a separate operation. [NIXL transfer paths](https://docs.nvidia.com/dynamo/v1.8.0/knowledge-base/modular-components/nixl)
 
-| Component | Role |
-|-----------|------|
-| Frontend / Router | Prefix-aware, multi-tenant, OpenAI-compatible API |
-| Engine backend | TensorRT-LLM or vLLM as per-replica engines |
-| NIXL | KV transfer transport, GPU-to-GPU/CPU/storage |
-| Global KV pool | Optional Mooncake-style tier across node CPU RAM |
-| Disaggregated PD | Native configurable prefill/decode pool sizing |
-| Autoscaling | Hooks into Kubernetes HPA and NIM operators |
+#### Which boundary does an image cross?
 
-Dynamo is NVL72-aware: when prefill and decode instances share an NVL72 rack, it routes KV transfer over the NVLink fabric at 1.8 TB/s aggregate per GPU, eliminating the InfiniBand hop entirely.
+In the [TensorRT-LLM path added in Dynamo 1.8.0](https://github.com/ai-dynamo/dynamo/releases/tag/v1.8.0), a separate encoder can send image embeddings to a combined prefill/decode worker (**E+PD**) or to a dedicated prefill worker (**E/P/D**). In E/P/D the second handoff carries prompt KV to decode. The two messages have different shapes.
 
-#### 4.1.1 Dynamo 1.0 Production Disaggregation (2025)
+Suppose an image becomes 512 embedding vectors of width 4,096 in BF16. That first payload is `512 × 4,096 × 2 = 4,194,304` bytes, or 4 MiB. Suppose the complete prompt including the image positions then produces the 1.25 GiB KV cache from §1.2. The second payload is **320 times as large**. At an effective 25 GB/s, the serialized copies take 0.17 ms and 53.7 ms respectively, before startup or overlap. To test the extra split, hold the encoder fixed and compare E+PD with E/P/D. Record the queue time saved and the exposed part of the second transfer.
 
-Dynamo 1.0, released in 2025, represents the first production-grade disaggregated serving stack with fully automated KV lifecycle management. Three capabilities distinguish it from the initial release:
+### 4.2 llm-d
 
-**KV Block Manager with tiered eviction.** Dynamo 1.0 introduces a four-tier KV eviction hierarchy: GPU HBM (hot, actively serving) → CPU RAM (warm, recent sequences) → local SSD (cold, prefix-cache eligible) → remote KV store (archival, cross-rack reuse). The block manager tracks per-block reference counts and access recency, promoting blocks upward on re-access and evicting downward under memory pressure. Tier promotion latency:
+The [llm-d 1.1 P/D guide](https://llm-d.ai/docs/well-lit-paths/foundations/pd-disaggregation) puts two worker roles in one `DisaggregatedSet` and routes to both through one `InferencePool`. In its NVIDIA GPU example, the router considers cached prefixes and queued prompt tokens for prefill, then active requests for decode. The decoder pulls the resulting KV over NIXL. For what happens before routing, see [how llm-d bounds queued requests and bytes](08_Inference_Frameworks.md#82-bound-the-queue-by-count-and-bytes).
 
-| Tier transition | Latency | Bandwidth | Use case |
-|----------------|---------|-----------|----------|
-| GPU → CPU | ~1 ms | 12--32 GB/s (PCIe Gen5) | Decode eviction on HBM pressure |
-| CPU → SSD | ~5 ms | 7--14 GB/s (NVMe) | Long-prefix archival |
-| SSD → CPU → GPU | ~10--20 ms | 7--14 GB/s | Prefix-cache hit on re-access |
-| Remote store → CPU → GPU | ~50--100 ms | 50--100 GB/s (RDMA) | Cross-rack prefix reuse |
+#### How many prefill pods do we need?
 
-The block manager is transparent to the inference engine: vLLM or TensorRT-LLM sees a flat KV address space, and the block manager handles tier placement behind PagedAttention's block table.
+A raw prompt counter charges every cached position as if the pod had to compute it. A counter of completed work alone flattens when the pods saturate. The experimental [llm-d 1.1 autoscaling guide](https://llm-d.ai/docs/operations/autoscaling/uncached-concurrency) combines router arrivals with the computed share of finished prompts. Kubernetes Event-driven Autoscaling (KEDA) uses a separate scaling rule for each role.
 
-**K8s-native service discovery.** Dynamo 1.0 replaces static configuration files with Kubernetes-native service discovery. Prefill and decode pools register as K8s Services with custom endpoints. The Dynamo router queries the Kubernetes API to discover available instances, their health, and their KV cache occupancy. Pool resizing is automatic: the router detects when new prefill or decode replicas join and begins routing traffic immediately.
+1. Count all prompt tokens per second routed to prefill over the last minute (`offered`). Use the engine's tokenizer at the router or calibrate its estimate.
+2. For the same prefill pool, take five-minute rates of prompt tokens computed locally (`comp`) and all prompt tokens in finished prefills (`done`). Divide `comp` by `done` to estimate the locally computed fraction. Prefix hits and KV received from peers count only in the denominator.
+3. Estimate incoming work as `offered × comp / done`. If `done` is zero, use `offered` until a sample exists. Take the larger of the estimate and `comp` so a lagging router metric cannot erase work the pods are already doing.
+4. Divide by the sustainable computed-token rate per pod, with headroom below the point where the latency objective fails. Round up. This gives a target before replica bounds, scaling tolerance and stabilization.
 
-**Zero-config DGDR mode.** Disaggregated GPU-Disaggregated Routing (DGDR) mode provides one-command disaggregated deployment. A single YAML manifest specifies model name, SLO targets, and GPU pool constraints. Dynamo 1.0 automatically determines optimal P:D ratios, selects transport (NVLink for intra-rack, IB for inter-rack), configures NIXL endpoints, and begins serving. This eliminates the manual pool-sizing and topology configuration that made earlier disaggregated deployments error-prone.
+**Toy replay.** Send 10 requests/s with 4,000 prompt tokens each. Both traces offer 40,000 tokens/s. Assume a calibrated target of 8,000 computed tokens/s per pod and representative completions. Every rate in the table is in tokens/s.
 
-#### 4.1.2 Multimodal Encode/Prefill/Decode (E/P/D)
+| Trace | Offered | Done | Computed | Estimated incoming work | Prefill target |
+|---|---:|---:|---:|---:|---:|
+| Little reuse | 40,000 | 30,000 | 24,000 | 40,000 × 0.8 = 32,000 | 4 pods |
+| Warm prefixes | 40,000 | 40,000 | 8,000 | 40,000 × 0.2 = 8,000 | 1 pod |
 
-Dynamo 1.0 introduces a three-way disaggregation split for multimodal models: **Encode** (visual token processing), **Prefill** (text token processing + cross-attention), and **Decode** (autoregressive generation). This addresses the observation that visual encoding is fundamentally different from both text prefill and decode:
+Raw prompt length predicts five pods in both cases. Counting only the locally computed rate in the first row gives `24,000 / 8,000 = 3`, leaving the queue to grow. In the second row, four pods' worth of prompt tokens arrive as reusable state. Decode can still be busy generating long answers. Its rule uses running and waiting requests with additional checks on output demand, KV occupancy and inter-token latency.
 
-- **Encode pool** runs vision transformers (ViT, SigLIP) which are compute-heavy with large activation footprints but produce relatively few output tokens. These workloads benefit from high-FLOPS GPUs (B200, B300).
-- **Prefill pool** handles text token embedding and the multimodal cross-attention fusion. Standard prefill optimization (chunked prefill, large batch sizes) applies.
-- **Decode pool** generates output tokens autoregressively. Memory-bandwidth-bound, same as text-only decode.
-
-The E/P/D split yields approximately 30% faster TTFT on image-heavy workloads (document understanding, video analysis) because the encode pool can process visual tokens in parallel with text prefill rather than serially. KV transfer occurs in two stages: encode → prefill (visual KV) and prefill → decode (fused KV).
-
-| Split | Pools | TTFT improvement (image) | Complexity | Best for |
-|-------|-------|--------------------------|------------|----------|
-| Coupled | 1 | Baseline | Low | Text-only |
-| P/D | 2 | 15--25% | Moderate | Text + light multimodal |
-| E/P/D | 3 | 30%+ | High | Heavy multimodal, video, document AI |
-
-### 4.2 llm-d (Meta)
-
-Meta's open-source disaggregated serving stack. Conceptually similar to Dynamo but vendor-agnostic:
-
-- vLLM-based engines for both prefill and decode pools.
-- Distributed KV pool with locality-aware routing.
-- Kubernetes-native deployment via custom controllers.
-- Open-sourced in 2024; production-hardened at Meta scale.
-
-llm-d targets deployments that want disaggregation without NVIDIA-specific transport. It uses NCCL for intra-node transfer and NCCL-over-IB or Gloo for inter-node.
+**Check the boundary.** Flush the cache after the warm replay. On a fresh start with no completed sample, the fallback asks for five pods before bounds. If a five-minute sample still reflects the old cache, the estimate can lag the change. Track the prefill queue and TTFT during the transition. The guide calibrated its target using DeepSeek-V2-Lite on one H100 per pod. Remeasure the per-pod rate for a different model or mix.
 
 ### 4.3 SGLang Disaggregated Mode
 
-SGLang has built-in disaggregated prefill/decode since v0.4. Combined with RadixAttention (token-level prefix sharing via radix tree), SGLang is particularly effective for chat and agentic workloads with high prefix reuse. The radix tree serves as both the prefix cache index and the routing hint.
-
-**SGLang Decode Radix Cache (2025).** SGLang introduced a radix-tree data structure optimized specifically for the decode side of PD disaggregation. In a disaggregated deployment, the decode pool receives KV blocks from prefill instances and must index them for prefix reuse across incoming sequences. The decode radix cache provides O(k) lookup for k-token prefixes, compared to O(k * B_s) for linear scanning in the standard block manager. On chat workloads with high system-prompt reuse, this reduces decode-side prefix hit lookup time by 5--10x and enables more efficient KV cache compaction when blocks are shared across multiple active sequences.
+The [llm-d 1.1 NVIDIA GPU recipe](https://llm-d.ai/docs/well-lit-paths/foundations/pd-disaggregation) starts distinct SGLang workers with `--disaggregation-mode prefill` or `--disaggregation-mode decode` and `--disaggregation-transfer-backend nixl`. In this recipe, the decode worker has no local prefill path. Even a request with a short unmatched suffix needs a prefill destination. A useful test is to drain prefill while leaving decode healthy and check that admission reflects the missing role.
 
 ### 4.4 vLLM V1 Disaggregated Mode
 
-vLLM V1 integrates with NIXL for KV transfer. Supports disaggregated prefill/decode with configurable pool sizes and prefix-aware routing. Production-ready in 2025.
-
-**vLLM bi-directional KV transfers.** Both vLLM and SGLang now support bidirectional KV movement in disaggregated mode. Previously, KV flow was unidirectional: prefill → decode. Bidirectional support enables decode instances to push KV blocks back to the prefill pool (or a shared store) when a sequence is paused (e.g., tool-calling, multi-turn conversations with long idle periods). This allows decode GPUs to free HBM for new sequences without losing the KV state, which is resumed by a later prefill or decode instance. The bidirectional path uses the same NIXL or NCCL transport as the forward path.
-
-**MooncakeStoreConnector.** vLLM integrates with Mooncake's distributed KV store via a new MooncakeStoreConnector plugin. When enabled, vLLM's KV block manager offloads cold blocks to Mooncake's tiered store (CPU RAM → local SSD → remote nodes) instead of simply evicting them. This provides Mooncake-style cluster-wide prefix caching to any vLLM deployment without requiring Dynamo. The connector is transport-agnostic: it uses RDMA when available, falling back to TCP for development. Prefix-cache hit rates on chat workloads match Mooncake's reported 80%+ when deployed across 10+ nodes.
-
-**NIXL connector.** vLLM now includes a native NIXL transport connector for disaggregated serving data movement. NIXL (NVIDIA Inference Xfer Library) abstracts the physical transport layer, selecting between NVLink P2P, NVL72 fabric, InfiniBand, and TCP at runtime based on the source and destination topology. The connector handles tensor-parallelism layout translation (resharding between pools with different TP degrees) and layer-pipelined transfer. This replaces the previous ad-hoc NCCL-based KV transfer path with a production-grade, topology-aware transport that does not require manual configuration.
+The same guide uses unconditional splitting for vLLM, though a prefix-based policy can choose to keep a request local. For a split request, check the KV layout on both sides. In [vLLM's mixed-precision change](https://github.com/vllm-project/vllm/pull/69031), `nvfp4` and `nvfp4_swa_fp8` share a top-level dtype. They disagree on sliding-window layers. The NIXL handshake checks that distinction before a peer interprets pages in the wrong format. See [the v0.36.0 layer-by-layer example](09_vLLM_Internals.md#57-precision-by-layer-type-in-v0360).
 
 ### 4.5 Production Stack Comparison
 
-| Feature | NVIDIA Dynamo | llm-d | SGLang | vLLM V1 |
-|---------|--------------|-------|--------|---------|
-| Engine | TRT-LLM / vLLM | vLLM | Custom | Custom |
-| KV transport | NIXL | NCCL / Gloo | Custom | NIXL + MooncakeStoreConnector |
-| Global KV pool | Yes (tiered eviction) | Yes | RadixAttention + decode radix cache | Per-replica APC + Mooncake offload |
-| Heterogeneous pools | Yes (incl. E/P/D) | Yes | Yes | Yes |
-| Bidirectional KV | Yes | Yes | Yes | Yes (2025) |
-| K8s integration | NIM operator + Grove + Gateway | Custom controller + CNCF | Manual | Manual |
-| Vendor lock-in | NVIDIA transport | None | None | NIXL optional |
-| Best for | NVIDIA fleet | Multi-vendor fleet | Chat/agentic | General-purpose |
+| Decision | What to inspect | Test |
+|---|---|---|
+| Which roles run? | Dynamo's generated DGD or the llm-d guide's `DisaggregatedSet` | Count prefill and decode replicas and GPUs per replica separately |
+| Which worker gets a request? | Router scores, prefix residency and queue depth | Repeat a prefix, then load its owner and watch the routing decision |
+| Can these peers exchange KV? | Engine, connector, layout and transport | Check the peer handshake and compare decoded output with a local run |
+| Which pool needs capacity? | Computed prompt tokens, decode concurrency and latency | Hold request lengths steady and vary prefix reuse |
 
 ### 4.6 Attention-FFN Disaggregation (AFD)
 
-Attention-FFN Disaggregation (AFD) partitions individual layers across resources. NVIDIA describes one implementation on Rubin GPUs and Groq 3 LPX. Instead of separating by inference phase, AFD separates **within the decode stage itself**, splitting each transformer layer into two operations serviced by different hardware:
+Attention-FFN disaggregation (AFD) partitions a transformer layer across devices. NVIDIA describes a mapping onto Rubin GPUs and Groq 3 LPX. In a simplified dense decoder with long contexts, attention reads many cached keys and values, while the feed-forward network can spend much of its time on matrix multiplications when the batch is large enough.
 
-- **Attention half:** Multi-head attention + KV lookup. Memory-bandwidth-bound (reads KV cache, writes attention output). Served on GPUs with high HBM bandwidth (H200, B200).
-- **FFN half:** Feed-forward network (two large GEMMs). Compute-bound. Served on LPUs (Language Processing Units, from Groq) or high-FLOPS GPUs.
+Splitting the two operations can exploit a difference in hardware requirements. It also puts a round trip inside every layer of every generated token.
 
-The split exploits a fundamental asymmetry in transformer inference: attention reads vastly more data (the full KV cache) than it computes, while the FFN does the opposite (dense matrix multiplies on compact inputs). By assigning each half to hardware optimized for its bottleneck, AFD achieves higher per-token throughput than any single-device decode path.
-
-**Architecture.** Within each decode step:
+**Follow one token through a layer.**
 
 1. Attention instance reads KV cache and computes attention output. Sends activation to FFN instance.
 2. FFN instance computes feed-forward output. Sends residual back to attention instance for the next layer.
 3. Repeats for all $L$ layers.
 
-The inter-device activation transfer per layer is small ($d_{\text{model}} \times 2$ bytes for BF16): 8 KB for a 4096-dim model, 32 KB for 16384-dim. On PCIe Gen5 this takes < 1 microsecond, fully hidden by the compute time of each half.
-
-**When AFD wins.** AFD is most impactful for dense large models (70B+, especially 405B+) at long context lengths where KV cache reads dominate decode time. For small models or short contexts, the scheduling overhead and inter-device latency negate the benefit. Production deployments in 2025--2026 use AFD selectively for the largest model tiers.
+With BF16, a width-4,096 vector is 8 KiB. Moving one vector each way for 80 layers costs `2 × 8 KiB × 80 = 1.25 MiB` per token in this simplified example. If each one-way message introduces 2 µs of exposed startup, 160 messages cost 320 µs before payload time. Compare that sum with the compute saved by moving the FFN. Batching and overlap change the exposed cost. [NVIDIA's attention and FFN mapping](https://developer.nvidia.com/blog/inside-nvidia-groq-3-lpx-the-low-latency-inference-accelerator-for-the-nvidia-vera-rubin-platform/)
 
 ### 4.7 Quantized KV handoff between prefill and decode
 
@@ -344,16 +273,15 @@ Hold prompts, output budgets and the placement fixed on a replay. Verify quality
 
 ### 5.1 KV Transfer Transport Selection
 
-| Transport | Bandwidth | Scope | When used |
-|-----------|-----------|-------|-----------|
-| NVLink P2P | 900 GB/s | Intra-node | P and D on same server |
-| NVL72 fabric | 1.8 TB/s aggregate per GPU | Intra-rack | P and D in same NVL72 |
-| InfiniBand XDR | 100 GB/s per port | Inter-node | Modern clusters |
-| InfiniBand NDR | 50 GB/s per port | Inter-node | Prior-gen clusters |
-| RoCE v2 (Ethernet) | 50--100 GB/s | Inter-node | Spectrum-X clusters |
-| TCP (fallback) | 5--12 GB/s | Anywhere | Development only |
+For the 1.25 GiB payload in §1.2, divide 1,342,177,280 bytes by the effective one-way payload rate. Treat these as alternative measured-rate assumptions for one handoff.
 
-NIXL selects the optimal transport at runtime based on source/destination topology. Verify correct selection via `NCCL_DEBUG=INFO` logs; a fallback to TCP indicates a misconfigured fabric.
+| Assumed rate | Serialized transfer |
+|---:|---:|
+| 100 GB/s | 13.4 ms |
+| 50 GB/s | 26.8 ms |
+| 10 GB/s | 134.2 ms |
+
+With Dynamo's default NIXL backend, inspect the **UCX** transport. GPU IPC within a pod, RDMA across nodes and TCP fallback can all carry the same request. Even on an NVLink rack, cross-node access depends on fabric configuration, compatible allocations and enabled transports. Compare observed transfer bytes and duration under load against the table. [Dynamo 1.8.0 transports and backends](https://docs.nvidia.com/dynamo/v1.8.0/knowledge-base/modular-components/nixl/transports-and-backends)
 
 ### 5.2 Layer-Pipelined Transfer
 
@@ -382,56 +310,45 @@ gantt
     Decode forward pass       :d0, 42, 47
 ```
 
-Each layer's KV is transferred as soon as its prefill completes. Transfer of layer $l$ is hidden behind prefill compute of layer $l+1$. The visible transfer latency is:
+Assume the decoder waits for all layers as drawn, with equal per-layer compute time `p`, equal per-layer transfer time `x` and one serial transfer channel. The first copy starts at `p`. Each additional layer costs the slower of compute and copy. The final copy still needs to finish.
 
-$$t_{\text{visible}} = \max\!\left(0,\; \frac{\text{KV}_{\text{bytes}} / L}{\beta_{\text{fabric}}} - \frac{t_{\text{prefill}}}{L}\right)$$
+- Last copy finishes at `p + (L − 1) × max(p, x) + x`.
+- Subtract `L × p` of prefill. The exposed tail is `x + (L − 1) × max(0, x − p)`.
 
-On NVLink where per-layer transfer ($\sim 0.5$ ms) is much faster than per-layer prefill ($\sim 5$ ms), visible latency is zero. Even on InfiniBand NDR, transfer is hidden for prompts longer than ~256 tokens on a 70B model.
+With four layers, `p = 10 ms` and `x = 2 ms`, the last copy ends at 42 ms. Six of eight copy milliseconds overlap. If `x` grows to 12 ms, copies finish at 22, 34, 46 and 58 ms. The exposed tail rises to 18 ms.
 
 ### 5.3 Tensor-Parallelism Layout Translation
 
-When prefill uses $\text{TP}_p$ and decode uses $\text{TP}_d \neq \text{TP}_p$, the KV is sharded differently across GPUs. A **manifest** maps (layer, head) from source shard layout to destination shard layout. The transfer kernel performs scatter-gather based on this manifest without staging through a full all-gather.
+Suppose eight KV heads are evenly sharded without replication. Prefill at TP=4 stores heads (0,1), (2,3), (4,5) and (6,7) on ranks 0 through 3. Decode at TP=2 needs (0–3) on rank 0 and (4–7) on rank 1. Send the first two shards to the first decoder rank and the other two to the second.
 
-Production systems (Dynamo, llm-d) build the manifest once when pool topology changes and reuse it for all transfers. The manifest is small: $L \times H_{kv}$ entries, a few KB.
+This is a model of the required mapping. Check whether the connector handles the actual TP pair, head replication, page layout and precision. A matching total byte count can hide heads arriving in the wrong order.
 
 ### 5.4 Locality-Aware Routing
 
-The frontend router maintains a prefix-cache index across all prefill replicas:
-
-1. Hash the incoming prompt's prefix blocks.
-2. Query the index for each hash — which replicas hold these blocks?
-3. Score each candidate replica by: (prefix hit count) $\times w_{\text{locality}}$ + (available capacity) $\times w_{\text{load}}$.
-4. Route to the highest-scoring replica.
-
-Data structures for the index: radix tree (SGLang), Bloom filter with per-replica bitmaps (vLLM APC), or DHT (Mooncake). The index refreshes as caches evolve; stale entries cause unnecessary misses but never correctness errors.
+A router can estimate each candidate's queue delay, time to restore reusable state and work on unmatched tokens. Verify prefix residency with the owner before consuming a block. [Mooncake's scheduling example](#14-mooncake--cluster-scale-kv-pool) shows a queue reversing a cache preference. [Dynamo's routing example](08_Inference_Frameworks.md#73-what-is-a-prefix-in-cpu-memory-worth) adds the difference between a GPU hit and a host-memory hit.
 
 ### 5.5 Failure Modes and Recovery
 
 | Failure | Impact | Recovery |
 |---------|--------|----------|
-| Prefill replica fails mid-prefill | No output tokens produced; client retries transparently | Route to different replica; prefix cache warm-up on new replica |
-| Decode replica fails mid-stream | Active sequences lose KV; client sees truncated response | Client retries; re-prefill on new replica. Buddy replication doubles cost, rarely justified |
-| Network partition between pools | In-flight transfers lost; new admissions paused | Drain each side independently; re-admit after partition heals |
-| Global KV pool node fails | Blocks on that node become unavailable | Hit rate drops; requests fall back to full prefill; DHT removes stale entries |
+| Prefill worker fails before any output | The prompt may need recomputation | Retry on another worker if the deadline permits |
+| Decode worker fails mid-stream | The client sees a truncated response | Restart on another worker according to the client's retry policy |
+| Network partition between pools | In-flight transfers may time out | Stop assigning work to unreachable pairs and reclaim abandoned pages |
+| Cache node fails | Blocks on that node become unavailable | Invalidate stale entries and recompute missing blocks |
 
-Most production systems accept a small failure-rate budget ($< 0.1\%$ of requests) rather than pay for KV replication. The cost of a re-prefill is amortized across the thousands of successful requests between failures.
+During a fault injection, record retries, incomplete streams and time to recover capacity. A retry after partial output requires a client policy for the already delivered tokens.
 
 ---
 
 ## 6. Pool Sizing and the Reasoning Shift
 
-> The pool-sizing formulas ($N_p$ from prefill FLOPs, $N_d$ from decode bytes) and the worked chat (113 prefill GPUs, $\bar{Q}_d = 140.7$ GB, 28:1) and reasoning (1:3) examples live in [Prefill_Decode_Disaggregation](05_Prefill_Decode_Disaggregation.md) §5 — the derivation applies unchanged here. The takeaway: $N_p/N_d$ varies by over 80x between workload types, so disaggregation lets each pool scale independently.
+Start with [pool sizing](05_Prefill_Decode_Disaggregation.md#5-pool-sizing-math), then replay traffic at the latency target. Count locally computed prompt tokens separately from output tokens. A change in cache reuse affects how much prefill the cluster needs even at a constant request rate. [§4.2](#how-many-prefill-pods-do-we-need) gives an example.
 
 ### 6.1 The Reasoning Workload Shift
 
-In 2023--2024, standard chat models had $S_p \approx 1000$, $S_d \approx 200$. Prefill dominated; typical $N_p : N_d$ ratios were 5:1 to 30:1. Reasoning models (OpenAI o1/o3, DeepSeek-R1) changed this fundamentally:
+Suppose a service receives two requests per second. Each streams at 40 tokens/s after the first token. Ignoring startup, 200 output tokens occupy a slot for about five seconds. At steady state that gives ten active streams on average. Raising output length to 8,000 tokens at the same speed raises the residence time to 200 seconds and the mean to 400 streams.
 
-- Output lengths explode to $S_d = 10{,}000$--$100{,}000$+ tokens due to latent chain-of-thought.
-- The decode phase now dominates cluster time. A single request occupies a decode slot for minutes.
-- $N_p : N_d$ ratios flip to 1:10 to 1:20 in 2026 deployments.
-- The KV transfer cost is amortized over tens of thousands of decode steps, becoming negligible.
-- FP4 KV quantization reduces the transfer payload by 4x, further trivializing the network hop.
-- This is the regime where H200 (4.8 TB/s HBM BW) or B200 (8.0 TB/s) justifies the premium for decode GPUs.
+The prompt crosses the network once in both cases. Its handoff can still delay the next token. Meanwhile the decode pool needs enough memory for more concurrent streams and longer contexts. Remeasure the achievable batch size and inter-token latency before sizing the pool.
 
 ---
 
@@ -439,50 +356,28 @@ In 2023--2024, standard chat models had $S_p \approx 1000$, $S_d \approx 200$. P
 
 ### 7.1 Cost-per-Token Model
 
-For a coupled system, the cost per token is dominated by the underutilized resource:
-
-$$C_{\text{coupled}} = \frac{N_{\text{total}} \cdot P_{\text{GPU}}}{\text{throughput}_{\text{coupled}}}$$
-
-where $N_{\text{total}}$ is sized for peak demand of both phases and $P_{\text{GPU}}$ is the GPU price per hour.
-
-For a disaggregated system:
-
-$$C_{\text{disagg}} = \frac{N_p \cdot P_{\text{prefill\_GPU}} + N_d \cdot P_{\text{decode\_GPU}}}{\text{throughput}_{\text{disagg}}}$$
-
-The disaggregated system saves in three ways:
-
-1. **Right-sized pools:** no wasted capacity on the non-bottleneck phase.
-2. **Heterogeneous hardware:** assign cheaper GPUs to decode (or more expensive, higher-bandwidth GPUs depending on the ratio).
-3. **Higher per-GPU utilization:** each GPU operates near its roofline optimum (80--95% vs 50--65% in coupled mode).
+Use the same units for price and output. For each configuration, replay identical arrivals and count the output tokens from requests meeting **both** latency objectives. Divide the hourly cost of all provisioned workers by these tokens per hour. Track request attainment alongside cost so a configuration cannot win by dropping hard requests.
 
 ### 7.2 Break-Even Analysis
 
-| Fleet size | Coupled cost/token (relative) | Disaggregated cost/token (relative) | Winner |
-|------------|------------------------------|------------------------------------|--------|
-| 2 GPUs | 1.0 | 1.3 (routing overhead dominates) | Coupled |
-| 8 GPUs | 1.0 | 0.85 | Disaggregated |
-| 32 GPUs | 1.0 | 0.70 | Disaggregated |
-| 128 GPUs | 1.0 | 0.55 | Disaggregated |
-| 128 GPUs + global KV pool | 1.0 | 0.45 | Disaggregated + Mooncake |
-
-Below ~8 GPUs, the operational overhead (routing, monitoring, pool management) exceeds the utilization gain. Above ~32 GPUs, the benefit is unambiguous.
+Suppose a coupled pool costs US\$24/hour and delivers 12 million qualifying tokens/hour, or US\$2 per million. A split pool costs US\$30/hour. To tie, it needs `30 / 2 = 15` million qualifying tokens/hour at the same attainment target. At 16 million it costs US\$1.875 per million. At 14 million it costs about US\$2.14. A slower handoff can reverse the decision without changing the number of GPUs.
 
 ### 7.3 Hardware Assignment Decision
 
 ```mermaid
 %%{init: {"flowchart": {"defaultRenderer": "elk", "nodeSpacing": 60, "rankSpacing": 60, "htmlLabels": false}}}%%
 flowchart TD
-    START["What is the P:D GPU ratio?"]:::q
-    START -->|"P >> D<br/>(chat, RAG)"| CHAT["Use B200 for prefill<br/>(high FLOPS), H100 for decode"]:::ans
-    START -->|"P << D<br/>(reasoning)"| REASON["Use H100 for prefill<br/>(moderate FLOPS), H200 for decode<br/>(high BW)"]:::ans
-    START -->|"P ~ D<br/>(balanced)"| BALANCED["Use same GPU type<br/>for both pools"]:::ans
+    START["Which metric misses its target?"]:::q
+    START -->|"Prefill queue"| CHAT["Test prompt throughput and cache reuse"]:::ans
+    START -->|"Decode latency"| REASON["Test batch size and memory bandwidth"]:::ans
+    START -->|"First decode gap"| BALANCED["Measure placement and KV transfer"]:::ans
 
-    CHAT --> CHECK["Fleet > 8 GPUs?"]
+    CHAT --> CHECK["Does a split pass both latency targets<br/>at lower cost per qualifying token?"]
     REASON --> CHECK
     BALANCED --> CHECK
 
-    CHECK -->|"Yes"| DISAGG["Disaggregate with<br/>independent autoscaling"]:::ans
-    CHECK -->|"No"| COUPLED["Coupled pool with<br/>chunked prefill"]:::ans
+    CHECK -->|"Yes"| DISAGG["Split and monitor each pool"]:::ans
+    CHECK -->|"No"| COUPLED["Retune the coupled baseline"]:::ans
 
     classDef q fill:#fde68a,stroke:#b45309,color:#000
     classDef ans fill:#bbf7d0,stroke:#15803d,color:#000
@@ -494,11 +389,11 @@ flowchart TD
 
 ### 8.1 Per-Tenant Pool Isolation
 
-In a multi-tenant SaaS deployment, segregate prefill/decode pools per tenant for isolation. This eliminates noisy-neighbor effects but is expensive: each tenant requires a minimum viable deployment (at least 1 prefill instance + 1 decode instance). Cost-effective only for premium tenants with guaranteed SLAs.
+Dedicated pools isolate each tenant's queues but require at least one prefill and one decode instance per tenant. Check for contention on shared links and storage even when the GPU allocation is exclusive.
 
 ### 8.2 Shared Pools with Priority
 
-More common in practice. Shared pools with priority queues: high-priority tenants preempt; low-priority tenants tolerate longer queues. Per-tenant KV-cache quotas prevent runaway sequences from starving others. This is the approach used by Dynamo and llm-d.
+In a shared pool, a large prompt can consume queue memory while a long completion holds a decode slot. Set separate admission and concurrency budgets. The [llm-d queue example](08_Inference_Frameworks.md#82-bound-the-queue-by-count-and-bytes) shows why a request count alone can miss memory pressure.
 
 ### 8.3 Multi-Model Hosting
 
@@ -512,27 +407,20 @@ Routing decisions cascade: select model $\to$ select prefill replica with best p
 
 ### 8.4 LoRA in Disaggregated Mode
 
-Per-LoRA traffic can have its own decode pool to avoid adapter-loading thrashing. Alternatively, a shared pool with hot-LoRA replication across decode instances. SGLang and vLLM both support multi-LoRA in disaggregated mode. The key constraint: LoRA weights must be available on both the prefill replica (for the prompt) and the decode replica (for generation).
+Both workers need the same base model and adapter version. Verify support for the specific engine and connector pair before enabling multi-LoRA. Send the same prompt with two adapters and compare each result with a local run. Include the adapter identity in any cache lookup whose result depends on those weights.
 
 ---
 
 ## 9. SLO Accounting with Disaggregation
 
-> The TTFT decomposition ($t_{\text{queue}} + t_{\text{prefill}} + t_{\text{transfer}} + t_{\text{first\_decode}}$) and the layer-pipelined transfer-hiding math — showing $t_{\text{transfer}} = 0$ on both NVLink and IB NDR for realistic prompt lengths — are derived in [Prefill_Decode_Disaggregation](05_Prefill_Decode_Disaggregation.md) §11.
+Where is the first token emitted? Follow the timestamps before assigning the transfer cost. Use the four-layer example in §5.2 with its 2 ms exposed transfer, a 50 ms queue and a 5 ms decode step.
 
-TPOT is determined purely by the decode pool: $t_d = \bar{Q}_d / (\eta_d \cdot \beta_{\text{HBM}})$. There is no interference from prefill bursts.
+| Toy timeline | First token | Next token | First gap |
+|---|---:|---:|---:|
+| Prefill worker streams the first token | 50 + 40 = 90 ms | 90 + 2 + 5 = 97 ms | 7 ms |
+| Decoder emits the first token after a step | 50 + 40 + 2 + 5 = 97 ms | 97 + 5 = 102 ms | 5 ms |
 
-**SLO budget example** (TTFT < 500 ms):
-
-| Component | Time |
-|-----------|------|
-| Queue + admission | 50 ms |
-| Prefill (S=2K, 70B) | 200 ms |
-| KV transfer (NVL72) | 0 ms (hidden) |
-| First decode step | 5 ms |
-| **Total TTFT** | **255 ms** |
-
-254 ms of headroom. Even if the transfer is not fully hidden (e.g., IB at 25 ms), the budget is met at 280 ms.
+Assume no additional queue or streaming delay. The transfer lands in the first gap in one protocol and TTFT in the other. Measure the first gap separately, since averaging it across thousands of later tokens can hide a slow handoff. [DistServe timing example](#12-distserve-placement-for-goodput)
 
 ---
 
@@ -541,62 +429,31 @@ TPOT is determined purely by the decode pool: $t_d = \bar{Q}_d / (\eta_d \cdot \
 ```mermaid
 %%{init: {"flowchart": {"defaultRenderer": "elk", "nodeSpacing": 60, "rankSpacing": 60, "htmlLabels": false}}}%%
 flowchart TD
-    A["Long-output reasoning workload<br/>S_d = 50K tokens"] --> B["Decode phase dominates<br/>cluster time"]
-    B --> C["Decode pool GPU count<br/>10--20x prefill pool"]
-    C --> D["KV transfer cost<br/>amortized over 50K steps"]
-    D --> E["Transfer overhead<br/>becomes negligible"]
-    E --> F["Disaggregation win<br/>approaches 100%<br/>of theoretical maximum"]
-
-    G["Chat workload with<br/>shared system prompts"] --> H["Prefix reuse is high"]
-    H --> I["Global KV pool captures<br/>80%+ of prompt tokens"]
-    I --> J["Prefill FLOPs reduced<br/>by 80%+"]
-    J --> F
-
-    K["Small fleet<br/>(< 8 GPUs)"] --> L["Routing + transfer overhead<br/>exceeds utilization gain"]
-    L --> M["Chunked prefill on<br/>coupled pool is better"]
-
-    style F fill:#bbf7d0,stroke:#15803d,color:#000
-    style M fill:#fca5a5,stroke:#991b1b,color:#000
+    A["More repeated prefixes"] --> B["Fewer prompt tokens computed locally"]
+    B --> C["Recalculate prefill replicas"]
+    D["Longer outputs at fixed arrival rate"] --> E["More live decode requests"]
+    E --> F["Check KV capacity and token gaps"]
+    G["Change worker placement"] --> H["Remeasure transfer and first gap"]
+    C --> I["Replay against the coupled baseline"]
+    F --> I
+    H --> I
+    I --> J["Compare joint attainment and cost"]
 ```
 
 ---
 
-## 11. Numbers to Memorize
+## 11. Numbers to check
 
-| # | Quantity | Value | Context |
-|---|----------|-------|---------|
-| 1 | Mooncake prefix-cache hit rate (cluster) | 80%+ | Chat workloads, vs 30--50% per replica |
-| 2 | DistServe, ShareGPT at 90% joint attainment | 2.0–4.6× per-GPU request rate | FP16 OPT models versus the paper's vLLM baseline (§1.2) |
-| 3 | Splitwise throughput gain (heterogeneous) | 81% | A100-80GB prefill, A100-40GB decode |
-| 4 | Sarathi-Serve throughput gain | 30--60% | Single pool, no disaggregation |
-| 5 | Chat workload P:D GPU ratio | 28:1 | $S_p=2000$, $S_d=300$, 70B model |
-| 6 | Reasoning workload P:D GPU ratio | 1:3 to 1:20 | $S_d=8K$--$100K$ tokens |
-| 7 | KV payload, Llama-3-70B, S=4K, FP16 | 1.25 GB | Transfer between pools |
-| 8 | KV transfer via NVLink P2P | ~1.4 ms | Fully hidden by layer pipelining |
-| 9 | KV transfer via IB NDR | ~25 ms | Hidden for prompts > 256 tokens |
-| 10 | KV transfer via TCP | 100--250 ms | Exceeds TTFT budget; do not use |
-| 11 | Layer-pipelined transfer, visible latency | ~0 ms | On NVLink for prompts > 128 tokens |
-| 12 | Prefill pool utilization ($\eta_p$) | 0.4--0.6 | Non-GEMM overhead reduces peak |
-| 13 | Decode pool utilization ($\eta_d$) | 0.7--0.85 | Attention softmax overhead |
-| 14 | Disaggregation break-even fleet size | ~8 GPUs | Below this, coupled is cheaper |
-| 15 | Cost-per-token reduction at 128 GPUs | 45--55% | vs coupled baseline |
-| 16 | H200 HBM bandwidth advantage | +43% vs H100 | 4.8 TB/s vs 3.35 TB/s |
-| 17 | B200 FP16 FLOPS advantage | +127% vs H100 | 2,250 vs 990 TFLOPS |
-| 18 | FP8 KV compression, transfer reduction | 2x | Halves payload and decode BW |
-| 19 | FP4 KV compression, transfer reduction | 4x | Reasoning model deployments |
-| 20 | Minimum viable disaggregated deployment | 4 GPUs | 1 prefill + 1 decode instance (TP=2) |
-| 21 | Global KV pool effective cache size | 5+ TB | 10 nodes x 512 GB CPU RAM each |
-| 22 | Decode failure re-prefill cost | 1 request | Acceptable at < 0.1% failure rate |
-| 23 | Chunked prefill step time (Sarathi) | Equal to pure-decode step | Stall-free guarantee |
-| 24 | NVL72 aggregate BW per GPU | 1.8 TB/s | Full NVLink to any peer in rack |
-| 25 | DHT lookup latency | < 1 ms | Negligible vs prefill time |
-| 26 | Dynamo 1.0 tiered eviction, SSD → GPU promotion | 10--20 ms | 4x slower than CPU, still faster than re-prefill |
-| 27 | E/P/D TTFT improvement vs coupled (image) | 30%+ | Three-way split: encode/prefill/decode |
-| 28 | AFD inter-device activation per layer | 8--32 KB | Fits in < 1 us on PCIe Gen5 |
-| 29 | Illustrative packed KV slot at head width 128 | 134 B versus 512 B in FP16 | `turboquant_4bit_nc`, before skipped layers and allocator overhead (§4.7) |
-| 30 | SGLang decode radix cache lookup | O(k) | vs O(k * B_s) linear scan for k-token prefix |
-| 31 | Bidirectional KV, decode → prefill reuse | Eliminates re-prefill on resume | Tool-calling and multi-turn with idle gaps |
-| 32 | MooncakeStoreConnector prefix hit rate (10+ nodes) | 80%+ | Matches native Mooncake deployment |
+| Question | Answer | Assumptions |
+|---|---|---|
+| What did DistServe measure? | 2.0–4.6× per-GPU request rate | ShareGPT at 90% joint attainment, FP16 OPT models versus the paper's vLLM baseline (§1.2) |
+| How much of the prompt is reused? | 66.9% of tokens | Eight of ten requests hit a 2,048-token prefix of 2,448 tokens (§3.3) |
+| What crosses each E/P/D boundary? | 4 MiB of embeddings, then 1.25 GiB of KV | Toy multimodal request (§4.1) |
+| How many prefill pods does the same offered traffic need? | Four with little reuse, one with warm prefixes | 40,000 offered tokens/s and an 8,000 computed tokens/s target per pod (§4.2) |
+| How large is one packed slot in the example? | 134 B versus 512 B in FP16 | `turboquant_4bit_nc` at head width 128, before skipped layers and allocator overhead (§4.7) |
+| How much transfer is exposed? | 2 ms of 8 ms | Four layers, 10 ms compute and 2 ms copy per layer (§5.2) |
+| How do longer outputs affect concurrency? | 10 to 400 mean streams | Two requests/s at 40 tokens/s per stream, increasing output from 200 to 8,000 tokens (§6.1) |
+| When does the split break even? | 15 million qualifying tokens/hour | US\$30/hour split cost versus US\$2 per million tokens (§7.2) |
 
 ---
 
@@ -604,29 +461,13 @@ flowchart TD
 
 ### Problem 1: Pool Sizing for a Mixed Workload
 
-**Q:** A deployment serves two workload classes: (a) chat: $\lambda_c = 150$ req/s, $S_p = 1500$, $S_d = 250$; (b) reasoning: $\lambda_r = 20$ req/s, $S_p = 800$, $S_d = 12000$. Model: Llama-3-70B FP16 on H100. How many GPUs for each pool?
+**Question.** Chat contributes 150 requests/s with 1,500 prompt and 250 output tokens each. Reasoning contributes 20 requests/s with 800 prompt and 12,000 output tokens each. Assume cold prompts. A replay at the required latency yields 3,500 prompt tokens/s per prefill replica and 2,500 output tokens/s per decode replica on this mix. How many replicas do we need?
 
-**A:**
+1. Prompt demand is `150 × 1,500 + 20 × 800 = 241,000` tokens/s. Divide by 3,500 and round up to **69 prefill replicas**.
+2. Output demand is `150 × 250 + 20 × 12,000 = 277,500` tokens/s. Divide by 2,500 to get **111 decode replicas**.
+3. At two GPUs per replica, that is 138 prefill GPUs and 222 decode GPUs. Treat these as starting counts before burst margin. Verify memory, network capacity and joint attainment on the combined replay.
 
-Total $\lambda = 170$ req/s. Aggregate prefill and decode demand separately.
-
-**Prefill pool:**
-
-$$\Phi_p = (150 \times 1500 + 20 \times 800) \times 2 \times 70 \times 10^9 = (225{,}000 + 16{,}000) \times 140 \times 10^9 = 33.74 \times 10^{15} \text{ FLOP/s}$$
-
-$$N_p = \frac{33{,}740 \text{ TFLOP/s}}{0.5 \times 990 \text{ TFLOP/s}} \approx 68 \text{ GPUs}$$
-
-**Decode pool:**
-
-Chat average KV: $c_{\text{token}} \times (S_p + S_d/2) = 320\text{ KB} \times (1500 + 125) = 0.52$ GB per seq. $\bar{Q}_{d,c} = 140 + 0.52 = 140.5$ GB.
-
-Reasoning average KV: $320\text{ KB} \times (800 + 6000) = 2.18$ GB per seq. $\bar{Q}_{d,r} = 140 + 2.18 = 142.2$ GB.
-
-$$\Phi_d = 150 \times 250 \times 140.5 + 20 \times 12000 \times 142.2 = 5.27 + 34.1 = 39.4 \text{ TB/s}$$
-
-$$N_d = \frac{39.4 \text{ TB/s}}{0.75 \times 3.35 \text{ TB/s}} \approx 15.7 \approx 16 \text{ GPUs}$$
-
-**Ratio:** $N_p : N_d \approx 4.3 : 1$. Despite the reasoning workload's long outputs, the chat volume keeps prefill dominant.
+Only 20 of 170 requests/s are reasoning requests, yet they account for `240,000 / 277,500 ≈ 86.5%` of generated tokens. A count of requests alone misses that imbalance.
 
 ### Problem 2: Transfer Time Budget
 
@@ -634,45 +475,29 @@ $$N_d = \frac{39.4 \text{ TB/s}}{0.75 \times 3.35 \text{ TB/s}} \approx 15.7 \ap
 
 **A:**
 
-KV payload: $8192 \times 320\text{ KB} = 2.5$ GB. Fabric BW: $4 \times 50 = 200$ GB/s.
+Assume perfect striping across the four ports. The 8,192-token payload at 320 KiB/token is **2.5 GiB** or 2,684,354,560 bytes. At 200 GB/s, one serialized transfer takes **13.42 ms**.
 
-Without pipelining: $t_{\text{transfer}} = 2.5 / 200 = 12.5$ ms.
-
-With pipelining, prefill time for $S = 8192$: $t_{\text{prefill}} \approx 2 \times 70 \times 10^9 \times 8192 / (0.5 \times 990 \times 10^{12}) \approx 2313$ ms.
-
-Hidden portion: $t_{\text{prefill}} \times (L-1)/L = 2313 \times 79/80 = 2284$ ms. Since per-layer transfer (12.5/80 = 0.16 ms) is much less than per-layer prefill (2313/80 = 28.9 ms), all 79 layers of transfer are hidden.
-
-Visible transfer: $\max(0, 0.16 - 28.9) \times 80 + 0.16 = 0.16$ ms. Negligible.
+Take 80 equal layers and assume a measured prefill duration of 400 ms. Each layer takes 5 ms of compute and about 0.168 ms of copy time. In the pipeline of §5.2, the first 79 copies overlap prefill. About **13.25 ms** is hidden and the final **0.168 ms** remains exposed. If only one port carries the flow, the last copy takes about 0.671 ms.
 
 ### Problem 3: Global KV Pool Hit-Rate Savings
 
-**Q:** A chat service with 1000 concurrent users shares a 2048-token system prompt. Average user message is 400 tokens. Without prefix caching, each request prefills 2448 tokens. With Mooncake's global KV pool (80% prefix hit rate on the system prompt), how many prefill GPUs are saved? Model: Llama-3-70B on H100, $\lambda = 500$ req/s.
+**Question.** A chat service receives 500 requests/s. Every request contains a 2,048-token system prompt followed by 400 fresh tokens. Assume 80% of requests can reuse the entire system prompt. How many prefill GPUs does this save for a 70B model in a compute-only estimate?
 
 **A:**
 
-Without caching: $\Phi_p = 500 \times 2 \times 70 \times 10^9 \times 2448 = 1.714 \times 10^{17}$ FLOP/s. $N_p = 171{,}400 / 495 \approx 346$ GPUs.
+Assume 495 TFLOP/s sustained per GPU and use the rough dense-model cost of 140 GFLOP per computed token.
 
-With 80% hit rate: 80% of requests skip the 2048-token system prompt, prefilling only 400 tokens. 20% must prefill the full 2448.
-
-Average tokens prefilled: $0.8 \times 400 + 0.2 \times 2448 = 320 + 490 = 810$.
-
-$\Phi_p' = 500 \times 2 \times 70 \times 10^9 \times 810 = 5.67 \times 10^{16}$ FLOP/s. $N_p' = 56{,}700 / 495 \approx 115$ GPUs.
-
-**Savings:** $346 - 115 = 231$ GPUs, a 67% reduction in prefill capacity.
+1. Without reuse, `500 × 2,448 = 1,224,000` tokens/s need `171,360 / 495 ≈ 346.18` GPU equivalents. Round up to 347.
+2. With the assumed request hit rate, the average computed prompt length is `0.8 × 400 + 0.2 × 2,448 = 809.6` tokens. The pool needs `500 × 809.6 × 0.14 / 495 ≈ 114.49` GPU equivalents. Round up to 115.
+3. The difference is **232 GPUs** in this compute-only estimate. Account for remote fetch time, attention over cached tokens and whole-replica placement before reserving hardware.
 
 ### Problem 4: Heterogeneous Hardware Cost
 
-**Q:** A fleet needs 100 H100-equivalent GPUs for prefill and 20 H100-equivalent GPUs for decode. Option A: 120 H100s ($3/GPU-hr). Option B: 100 B200s for prefill ($4.50/GPU-hr, 2.27x FLOPS) + 20 H200s for decode ($3.50/GPU-hr, 1.43x BW). Which is cheaper?
+**Question.** A toy fleet needs 100 baseline GPU equivalents for prefill and 20 for decode. The baseline costs US\$3 per GPU-hour. Assume a candidate prefill GPU sustains 2.27 times the measured prompt rate at US\$4.50/hour, and a candidate decode GPU sustains 1.43 times the output rate at US\$3.50/hour. Which is cheaper if GPUs can be allocated individually?
 
-**A:**
-
-Option A: $120 \times \$3 = \$360$/hr. Provides 120 H100s worth of both FLOPS and BW.
-
-Option B: Prefill: 100 B200s provide $100 \times 2.27 = 227$ H100-FLOPS-equivalents (exceeds the 100 needed, so 44 B200s suffice: $100/2.27 \approx 44$). Decode: 20 H200s provide $20 \times 1.43 = 28.6$ H100-BW-equivalents (exceeds the 20 needed, so 14 H200s suffice: $20/1.43 \approx 14$).
-
-Cost: $44 \times \$4.50 + 14 \times \$3.50 = \$198 + \$49 = \$247$/hr.
-
-Option B saves $\$360 - \$247 = \$113$/hr (31%), using 58 total GPUs instead of 120.
+1. Baseline cost is `120 × 3 = 360` dollars/hour.
+2. Round `100 / 2.27` up to 45 and `20 / 1.43` up to 14. Check the first rounding carefully. 44 GPUs would provide only 99.88 baseline equivalents.
+3. The new fleet costs `45 × 4.50 + 14 × 3.50 = 251.50` dollars/hour. It saves **US\$108.50/hour**, about 30.1%, before network costs. Recalculate with the actual allocation granularity and rates measured at the target latency.
 
 ### Problem 5: Failure Budget
 
@@ -692,31 +517,27 @@ Total requests per year: $2000 \times (3.15 \times 10^7 / 30) = 2.1 \times 10^9$
 
 Lost requests per year: $60 \times 67 = 4020$.
 
-Failure rate: $4020 / 2.1 \times 10^9 = 1.9 \times 10^{-6}$, or 0.00019%. Well within any reasonable failure budget.
+The estimated failed fraction is `4,020 / 2,100,000,000 ≈ 0.00019%`. This assumes independent failures and one GPU per affected stream. A failure that takes down an entire tensor-parallel group changes how many streams are lost.
 
 ---
 
 ## 13. Common Pitfalls
 
-**Aggressive disaggregation at small scale.** Below ~8 GPUs, routing overhead, transfer latency, and the minimum viable deployment cost (separate prefill and decode instances) exceed the utilization gain. Use chunked prefill instead.
+**Selecting by fleet size alone.** Compare against a tuned coupled pool at matched latency and throughput. Include the minimum replica count for each role and the cost of unused capacity.
 
-**Forgetting transfer in the TTFT budget.** The KV transfer consumes 0--25 ms depending on fabric. On InfiniBand, this is a significant fraction of a 500 ms SLO. Always budget for it; verify with load tests.
+**Putting the transfer in the wrong budget.** Trace when token one is emitted. The handoff can delay token two even when TTFT looks excellent (§9).
 
-**Mismatched TP without resharding.** If prefill uses TP=8 and decode uses TP=2, the KV is split across 8 source GPUs but needs to land on 2 destination GPUs. Without manifest-based scatter-gather, the transfer silently falls back to all-gather-then-scatter, wasting bandwidth and memory.
+**Assuming compatible layouts.** Validate sharding and per-layer precision before adding a new decoder (§§4.4 and 5.3). Verify the configured transport and the observed copy rate under load (§5.1).
 
-**Static pool sizes.** Traffic patterns shift between prompt-heavy (morning chat) and decode-heavy (overnight batch reasoning). Static $N_p / N_d$ ratios waste one pool during off-peak. Autoscale each pool independently based on per-pool SLO attainment.
+**Scaling from prompt length alone.** Replay cold and warm prefixes. Check that the prefill rule follows uncached traffic and that long outputs still have enough decode slots (§4.2).
 
-**No global cache at cluster scale.** Per-replica prefix caches plateau at 30--50% hit rate. At fleet scale, the marginal return of adding more replicas without a shared cache is zero. A DHT-style global pool (Mooncake, Dynamo, llm-d) is necessary to scale further.
+**Treating a cache hit as free.** A remote owner may be busy, or the block may be evicted before the worker fetches it. Compare the expected retrieval time with recomputation.
 
-**TCP between pools.** Disaggregation eliminates interference that costs 20--50 ms per prefill burst. If the KV transfer itself takes 100+ ms over TCP, the trade is negative. Disaggregation requires NVLink or RDMA.
+**Leaking KV on cancellation.** Cancel between prefill and decode during a test. Check that the producer reclaims its pages. The [llm-d 1.1 comparison](https://llm-d.ai/docs/well-lit-paths/foundations/pd-disaggregation) describes different cancellation behavior for vLLM and SGLang.
 
-**NIXL falling back to TCP.** A misconfigured fabric causes NIXL to silently select TCP transport. The system still functions but performance degrades catastrophically. Verify transport selection in logs under load.
+**Confusing embeddings and KV.** Measure both handoffs in E/P/D. Text-only requests have no image-encoder payload (§4.1).
 
-**Orphaned KV blocks.** Failed decode replicas leave KV blocks in the global pool with no active references but no eviction trigger. Garbage collection must scan for blocks with zero references and stale timestamps. Without it, the pool slowly fills with dead entries.
-
-**E/P/D over-splitting for text-only workloads.** The three-way encode/prefill/decode split adds a second KV transfer hop (encode → prefill → decode). For text-only models, the encode pool sits idle, wasting its GPU allocation. Use E/P/D only for multimodal models with significant visual token processing; use standard P/D for text-only.
-
-**AFD scheduling overhead for small models.** Attention-FFN disaggregation within a decode step requires inter-device synchronization per layer. For models below ~70B parameters or context lengths below ~8K tokens, the compute time per layer is small enough that the synchronization overhead (even at < 1 us) becomes a measurable fraction of total step time. Reserve AFD for dense 70B+ models at long context.
+**Ignoring per-layer synchronization.** Small activation messages can still introduce many round trips (§4.6).
 
 **Assuming packed bytes move over the wire.** Measure the connector's byte count and include conversion and reshaping on the handoff path. Check long-context task quality at the cache precision the decode pool will actually read (§4.7).
 
@@ -724,18 +545,18 @@ Failure rate: $4020 / 2.1 \times 10^9 = 1.9 \times 10^{-6}$, or 0.00019%. Well w
 
 ## 14. References
 
-1. Patel et al., "Splitwise: Efficient Generative LLM Inference Using Phase Splitting" (ISCA 2024).
+1. [Patel et al., *Splitwise*](https://www.microsoft.com/en-us/research/publication/splitwise-efficient-generative-llm-inference-using-phase-splitting/) (ISCA 2024).
 2. [Zhong et al., *DistServe: Disaggregating Prefill and Decoding for Goodput-Optimized LLM Serving*](https://arxiv.org/html/2401.09670v3) (OSDI 2024).
-3. Holmes et al., "Sarathi-Serve: Taming Compute-End Memory Utilization Imbalance for LLM Serving" (OSDI 2024).
-4. Qin et al., "Mooncake: A KVCache-centric Disaggregated Architecture for LLM Serving" (arXiv 2407.00079, 2024).
-5. NVIDIA Dynamo product documentation and GTC 2024--2025 technical sessions.
-6. llm-d open-source project, Meta (GitHub, 2024--2025).
+3. [Agrawal et al., *Taming Throughput-Latency Tradeoff in LLM Inference with Sarathi-Serve*](https://www.usenix.org/conference/osdi24/presentation/agrawal) (OSDI 2024).
+4. [Qin et al., *Mooncake*](https://arxiv.org/html/2407.00079v1) (2024).
+5. [NVIDIA Dynamo v1.8.0 release](https://github.com/ai-dynamo/dynamo/releases/tag/v1.8.0) and [auto deployment](https://docs.nvidia.com/dynamo/v1.8.0/kubernetes/auto-deployment).
+6. [llm-d v1.1.0 release](https://github.com/llm-d/llm-d/releases/tag/v1.1.0) and [experimental prefill and decode autoscaling](https://llm-d.ai/docs/operations/autoscaling/uncached-concurrency).
 7. Zheng et al., "SGLang: Efficient Execution of Structured Language Model Programs" (NeurIPS 2024) -- RadixAttention.
 8. Kwon et al., "Efficient Memory Management for Large Language Model Serving with PagedAttention" (SOSP 2023).
-9. NVIDIA Dynamo 1.0 documentation -- KV Block Manager, tiered eviction, DGDR mode (2025).
-10. NVIDIA Dynamo 1.0 multimodal E/P/D disaggregation -- GTC 2025 technical sessions.
-11. vLLM v1 bidirectional KV transfer and MooncakeStoreConnector -- vLLM project documentation, 2025.
-12. SGLang decode radix cache -- SGLang project documentation, 2025.
+9. [Dynamo v1.8.0 NIXL data paths](https://docs.nvidia.com/dynamo/v1.8.0/knowledge-base/modular-components/nixl).
+10. [Dynamo v1.8.0 NIXL transports and backends](https://docs.nvidia.com/dynamo/v1.8.0/knowledge-base/modular-components/nixl/transports-and-backends).
+11. [vLLM mixed-precision KV and NIXL handshake](https://github.com/vllm-project/vllm/pull/69031).
+12. [llm-d 1.1 P/D deployment with SGLang and vLLM](https://llm-d.ai/docs/well-lit-paths/foundations/pd-disaggregation).
 13. [NVIDIA Groq 3 LPX architecture and attention/FFN mapping](https://developer.nvidia.com/blog/inside-nvidia-groq-3-lpx-the-low-latency-inference-accelerator-for-the-nvidia-vera-rubin-platform/).
 14. [Zandieh et al., *TurboQuant*](https://arxiv.org/html/2504.19874v1) · [vLLM v0.21.0 TurboQuant configuration](https://docs.vllm.ai/en/v0.21.0/api/vllm/model_executor/layers/quantization/turboquant/).
 

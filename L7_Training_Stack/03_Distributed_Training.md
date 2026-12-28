@@ -620,11 +620,7 @@ Load imbalance in MoE training has a direct throughput cost: the slowest EP rank
 | Capacity factor ($C_f$) | Hard cap on tokens per expert; excess tokens are dropped or passed through | $C_f < 1$ drops tokens (quality loss); $C_f > 1$ wastes memory |
 | EP-aware batch packing | Pre-sort tokens in a microbatch to equalize per-expert counts | Requires data-loader changes; latency overhead |
 
-DeepSeek-V3's aux-loss-free approach with bias tuning is the current best practice. The bias for expert $i$ is updated as:
-
-$$b_i \leftarrow b_i + \gamma \cdot (\bar{n}_i - N_{\text{target}})$$
-
-where $\bar{n}_i$ is the recent average token count for expert $i$, $N_{\text{target}}$ is the target count, and $\gamma$ is a small update rate (typically 0.01).
+DeepSeek-V3 adds a bias to the affinity **for selection**. An overloaded expert's bias decreases by $\gamma$ and an underloaded expert's bias increases by $\gamma$. The selected mixture weights derive from the original affinities. For 12 and four assignments with an average of eight, the next bias increments are $-\gamma$ and $+\gamma$. An implementation can also move work by [replicating a busy expert](01_Parallelism_Strategies.md#45-temporary-expert-replicas-with-moonep) while preserving the original selections. [DeepSeek-V3 §2.1.2](https://arxiv.org/html/2412.19437#S2.SS1.SSS2)
 
 ### 6.3 EP communication optimization
 
@@ -660,50 +656,23 @@ For DeepSeek-V3: $4096 \times (8/256) \times 7168 \times 2 = 1.84$ MB per MoE la
 
 ---
 
-## 7. Framework updates (2025–2026)
+## 7. Framework behavior reviewed December 27, 2026
 
-### 7.0.1 FSDP2 and torch.compile integration
+### 7.1 PyTorch FSDP2 and parameter lifetime
 
-PyTorch 2.12 redesigned the FSDP2 compile path. The previous approach (which relied on hooks and `fullgraph` compilation) has been replaced with a dedicated **compile wrapping** mechanism. Key changes:
+In PyTorch 2.16, `fully_shard` uses hooks to gather a module's parameter group before forward. With `reshard_after_forward=True` it releases the full group after forward and gathers it again for backward. With `False` the full parameters stay available through the gap. Backward reduce-scatters the gradients. [PyTorch 2.16 fully_shard](https://docs.pytorch.org/docs/2.16/distributed.fsdp.fully_shard.html)
 
-- **No more hook-based sharding.** FSDP2 now uses a direct compile-aware wrapping strategy that avoids the overhead and composability issues of Python-level hooks. Parameter sharding, all-gather, and reduce-scatter are lowered directly into the compiled graph.
-- **`torch.accelerator.Graph` API.** This new API provides a unified CUDA Graph interface that composes cleanly with FSDP2. Instead of manually managing graph capture and replay, `torch.accelerator.Graph` handles warmup, capture, and replay as a single abstraction. It is aware of FSDP2's communication patterns and inserts graph breaks at the correct boundaries.
-- **Improved compile overlap.** Because the compile path is no longer mediated by hooks, the compiler has full visibility into communication operations and can overlap all-gather with compute at the graph level rather than the Python level. This improves MFU by 5–10% over the hook-based path.
+**Worked trade-off.** An 800 MiB group sharded evenly over eight ranks contributes 100 MiB of resident parameters per rank. To reconstruct it, a rank needs 700 MiB of remote payload. Freeing the full group saves that live allocation between uses and costs another 700 MiB of remote payload in backward. Keeping it saves the second exchange. Budget the actual full buffer, persistent shard, and any prefetched neighbors when estimating peak memory.
 
-### 7.0.2 DeepSpeed v0.15
+### 7.2 DeepSpeed Universal Checkpointing
 
-DeepSpeed v0.15 (2025) introduced several production-grade features for large-scale training:
+Changing parallelism changes the boundaries of a tensor's shards. The documented flow saves a regular ZeRO checkpoint, converts it to Universal format, and resumes with `checkpoint.load_universal` enabled. If eight contiguous tensor elements were saved as four two-element partitions and the new run needs two four-element partitions, each new partition must recover data from two old ones. Include optimizer state, scheduler position, and a next-step comparison when testing a restart. [DeepSpeed Universal Checkpointing](https://www.deepspeed.ai/tutorials/universal-checkpointing/)
 
-| Feature | Description |
-|---|---|
-| **DeepNVMe GDS** | GPU Direct Storage integration for direct NVMe-to-GPU checkpoint transfer, bypassing CPU RAM. Reduces checkpoint write latency by 2–3x for models with terabyte-scale state. |
-| **Universal Checkpoint for ZeRO-3** | Portable checkpoint format that can be resharded across different parallelism configurations (TP, PP, DP degree changes) without loading the full model on a single node. Critical for elastic training. |
-| **fp8-fused GEMM kernels** | Fused FP8 matmul kernels with delayed scaling, matching Transformer Engine throughput within DeepSpeed's optimizer pipeline. |
-| **MoE top-k gate support (k > 2)** | Extended expert routing to support top-k with k > 2, enabling finer-grained expert selection for models like DeepSeek-V3 (top-8 routing). |
-| **Ulysses attention integration** | Integrated Ulysses-style sequence-parallel attention, allowing heads to be distributed across the DP dimension for long-context training. |
+### 7.3 Megatron Core 0.21.0
 
-### 7.0.3 Megatron Core 0.15–0.17
+This release supports dynamic context-parallel groups for packed microbatches in the GPT and HybridModel schedules. A long sequence can benefit from partitioning while a short sequence may spend more time communicating than it saves. To see the trade-off, suppose an eight-rank pool runs one 32K-token sequence over four ranks and a 4K-token sequence over one rank. The long sequence has 8K local tokens per participating rank, while the short sequence keeps all 4K local. Attention still needs access to the relevant nonlocal history in the first group. This illustrates possible assignments, with the actual selection determined by the runtime.
 
-NVIDIA's Megatron-Core (the library layer beneath Megatron-LM) received major updates in versions 0.15 through 0.17:
-
-**MoE optimizations (0.15–0.17):**
-- **Expert Parallel A2A overlap:** All-to-all dispatch/combine for expert parallelism is overlapped with attention and MLP compute, hiding communication latency. See [Parallelism_Strategies](01_Parallelism_Strategies.md) Section 4.5.
-- **HybridEP:** Combines tensor parallelism (TP) and expert parallelism (EP) so experts are distributed across a hybrid group, improving GPU utilization for models with many small experts. See [Parallelism_Strategies](01_Parallelism_Strategies.md) Section 4.5.
-- **NVFP4 quantization for MoE:** 4-bit floating-point weight storage for MoE expert parameters during training, reducing memory footprint with minimal quality impact.
-- **Router fusion:** Fuses the expert routing computation with the preceding layer, eliminating a kernel launch and reducing latency per MoE layer.
-- **LatentMoE:** Projects input to a lower-dimensional latent space before routing to experts, reducing expert computation cost. See [Training_Optimization](04_Training_Optimization.md).
-
-**Multi-Token Prediction (MTP):**
-- Megatron-Core 0.15+ supports predicting multiple future tokens simultaneously during training, improving the training signal per forward pass. See [Training_Optimization](04_Training_Optimization.md).
-
-**RL training infrastructure (0.16–0.17):**
-- **GRPO functional tests:** Production-grade GRPO support with importance sampling and sequence packing for RL fine-tuning of reasoning models.
-- **Importance sampling:** Correctly weights samples from old policies during PPO/GRPO updates, improving sample efficiency.
-- **Sequence packing:** Packs multiple short sequences into a single training example to maximize GPU utilization during RL rollouts.
-
-**Other:**
-- **FlashAttention-4 backend:** Integration with FlashAttention-4 for improved attention throughput on Blackwell GPUs.
-- **Megatron-FSDP integration:** Hybrid mode that uses Megatron-Core's TP/PP implementation with FSDP's ZeRO-3 sharding, combining the strengths of both frameworks.
+The release also introduces [temporary expert replicas](01_Parallelism_Strategies.md#45-temporary-expert-replicas-with-moonep), which address assignment imbalance within an expert group. [Megatron Core 0.21.0 release](https://github.com/NVIDIA/Megatron-LM/releases/tag/core_v0.21.0)
 
 ---
 

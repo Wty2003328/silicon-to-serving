@@ -190,7 +190,7 @@ FP4 has only 2 mantissa bits, giving ~0.25 relative precision per element. Witho
 | FP4 (MXFP4 / NVFP4) | 9 000 TFLOPS | 10 800 TFLOPS |
 | Sparse (2:4 multiplier) | 2× the above | 2× |
 
-These are *spec sheet dense* numbers. Real-world utilization at FP4 caps around 60–70% on optimized kernels, since the 2× FP4 advantage (proven at L2) is bottlenecked by operand-fetch from TMEM.
+For each peak, check whether the product table assumes sparsity and which input and accumulator formats the kernel actually uses. Measure the full layer, including scale loads and conversions, to determine the realized speedup.
 
 ---
 
@@ -237,91 +237,19 @@ Without TE, FP4 training is ~95% likely to diverge. With TE, it converges within
 
 ### 6.1 NVLink-5 signaling and lane architecture
 
-NVLink-5 doubles the per-GPU bandwidth of NVLink-4 (900 GB/s on H100) to 1.8 TB/s unidirectional (3.6 TB/s bidirectional) through a combination of more lanes and faster signaling:
-
-| Parameter | NVLink-4 (H100) | NVLink-5 (B200) | Delta |
-|---|---|---|---|
-| Signaling rate | 100 Gbps/lane (PAM4) | 200 Gbps/lane (PAM4) | 2× per lane |
-| Lanes per GPU | 18 | 18 | Same |
-| Unidirectional BW per lane | 50 GB/s | 100 GB/s | 2× |
-| Total unidirectional BW | 900 GB/s | 1.8 TB/s | 2× |
-| Total bidirectional BW | 1.8 TB/s | 3.6 TB/s | 2× |
-| PHY power per port | ~3 W | ~5 W | Higher due to faster SerDes |
-
-The 200 Gbps/lane PAM4 SerDes uses a 56 GHz Nyquist frequency with advanced DSP equalization (DFE + FFE) at both TX and RX. Each lane is a differential pair over copper cables or PCB traces within the rack. The 18 lanes connect to 9 NVSwitch ASICs (2 lanes per switch port).
-
-**NVLink-C2C vs NVLink:** These are distinct physical layers for distinct purposes:
-
-| | NVLink-5 | NVLink-C2C |
-|---|---|---|
-| **Purpose** | GPU-to-GPU communication within rack | GPU-to-CPU (Grace) or GPU-to-GPU chiplet bridging |
-| **Bandwidth** | 1.8 TB/s unidirectional (B200) | 900 GB/s bidirectional (GB200) |
-| **Topology** | Through NVSwitch fabric | Direct die-to-die via advanced packaging (CoWoS) |
-| **Latency** | ~1–5 μs (through NVSwitch) | ~100–200 ns (on-package) |
-| **Coherence** | GPUDirect, atomics | Full cache coherence (CPU ↔ GPU) |
-| **Cable/medium** | Copper cable cartridge or PCB trace | Silicon bridge (NV-HBI) on CoWoS substrate |
+On Blackwell, each of the 18 logical NVLink 5 links carries 100 GB/s summed over both directions. This gives 1.8 TB/s bidirectional per GPU and a nominal 900 GB/s in one direction. Keep the physical signaling lanes separate from the logical link count. NVLink-C2C connects Grace and the GPU complex, while NV-HBI joins the GPU’s two dies within the package. [NVIDIA Blackwell Ultra architecture](https://developer.nvidia.com/blog/inside-nvidia-blackwell-ultra-the-chip-powering-the-ai-factory-era/) · [Blackwell overview](https://www.nvidia.com/en-us/data-center/technologies/blackwell-architecture/)
 
 ### 6.2 NVL72 topology: why 72 GPUs?
 
-The NVL72 rack contains exactly 72 B200 GPUs because of the arithmetic of NVSwitch radix and lane count:
-
-- Each B200 has 18 NVLink-5 lanes.
-- Each NVSwitch-4 ASIC has 144 ports at 100 GB/s = 14.4 TB/s switching capacity.
-- A single NVSwitch ASIC can connect to 144 / 2 = 72 GPUs (2 lanes per GPU).
-- With 2 NVSwitch ASICs per tray and 9 trays, the total switching capacity is 18 × 14.4 = 259 TB/s.
-- Each GPU connects to all 18 NVSwitch ASICs (1 lane per ASIC), providing 18 × 100 GB/s = 1.8 TB/s injection bandwidth.
-
-**The topology is a single-tier fat tree (non-blocking):** Every pair of GPUs has a guaranteed 1.8 TB/s path through exactly one NVSwitch hop. No oversubscription. The 72-GPU count is the maximum radix achievable with 18 lanes per GPU and the NVSwitch-4 port count.
-
-```mermaid
-%%{init: {"flowchart": {"defaultRenderer": "elk", "nodeSpacing": 60, "rankSpacing": 60, "htmlLabels": false}}}%%
-flowchart TB
-    subgraph RACK["NVL72 rack — single 72-GPU coherent NVLink domain"]
-        direction TB
-        subgraph NS["9 NVSwitch trays · 18 ASICs total"]
-            direction LR
-            S0["NVSwitch-4 ASIC<br/>144 ports × 100 GB/s<br/>14.4 TB/s capacity"]:::sw
-            S1[NVSwitch 1]:::sw
-            SD[…]:::sw
-            S17[NVSwitch 17]:::sw
-        end
-        subgraph GPUS["72 × B200 (18 Compute trays × 4 GPUs)"]
-            direction LR
-            G0["B200-0<br/>18 lanes out"]:::g
-            G1[B200-1]:::g
-            GD[…]:::g
-            G71[B200-71]:::g
-        end
-        GPUS <-->|"Each GPU: 1 lane per switch<br/>18 switches × 100 GB/s = 1.8 TB/s"| NS
-    end
-    classDef sw fill:#bae6fd,stroke:#0369a1,color:#000
-    classDef g fill:#fde68a,stroke:#b45309,color:#000
-```
-
-- **NVSwitch ASIC radix:** 144 ports × 100 GB/s = 14.4 TB/s switching capacity per ASIC.
-- **Total switch capacity:** 18 × 14.4 = 259 TB/s — well above GPU aggregate (72 × 1.8 = 129.6 TB/s), providing headroom for all-to-all patterns.
-- **Cable/cartridge system:** GPUs connect to NVSwitch trays via high-density copper cable cartridges (NVIDIA "OSFP" cage). Each cartridge bundles multiple differential pairs. The cable length within the rack is ~0.5–1 m, with signal integrity maintained by the DSP equalization in the SerDes. Cable failures are the most common hardware fault in NVL72 deployments.
-
-**Why NVL72 is the sweet spot for FP8 training of large models:**
-
-A 400B MoE model (DeepSeek-V3 class) with 256 experts, EP=64, requires two all-to-all operations per MoE layer. Each all-to-all transfers ~500 MB. At 1.8 TB/s injection bandwidth per GPU, the all-to-all across 64 GPUs takes:
-
-$$T_{\text{all-to-all}} \approx \frac{N \times M}{B_{\text{injection}}} = \frac{64 \times 0.5 \;\text{GB}}{1{,}800 \;\text{GB/s}} \approx 18 \;\text{ms per layer}$$
-
-With 58 MoE layers: ~1 second of all-to-all per step. If this crossed the rack boundary onto InfiniBand (50 GB/s per link), it would take ~30 seconds — the training would be communication-bound. NVL72 keeps the entire EP domain within a single rack with full injection bandwidth.
+The GB200 rack has nine switch trays with two 72-port NVSwitch chips each. Count ports on each side to check the wiring. The switch side has 9 × 2 × 72 = 1,296 ports, matching 72 GPUs × 18 links. The GPU endpoints sum to 72 × 1.8 = 129.6 TB/s bidirectional. A particular transfer is limited by the endpoints it actually uses. [DGX GB hardware guide](https://docs.nvidia.com/dgx/dgxgb200-user-guide/hardware.html)
 
 ### 6.3 NVSwitch generation detail
 
-The NVSwitch-4 ASIC (Blackwell generation) features:
-- 144 NVLink ports at 100 GB/s each = 14.4 TB/s bisection bandwidth
-- Hardware multicast support (reduces AllReduce latency by eliminating store-and-forward)
-- SHARP-like in-switch reduction for NVLink traffic (reduces AllReduce volume within the rack)
-- ~300 W TDP per ASIC, liquid-cooled
-- 9 trays × 2 ASICs × 300 W = 5.4 kW just for NVSwitch — significant fraction of rack power
+**Worked communication bound.** Suppose an expert-parallel rank dispatches 900 MB of activations to other GPUs. At 900 GB/s one way, injecting the data alone takes at least 1 ms. If a later combine phase must return the same amount after expert execution, budget another 1 ms. A transfer in the opposite direction can overlap only when the corresponding data is ready. Include collective startup, routing imbalance and time in the experts when predicting layer latency. [Rack-scale cabling](../L4_Systems_and_Interconnects/02_Rack_Scale_Design.md#31-nvidia-gb200-nvl72)
 
 #### 6.3.1 Rubin scale-up
 
-NVLink 6 increases per-GPU bidirectional bandwidth to 3.6 TB/s. Vera Rubin NVL72 connects 72 GPUs in one switched domain. Use a scale-out network model for traffic between standard NVL72 racks. [NVIDIA rack topology](https://developer.nvidia.com/blog/inside-the-nvidia-rubin-platform-six-new-chips-one-ai-supercomputer/)
+For Vera Rubin NVL72, NVIDIA lists 3 TB/s bidirectional per GPU and 216 TB/s for a 72-GPU domain. Cross-rack traffic in the reference architecture uses a separate network. [NVLink product comparison](https://www.nvidia.com/en-us/data-center/nvlink/) · [Vera Rubin reference configuration](https://docs.nvidia.com/reference-architectures/vera-rubin-nvl72-ai-factory/system-hardware)
 
 ---
 
@@ -392,7 +320,7 @@ at a strict 10 °C inlet-to-outlet rise (HBM thermal-zone-2 requires inlet ≤ 3
 
 ## 9. Blackwell to Rubin
 
-Rubin retains a 72-GPU rack configuration and moves to HBM4 and NVLink 6. At 288 GB and up to 22 TB/s per GPU, its local HBM can service a larger byte stream per decode step. The relative gain depends on how much time a workload spends on memory, computation and communication. See the [accelerator landscape](10_Accelerator_Landscape_2026.md#11-vera-rubin-nvl72-and-measured-training-time) for a fixed-scale training comparison. [Rubin architecture](https://developer.nvidia.com/blog/inside-nvidia-rubin-gpu-architecture-powering-the-era-of-agentic-ai/)
+Vera Rubin NVL72 keeps a 72-GPU scale-up domain. NVIDIA lists 288 GB of HBM4 and 19.2 TB/s per GPU for this product. The gain depends on the time spent on memory, computation and communication. See the [accelerator landscape](10_Accelerator_Landscape_2026.md#11-vera-rubin-nvl72-and-measured-training-time) for a fixed-scale training comparison. [Product specification](https://www.nvidia.com/en-us/data-center/vera-rubin-nvl72/)
 
 ---
 
@@ -441,9 +369,9 @@ flowchart TD
 | B200 TMEM | 256 KB/SM | new tier |
 | NV-HBI BW | 10 TB/s bidirectional | die-to-die |
 | NV-HBI energy | ~0.2 pJ/bit | silicon-bridge floor |
-| NVLink-5 per-GPU | 1.8 TB/s (3.6 bidir) | 18 lanes × 100 GB/s |
+| NVLink-5 per-GPU | 1.8 TB/s bidirectional | 18 links × 100 GB/s bidirectional |
 | NVL72 GPUs | 72 | non-blocking domain |
-| NVL72 fabric capacity | 130 TB/s | matches GPU aggregate |
+| GB200 NVL72 aggregate NVLink | 129.6 TB/s | sum of bidirectional GPU endpoint rates |
 | NVLink-C2C | 900 GB/s | Grace ↔ B200 |
 | GB200 LPDDR (Grace) | 480 GB | Tier-2 KV cache |
 | B200 TDP | 1 000 W | HGX baseboard |

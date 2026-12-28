@@ -407,22 +407,17 @@ $$\text{TP} = 8 \;\text{(intra-node)} \quad \times \quad \text{EP} = 32 \;\text{
 
 Each rank holds $256/32 = 8$ experts, each sharded across 8 GPUs via TP.
 
-### 4.5 Advanced EP techniques (2025–2026)
+### 4.5 Temporary expert replicas with MoonEP
 
-**Expert Parallel A2A Overlap (Megatron Core 0.16+).** The two all-to-all operations in each MoE layer (dispatch and combine) are the dominant communication cost. Megatron Core 0.16+ overlaps these all-to-alls with the attention and MLP compute of adjacent layers:
+A router chooses the experts a token needs. The dispatcher decides which physical rank computes each assignment. A hot expert can leave other ranks waiting even if the router has learned a good distribution over an entire training run. Megatron Core 0.21.0 adds MoonEP load balancing for the HybridEP dispatcher. It can temporarily replicate an expert while preserving both the logical routing decision and the checkpoint owner. [Megatron Core 0.21.0 release](https://github.com/NVIDIA/Megatron-LM/releases/tag/core_v0.21.0) · [Tagged MoE guide](https://github.com/NVIDIA/Megatron-LM/blob/core_v0.21.0/megatron/core/transformer/moe/README.md)
 
-- **Dispatch overlap:** While layer $i$'s attention/MLP computes, the dispatch all-to-all for layer $i$'s MoE begins sending tokens to expert ranks. By the time attention/MLP finishes, tokens have arrived at their target experts and expert computation can begin immediately.
-- **Combine overlap:** While experts in layer $i$ compute, the combine all-to-all from layer $i-1$'s MoE is in flight, returning expert outputs to their origin ranks.
+1. Count the assignments to each expert and exchange counts across the group. Identify a busy owner and a peer with spare capacity.
+2. Stage the chosen expert's weights in a temporary slot on the peer. Remap part of the assignments to that slot, preserving the original expert IDs and mixture weights logically.
+3. Dispatch the token vectors, run the expert matmuls, and combine outputs in token order. During backward, reduce the replica's parameter gradients into the owner's gradients before the update.
 
-This overlap reduces the effective EP communication cost by 40–60% in practice, as the all-to-all latency is hidden behind compute that must occur anyway.
+**Worked assignment.** Rank A owns expert 0 with 12 assignments. Rank B owns expert 1 with four. Assume equal work per assignment, room for one temporary replica on B, and no padding. Copy expert 0 to B and send four of its 12 assignments there. A now handles eight and B handles eight. The slowest rank's compute falls from 12 units to eight. If the extra exposed cost of planning, weight movement, and gradient reduction reaches four units, the toy step breaks even.
 
-**HybridEP (Megatron Core 0.17).** For models with many small experts (e.g., 256+ experts with small per-expert FFN dimensions), pure EP distributes experts across ranks but each rank may have low GPU utilization (small batch per expert). Pure TP solves utilization but replicates experts. HybridEP combines both:
-
-- **Hybrid group:** A group of $T \times E$ GPUs where each expert is sharded across $T$ GPUs via TP, and $E$ unique expert groups are distributed across the EP dimension.
-- **Improved utilization:** By choosing $T$ such that each TP shard of an expert is large enough to saturate the GPU's compute units, HybridEP achieves higher MFU than pure EP for models with many small experts.
-- **Example:** For 256 experts on 64 GPUs, pure EP=64 gives 4 experts per rank. HybridEP with TP=4, EP=16 gives each rank 16 experts, each sharded 4-way. The larger per-rank expert count amortizes dispatch overhead, while TP within the expert increases per-GPU utilization.
-
-**Ring Attention integration with EP.** Ring attention (Section 5.2) has been integrated into Megatron Core's EP implementation, enabling long-context MoE training where both the sequence and experts are distributed across devices. The communication patterns of ring attention and EP all-to-all can be pipelined: while K,V chunks rotate in the ring attention phase, expert dispatch tokens can be prepared in parallel.
+**Overlap requires independent work.** Dispatch depends on the selected token's router output, and combine depends on expert results. In a pipelined schedule, communication for one microbatch can overlap computation for another. Compare the exposed communication on a timeline with the extra buffer residency and synchronization costs.
 
 ---
 

@@ -107,66 +107,27 @@ Key: subtract max **before** exp for numerical stability. Online (block-wise) so
 
 ## 5. Reference Kernel: Attention (Triton, Causal Forward)
 
-A condensed FA-v2-style forward. Real production kernels have many more knobs, but this is the structure to reproduce on whiteboard.
+For a whiteboard implementation, follow the FA2 query-major schedule. The following pseudocode describes **one head**. Use masked loads or tensor descriptors in Triton 3.9. The former block-pointer operations in older examples have been removed. [Triton 3.9 release](https://github.com/triton-lang/triton/releases/tag/v3.9.0) · [Implementing an edge tile](../L5_Kernels_and_Programming/04_Triton_and_Kernels.md#22-walk-the-edge-of-a-matrix)
 
-```python
-@triton.jit
-def attn_fwd(Q, K, V, O, sm_scale,
-             stride_qb, stride_qh, stride_qs, stride_qd,
-             stride_kb, stride_kh, stride_ks, stride_kd,
-             stride_vb, stride_vh, stride_vs, stride_vd,
-             stride_ob, stride_oh, stride_os, stride_od,
-             N_CTX, HEAD_DIM: tl.constexpr,
-             BLOCK_M: tl.constexpr, BLOCK_N: tl.constexpr):
-    start_m = tl.program_id(0)
-    bh = tl.program_id(1)
-    b = bh // n_heads
-    h = bh % n_heads
-
-    # Pointers into (B, H, S, D)
-    Q_blk = tl.make_block_ptr(
-        base=Q + b*stride_qb + h*stride_qh,
-        shape=(N_CTX, HEAD_DIM),
-        strides=(stride_qs, stride_qd),
-        offsets=(start_m*BLOCK_M, 0),
-        block_shape=(BLOCK_M, HEAD_DIM),
-        order=(1, 0))
-    q = tl.load(Q_blk)
-
-    m_i = tl.zeros([BLOCK_M], dtype=tl.float32) - float("inf")
-    l_i = tl.zeros([BLOCK_M], dtype=tl.float32)
-    acc = tl.zeros([BLOCK_M, HEAD_DIM], dtype=tl.float32)
-
-    # Causal: only iterate up to the diagonal
-    hi = (start_m + 1) * BLOCK_M
-
-    for start_n in range(0, hi, BLOCK_N):
-        K_blk = tl.make_block_ptr(...)  # K offsets
-        V_blk = tl.make_block_ptr(...)
-        k = tl.load(K_blk)
-        v = tl.load(V_blk)
-
-        s = tl.dot(q, tl.trans(k)) * sm_scale  # (BLOCK_M, BLOCK_N)
-
-        # Causal mask within the diagonal block
-        m_offsets = start_m*BLOCK_M + tl.arange(0, BLOCK_M)
-        n_offsets = start_n + tl.arange(0, BLOCK_N)
-        mask = m_offsets[:, None] >= n_offsets[None, :]
-        s = tl.where(mask, s, -float("inf"))
-
-        m_new = tl.maximum(m_i, tl.max(s, 1))
-        alpha = tl.exp(m_i - m_new)
-        p = tl.exp(s - m_new[:, None])
-        l_i = alpha * l_i + tl.sum(p, 1)
-        acc = alpha[:, None] * acc + tl.dot(p.to(v.dtype), v)
-        m_i = m_new
-
-    acc = acc / l_i[:, None]
-    O_blk = tl.make_block_ptr(...)
-    tl.store(O_blk, acc.to(O.dtype.element_ty))
+```text
+for each query tile in parallel:
+    load valid query rows
+    for each valid row i, start m = -infinity, z = 0, acc = zeros(head_dim)
+    for each KV tile through the last valid query position:
+        load K and V, zero-filling out-of-range lanes
+        for each valid query row i:
+            score[j] = dot(Q[i], K[j]) / sqrt(head_dim)
+            mask j > i or j >= sequence_length to -infinity
+            new_m = max(m, max(score))
+            scale = exp(m - new_m)
+            p = exp(score - new_m)
+            acc = scale * acc + p @ V_tile
+            z = scale * z + sum(p)
+            m = new_m
+    store acc / z for valid query rows only
 ```
 
-Whiteboard expectation: you should be able to write this skeleton — outer loop over Q blocks, inner over K/V, online softmax accumulator — in 20-30 minutes. See [FlashAttention_Deep_Dive §12](../L5_Kernels_and_Programming/05_FlashAttention_Deep_Dive.md) for the full version.
+For sequence length 65 and tile width 64, the final query tile has one valid row, index 64. It sees 64 keys in the first tile and one in the second. If every logit is zero, the output must equal the mean of those 65 values. Padding a score with zero would incorrectly include extra keys in the denominator. [Online softmax derivation](../L5_Kernels_and_Programming/05_FlashAttention_Deep_Dive.md#2-online-softmax--computing-without-materializing)
 
 ---
 

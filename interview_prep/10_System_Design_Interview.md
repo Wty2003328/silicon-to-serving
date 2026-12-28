@@ -22,29 +22,28 @@ Most candidates rush to step 4. Strong candidates spend ~30% of the interview on
 
 ---
 
-## 2. Numbers You Must Have Memorized
+## 2. Hardware figures and sizing assumptions
 
 | Quantity | Value |
 |----------|-------|
-| H100 FP16 peak | ~989 TFLOPS dense |
-| H100 FP8 peak | ~1979 TFLOPS dense |
-| H100 HBM3 BW | 3.35 TB/s |
-| H100 HBM capacity | 80 GB (HBM3) / 96 GB (HBM3e) |
-| H100 ridge (FP16) | ~295 FLOP/B |
+| [H100 SXM](https://www.nvidia.com/en-us/data-center/h100/) dense tensor peaks | About 989 TFLOPS FP16, 1,979 TFLOPS FP8 |
+| H100 SXM HBM3 | 80 GB at 3.35 TB/s |
+| H100 SXM ridge (FP16) | 989 / 3.35 ≈ 295 FLOP/B |
 | DGX B200 HBM | 180 GB per GPU at 8 TB/s ([system specifications](https://docs.nvidia.com/dgx/dgxb200-user-guide/introduction-to-dgxb200.html)) |
-| B200 FP8 | ~5 PFLOPS dense |
-| NVLink 4 (Hopper) per-GPU BW | ~900 GB/s aggregate |
-| NVL72 NVLink fabric | ~1.8 TB/s per GPU |
+| [DGX B200 FP8](https://www.nvidia.com/en-us/data-center/dgx-b200/) | 72 PFLOPS sparse across eight GPUs → 4.5 PFLOPS dense per GPU |
+| H100 SXM NVLink | 900 GB/s aggregate bidirectional per GPU |
+| [GB200 NVL72 NVLink](https://www.nvidia.com/en-us/data-center/gb200-nvl72/) | 1.8 TB/s aggregate per Blackwell GPU |
+| [Vera Rubin NVL72 NVLink](https://www.nvidia.com/en-us/data-center/vera-rubin-nvl72/) | 3 TB/s per Rubin GPU, 216 TB/s across 72 GPUs |
+| [Rubin HBM4](https://www.nvidia.com/en-us/data-center/vera-rubin-nvl72/) | 288 GB at 19.2 TB/s per GPU |
 | NDR InfiniBand | 400 Gb/s = 50 GB/s |
 | XDR InfiniBand | 800 Gb/s = 100 GB/s |
-| PCIe Gen5 x16 | 64 GB/s |
+| PCIe Gen5 x16 | About 64 GB/s per direction before overhead |
 | Llama-3-70B params | 70B → 140 GB FP16, 70 GB FP8 |
-| Llama-3-70B KV/token | 320 KB (GQA H_kv=8) |
-| Llama-3-8B KV/token | 128 KB |
-| MFU target dense BF16 | 45–55% |
-| Decode TPOT (70B FP16, batch 1) | ~42 ms (BW-bound) |
-| Tokens/sec/H100 (70B FP8 decent batch) | ~1500 |
-| Cost (cloud H100/hour) | $20-30/8-GPU node |
+| [Llama 3 70B](https://arxiv.org/html/2407.21783v3) FP16 KV/token | 2 × 80 × 8 × 128 × 2 = 327,680 B (320 KiB) |
+| Llama 3 8B FP16 KV/token | 2 × 32 × 8 × 128 × 2 = 131,072 B (128 KiB) |
+| [DeepSeek-V3](https://huggingface.co/deepseek-ai/DeepSeek-V3/blob/main/config.json) two-byte MLA cache/token | 61 × (512 + 64) × 2 = 70,272 B (68.625 KiB) |
+
+These are full-model KV payloads before sharding, replication, padding and runtime overhead. [Work through the cache budget](../L8_Inference_and_Serving/01_KV_Cache.md#11-worked-problems). Use the measured replica rate for each workload and state any assumptions for utilization or price.
 
 For full derivations see [Memory_Hierarchy_and_Roofline](../L3_Microarchitecture/03_Memory_Hierarchy_and_Roofline.md), [GPU_Architecture](../L3_Microarchitecture/02_GPU_Architecture.md), [Networking_and_Interconnect](../L4_Systems_and_Interconnects/01_Networking_and_Interconnect.md).
 
@@ -67,7 +66,7 @@ flowchart TD
     PP -->|KV transfer| DP
     DP -->|SSE stream| Client
     Router --> ModelReg[Model Registry\n+ LoRA Store]:::storage
-    PP --> KVStore[KV Cache\nRadixAttention]:::engine
+    PP --> KVStore[Optional shared KV cache]:::engine
     DP --> KVStore
     Obs[Prometheus + DCGM\n+ OTel]:::storage -.-> Router
     Obs -.-> PP
@@ -85,14 +84,14 @@ flowchart TD
 
 ### Estimate
 
-- 10K RPS peak, average 200 input + 200 output tokens → 4M tokens/sec.
-- Per-replica throughput: 70B FP8 ≈ 1500 tok/s → ~2700 replicas. Each replica is one 8× H100 node.
-- 2700 nodes is huge → push for optimization first: prefix caching, spec decoding, smaller model variants.
-- Realistic: chat workload has 60% prefix-cache hit, spec decode 2× → effective ~5000 nodes worth of work spread, ~1000 nodes is plausible.
+1. Assume 10,000 requests/s at peak, each with 200 input and 200 output tokens. That offers 2 million prompt tokens/s and 2 million generated tokens/s. Keep those counters separate.
+2. Start with a coupled baseline. Suppose an eight-H100 TP=8 replica of a 70B FP8 model sustains 12,000 **output** tokens/s while processing that prompt mix within the latency targets. This is a [capacity-planning assumption](../L8_Inference_and_Serving/15_Production_Architecture.md). Divide by 200 output tokens per request to get 60 requests/s per replica.
+3. `ceil(10,000 / 60) = 167` replicas need **1,336 GPUs**. Provisioning 20% extra capacity means `ceil(12,000 / 60) = 200` replicas or 1,600 GPUs. Size each region separately if traffic cannot cross regions.
+4. If cache hits cover 60% of incoming **prompt tokens**, local prompt work falls to 800,000 tokens/s. Output demand remains 2 million tokens/s. Rerun the coupled baseline and the split design below. The hit rate alone cannot predict how many replicas are saved.
 
 ### Hardware
 
-- H100 8× nodes, NVL72 if available. NDR IB cross-node.
+- Use eight H100 SXM GPUs per baseline node and NDR InfiniBand across nodes. Compare the handoff cost at the chosen placement with a colocated run.
 - Storage: S3 for cold weights, NVMe per node for hot, regional CDN for downloads.
 
 ### Architecture
@@ -101,25 +100,25 @@ flowchart TD
 
 - Edge: TLS, WAF, auth, rate limit, anycast routing to nearest region.
 - Frontend / Router: tokenize, choose model, locality-aware backend selection.
-- Inference: vLLM or TRT-LLM replicas; disaggregated PD pools above ~1000 RPS per region.
+- Replay the coupled baseline and the split alternative shown above on the same traffic. Include queueing, handoff time and per-role GPU counts.
 - Storage: model registry, LoRA store, log/audit pipeline.
 - Observability: Prometheus + DCGM + OTel.
 
 ### Walk a request
 
-User → TLS → auth → rate limit → router (prefix-cache lookup, choose replica) → tokenize → engine admit (chunked prefill if long) → step loop streams tokens back via SSE.
+Authenticate the request, check admission limits and select the model. Tokenize, look up reusable prefixes and choose a worker. In the split design, send missing prompt work to prefill and transfer the KV to decode. Trace the first token, first gap and subsequent server-sent events.
 
 ### Tradeoffs
 
-- vLLM (broad coverage, fast features) vs TRT-LLM (lower latency, harder ops).
-- Disaggregation (~30% fewer GPUs but more complex) vs coupled (simpler but higher GPU count).
-- Spec decoding (2-3× throughput, requires draft model) vs none.
+- Compare the [versioned engine paths](../L8_Inference_and_Serving/08_Inference_Frameworks.md#release-snapshot-for-2026-12-27) at equal quality, batch policy and hardware. Record the selected kernels.
+- Count requests meeting both latency objectives under each placement. A split can lose to a coupled pool when the first decode gap grows. [DistServe replay](../L8_Inference_and_Serving/10_Disaggregated_Serving_2025.md#12-distserve-placement-for-goodput)
+- For speculative decoding, measure emitted tokens per verification cycle and total cycle time including draft work. Recheck at peak concurrency.
 
 ### Failures
 
 - Replica crash → liveness probe restart, requests rerouted. Client sees retry.
 - Hot LoRA causes thrashing → pin, replicate, or warm-pool.
-- Region failover → secondary region absorbs; dataloader replication ensures no data loss.
+- Region loss requires spare capacity and a permitted failover region. Shed excess load when either is unavailable.
 
 ---
 
@@ -166,10 +165,9 @@ flowchart TB
 
 - 70B params; FLOPs/token ≈ 6 · 70e9 = 4.2e11.
 - 15T tokens × 4.2e11 = 6.3e24 total FLOPs.
-- 1024 H100 × 989 TFLOPS × 50% MFU = 5e17 FLOPs/sec.
-- 6.3e24 / 5e17 = 1.26e7 sec ≈ 146 days. Too long.
-- Either reduce tokens (7T, ~70 days), reduce model, or add hardware.
-- Move to FP8 → ~30 days achievable on 1024 H100.
+- At 50% assumed model FLOPs utilization, `1,024 × 989 TFLOPS × 0.5 = 506.37 PFLOPS`.
+- `6.3 × 10²⁴ / (506.37 × 10¹⁵)` seconds is about **144 days**. A 30-day run needs about 4.8 times the sustained throughput.
+- Even assuming the same utilization at the 1,979 TFLOPS FP8 peak, this takes about **72 days**. To meet the deadline, change the GPU budget, model size or token count. Include checkpointing and recovery time.
 
 ### Parallelism
 
@@ -181,7 +179,7 @@ flowchart TB
 ### Network
 
 - NDR IB across nodes; rail-optimized topology.
-- 2 NICs per node, NCCL channels = 4-8.
+- Verify NIC placement and sustained collective bandwidth across the 128 nodes. Include exposed communication in the utilization estimate.
 
 ### Storage
 
@@ -348,7 +346,7 @@ flowchart TD
     classDef llm fill:#bfb,stroke:#333,stroke-width:1px
     classDef cache fill:#fbb,stroke:#333,stroke-width:1px
 
-    Img[Image Input]:::vision --> ViT[ViT Encoder\n~50 GFLOPs/image\n576<br/>tokens × 24 layers]:::vision
+    Img[Image Input]:::vision --> ViT[ViT Encoder<br/>24 × 24 patches]:::vision
     ViT --> Proj[Linear Projection\n→ LLM token<br/>space]:::vision
     Txt[Text Input]:::llm --> Tok[Tokenizer]:::llm
     Proj --> Ctx[LLM Context\nimage + text tokens]:::llm
@@ -379,21 +377,20 @@ For VLM (Llava-style): vision encoder runs on the image, projects into LLM token
 
 ### Capacity
 
-- **Image encoding FLOPs**: ViT-L processes 576 patches (224×224 image, 16×16 patch) through 24 transformer layers. Per-layer cost: 2 × 1024² × 576 ≈ 1.2 GFLOPs → 24 layers ≈ 29 GFLOPs. With projection head and MLP overhead: ~50 GFLOPs/image. On a single L4 (60 TFLOPS FP16): ~1ms/image — negligible.
-- **Text-image fusion attention**: LLM cross-attention over image tokens is dense. For 576 image tokens in a 70B model: attention cost = 2 × d × L × 576 per layer. At 80 layers: ~10× more expensive than 576 text tokens due to larger hidden dim. Budget ~20-30% extra context FLOPs vs text-only.
-- **LLM**: same as before, but context is longer (image tokens inflate prompt by 576-2048 tokens per image).
-- **KV cache**: larger because of image tokens. 70B model: 320 KB/token × 576 image tokens = 184 MB per image in KV. With 100 concurrent image requests: 18.4 GB just for image prefixes — plan GPU memory accordingly.
+- **Count positions.** Assume a 336 × 336 image, 14 × 14 non-overlapping patches, no extra class token and one projected vector per patch. This yields `(336 / 14)² = 576` image positions. A 224 × 224 input with 16 × 16 patches would give 196.
+- **Trace the two payloads.** For a toy 70B decoder with width 8,192, BF16 projected embeddings occupy `576 × 8,192 × 2 = 9 MiB`. In a decoder that prepends these positions to text, they extend the ordinary attention context.
+- **Budget KV.** With Llama 3 70B's FP16 GQA layout, `576 × 320 KiB = 180 MiB` per image prefix. A hundred unshared prefixes occupy **17.58 GiB** before text or generated tokens. The KV payload is 20 times as large as the projected embeddings. [Encoder and KV handoffs](../L8_Inference_and_Serving/10_Disaggregated_Serving_2025.md#which-boundary-does-an-image-cross)
 
 ### GPU Allocation
 
-- Single-node split: on 8×H100, dedicate 1 GPU to ViT encoder (FP16, low utilization, handles many concurrent encodes), 7 GPUs to LLM decoder with TP=7 (or TP=8 with encoder time-sliced). Alternative: separate encoder pool on cheaper GPUs (L4/A10) and forward image tokens over NVLink/IB.
-- Latency budget: image encode 1ms + prefill 100ms + decode as usual. Image encoding never the bottleneck.
+- Test a colocated encoder and a separate encoder pool against the same TP=8 decoder. Check head divisibility and engine support before reserving one GPU out of an eight-way decoder group.
+- Measure image preprocessing, encoder queueing, embedding transfer, prompt processing and first decode gap separately.
 
 ### Caching
 
-- **Image token cache**: hash image bytes → encoded token tensor. For user-generated content: ~5-10% hit rate (re-uploads, thumbnails). For product/stock images: 40-60% hit rate. Saves the 50 GFLOPs encode cost on hits.
-- **KV prefix cache**: cache the image-prefix KV entries. Same image + same system prompt = shared prefix across requests. RadixAttention handles this automatically. Expected savings: 30-50% of prefill compute for cached image+system prefixes.
-- **Multi-modal KV sizing**: with 576 image tokens per request and 320 KB/token: 184 MB prefix per unique image. A 10K-entry image prefix cache needs ~1.8 TB — distributed across the decode pool's GPU HBM, or offloaded to CPU RAM with tiered caching.
+- **Embedding reuse.** Key on image content, preprocessing, encoder and projector versions. An embedding hit can skip encoding even if the surrounding prompt changes.
+- **KV reuse.** Match all preceding positions as well as the image and model identity. Changing the system prompt can invalidate the image's KV even when embeddings are reusable.
+- **Capacity.** At 180 MiB per distinct image prefix, 10,000 entries require `1,800,000 MiB / 1,048,576 ≈ 1.717 TiB`. Compare restore cost with prefill before moving this cache to host memory.
 
 ### Streaming
 
@@ -439,13 +436,13 @@ Eval runner →
 
 ### Capacity
 
-- **MMLU walkthrough**: 14K questions × 4 choices × ~100 output tokens = 5.6M tokens to generate. On 8×H100 at 1500 tok/s per GPU: ~47 minutes wall time. With 2 nodes (16 GPUs): ~23 minutes. This is the "fast CI gate" scenario.
-- **1M prompts**: × 200 output tokens × 50ms TPOT = 10K hours serial = 1.4M GPU-hours? No — parallelize across replicas. 64 replicas × 1500 tok/s = 96K tok/s; 1M·200 / 96K ≈ 35 min. Feasible.
-- **Parallel run budget**: On a dedicated 4-node (32 H100) eval cluster, you can run ~4 eval jobs in parallel (8 GPUs each for a 70B model). MMLU + GSM8K + HumanEval + MT-Bench run in ~1 hour total. Budget this into CI: block merge on regression, allow ~2 hour eval window.
+- **Toy evaluation replay.** Suppose 14,000 questions each trigger four independent 100-token completions. That is 5.6 million generated tokens. At an assumed 12,000 output tokens/s per eight-GPU replica on this workload, generation takes `5,600,000 / 12,000 ≈ 467` seconds, about 7.8 minutes. Two equally loaded replicas take about 3.9 minutes. Scoring existing answer choices by likelihood has a different cost.
+- **Larger run.** A million prompts at 200 generated tokens each need 200 million output tokens. With eight replicas sustaining 12,000 tokens/s each, this takes about 34.7 minutes before setup and judging.
+- **Parallel run budget.** Four eight-GPU nodes can host four such replicas. Decide whether to share them across jobs or shorten the longest job. Include model startup, evaluator time and retries in the deadline.
 
 ### Tradeoffs
 
-- **Batch size vs latency vs throughput for eval workloads**: eval is offline — maximize throughput with large batch sizes (256+). TPOT is irrelevant; only total wall time matters. But: very large batches spike GPU memory (KV cache). For a 70B model on 8 H100: batch 256 uses ~256 × 200 tokens × 320 KB/token = 16.4 GB KV — fits easily. Batch 1024: 65.6 GB — tight. Sweet spot: 512 with chunked prefill.
+- **Batch size.** At 200 resident positions per sequence, a batch of 256 uses `256 × 200 × 320 KiB = 15.625 GiB` of FP16 KV across a 70B replica. At 1,024 sequences that rises to 62.5 GiB. Include prompt **and** generated positions. Doubling resident length doubles the payload. Add weights and workspace before testing throughput.
 - **Greedy (temp=0) vs sample-N**: greedy is deterministic and 1× cost. Sample-N (N=5-10) catches stochastic failures but multiplies cost N×. Pragmatic: greedy for CI, sample-N for nightly full regression.
 - **Judge model size**: LLM-as-judge with 70B is reliable but expensive (eval-on-eval). Use 8B judge for CI, 70B judge for release gates. Human spot-check 1-2% of borderline cases.
 
@@ -502,33 +499,29 @@ flowchart TB
 - Algorithm: GRPO (Group Relative Policy Optimization) — no separate critic model. PPO variant with group-based advantage estimation.
 - Policy model size: 70B. Reward model: 8B or same-size.
 - Generation parameters: K=16 responses per prompt, max output 4096 tokens.
-- Training hardware: 16×H100 nodes or more. Time budget: continuous training for days/weeks.
+- For this toy budget, assign 16 H100 GPUs to generation and a separate 16 to training. Each group uses two eight-GPU nodes.
 
 ### The Inference-Inside-Training Problem
 
-GRPO's generation step is the dominant cost. Each training step requires a full inference pass (KV cache, continuous batching, sampling) to produce K completions per prompt. This is not standard training — it needs an inference engine (vLLM, TensorRT-LLM) embedded inside the training loop.
-
-**Why it matters**: The generation step produces orders of magnitude more tokens than the training step consumes. A single GRPO step with batch 1024 and K=16 produces 16 × 4096 × 1024 = 67M tokens. On 16×H100 at 1500 tok/s each: 67M / 24K = ~46 minutes of generation per training step. The actual gradient computation is ~2 minutes. Generation is 95%+ of step time.
+GRPO samples several answers from a policy for each prompt and compares rewards within each group. The training pass consumes the sampled trajectories. Track the policy version, actual generated lengths and which tokens participate in the loss. A slow sampling loop can hold up the next update.
 
 ### Capacity Math
 
-- **Tokens per step**: batch_size × K × max_output = 1024 × 16 × 4096 = 67.1M tokens.
-- **Generation throughput**: 16×H100 at 1500 tok/s = 24K tok/s aggregate. Wall time: 67.1M / 24K ≈ 46 min/step.
-- **Training throughput**: 70B model, 6 × 70e9 = 420 GFLOPs/token. With 16×H100 FP8 at 50% MFU: 16 × 1979 × 0.5 = 15.8 PFLOPS. Per-step FLOPs: 1024 × 16 × 4096 × 420e9 ≈ 2.8e19. Time: 2.8e19 / 15.8e15 ≈ 30 min.
-- **Total step time**: ~46 min generation + ~30 min training + ~2 min overhead ≈ 78 min/step. At 500 steps to convergence: ~27 days.
-- **Scaling**: doubling GPUs halves both phases. 32×H100 → ~14 days. 64×H100 → ~7 days.
+1. **Generation.** At 1,024 prompts, 16 completions each and 4,096 tokens per completion, the cap is 67,108,864 generated tokens. If every completion reaches the cap and the generation group sustains 24,000 tokens/s, sampling takes about 46.6 minutes.
+2. **Training.** Approximate one dense forward and backward pass on those completion tokens by `6 × 70 billion = 420 GFLOP/token`. This gives `2.82 × 10¹⁹` FLOPs. At `16 × 1,979 TFLOPS × 0.5 = 15.83 PFLOPS` of assumed sustained FP8 compute, this is about 29.7 minutes. Add prompt processing, scoring, reference passes and extra update epochs when applicable.
+3. **End to end.** In a simplified serial run, assume two additional minutes per step. That gives 78.3 minutes per step, or about 27.2 days for 500 steps. Measure the actual phase times and idle time before doubling either GPU pool.
 
 ### Infrastructure Design
 
 - **Generation cluster**: runs vLLM in BF16/FP16 for generation quality (FP8 quantization can degrade sample diversity). Continuous batching, prefix caching for shared prompts. This cluster is sized for token throughput.
 - **Training cluster**: runs FP8 for throughput via Transformer Engine. FSDP/ZeRO-3 sharding across nodes. This cluster is sized for FLOPs.
-- **Weight sync**: after each gradient update, updated policy weights must be transferred to the generation cluster. 70B BF16 = 140 GB. Over NVLink (900 GB/s intra-node): ~160ms. Over IB (50 GB/s inter-node): ~3s. Tolerable once per step.
+- **Weight sync.** A full BF16 policy snapshot is about 140 GB. At a measured one-way 40 GB/s, one serialized transfer takes 3.5 seconds before fan-out and loading. Publish a new policy version only after all participating ranks are ready.
 - **vLLM-inside-training pattern**: frameworks like OpenRLHF and TRL wrap vLLM as the generation backend. The training framework (PyTorch FSDP) owns the weight update loop; vLLM serves as a black-box token generator, receiving weight updates via shared memory or parameter broadcast.
 
 ### Tradeoffs
 
-- **GRPO vs PPO**: GRPO eliminates the critic model (saves 50% of training compute) but needs K responses per prompt (higher generation cost). Net: GRPO wins at K=8-16 for most workloads.
-- **Shared vs separate generation/training cluster**: shared (same GPUs do both) maximizes utilization but requires mode-switching (inference engine teardown → training setup). Separate clusters are simpler to operate but leave generation GPUs idle during training phase. At scale (>64 GPUs), separate is standard.
+- **GRPO vs PPO.** GRPO avoids a learned critic by comparing multiple responses to each prompt. Measure the extra sampling work against the critic training and memory avoided.
+- **Shared vs separate clusters.** Sharing GPUs can reduce idle time but requires switching between inference and training state. Separate groups can overlap work if the update policy permits it. Account for staleness.
 - **Online vs offline generation**: online (generate fresh each step) is standard for RLHF. Offline (pre-generate, reuse) saves compute but stale data hurts policy quality.
 
 ### Failures
@@ -546,8 +539,8 @@ These appear in every design.
 
 | Axis | Sketch |
 |------|--------|
-| Latency vs throughput | Smaller batch → lower latency; bigger batch → higher throughput. Disaggregation breaks the conflict. |
-| Quality vs cost | Bigger model = better answers + 5× more $. Quantization + distillation reduce gap. |
+| Latency vs throughput | Increase batch size and watch token gaps. Test separate prefill and decode queues if interference dominates. |
+| Quality vs cost | Replay the task at a fixed quality threshold and count cost per passing answer. |
 | Generality vs efficiency | One model for all vs specialized models per task. Most products land on a small palette of tier-sized models. |
 | Build vs buy | Run vLLM yourself vs pay for managed (Bedrock, Together, Anyscale). Buy until hitting scale or compliance pain. |
 | Open-source vs closed | Llama-3 / Qwen / DeepSeek vs GPT/Claude. Open gives control + cost; closed gives quality + ops simplicity. |
@@ -604,10 +597,10 @@ A: Clarify scope: what scale? Single model or family? SLO targets? Multi-tenant?
 A: Start with a supported engine and replay your expected request mix at the target model quality. Measure the highest offered rate that satisfies both TTFT and TPOT. Consider custom work when you can point to the limiting component and show the gain under the same conditions. [Worked serving comparison](../L8_Inference_and_Serving/08_Inference_Frameworks.md#15-performance-comparison)
 
 **Q: Walk me through the math: 1000 RPS of 70B FP8 inference on H100.**
-A: Average 200 input + 200 output tokens. Throughput per H100 ~1500 tok/s. 1000 RPS × 400 = 400K tok/s. 400K / 1500 = 267 H100s. Round up for headroom (~300, ~38 nodes of 8 GPUs).
+A: Reuse the toy replay in §3. At 200 input and 200 output tokens per request, the API handles 200,000 tokens/s in each direction. A TP=8 replica producing 12,000 output tokens/s on that mix sustains 60 requests/s. Provision `ceil(1,000 / 60) = 17` replicas, or **136 GPUs**. At 20% extra capacity, provision 20 replicas, or **160 GPUs**.
 
 **Q: How would you make this 50% cheaper?**
-A: (1) Spec decoding 2-3× → halve. (2) FP4 / MXFP weights → another 30% if available. (3) Prefix caching at scale (~30% if chat-heavy). (4) Use lower-tier hardware for non-SLO traffic. (5) Disaggregated PD for utilization.
+A: With 20 identical eight-GPU replicas and fixed unit prices, a 50% reduction means ten replicas. Holding the same 1,200 requests/s target including reserve requires 120 requests/s per replica. Test cache reuse, lower precision and speculation, then replay their combination at the same quality and latency goals.
 
 **Q: How do you pick a model parallelism layout?**
 A: Start with constraints: model size, NVLink domain, network. Try TP up to NVLink size first. Add ZeRO-3 (FSDP) for DP-shardable memory. PP only if the above don't fit. EP only for MoE. Verify with capacity math before committing.
@@ -628,7 +621,7 @@ A: Warm pool absorbs the immediate burst; HPA scales out; rate-limit excess back
 A: A few candidates: cascading failures from a hot LoRA / hot prompt; silent quality regressions after upgrades; KV pool exhaustion under burst; cross-tenant noisy neighbor. Defenses: rate limits, shadow tests, observability, isolation.
 
 **Q: How do you balance prefill and decode pool sizes?**
-A: Compute per-second prefill FLOPs vs per-second decode bytes for the workload mix. Size each pool to its bottleneck. Re-tune monthly as traffic shape evolves; autoscaling smooths short-term fluctuation.
+A: Estimate offered prompt tokens/s times the locally computed fraction. Check decode concurrency, output rate, KV occupancy and token gaps separately. In the [llm-d 1.1 toy replay](../L8_Inference_and_Serving/10_Disaggregated_Serving_2025.md#how-many-prefill-pods-do-we-need), unchanged prompt lengths lead to four versus one prefill pods as reuse changes.
 
 **Q: How does the design change for batch (offline) vs online inference?**
 A: Batch: maximize throughput, longer chunks, no SLO, reuse GPU 100%. Online: respect TTFT/TPOT, smaller chunks, autoscale on latency. They can share hardware via mixed pools with priority preemption.
@@ -639,7 +632,7 @@ A: Batch: maximize throughput, longer chunks, no SLO, reuse GPU 100%. Online: re
 
 - "Designing Data-Intensive Applications" (Kleppmann) — system thinking applies broadly.
 - Production Engineering blogs from Meta, OpenAI, Anthropic, Anyscale, Mosaic.
-- USENIX OSDI / NSDI papers — Mooncake, Splitwise, Sarathi, Orca, vLLM, RadixAttention.
+- [Serving papers and worked examples](../L8_Inference_and_Serving/10_Disaggregated_Serving_2025.md) cover Splitwise, DistServe, Sarathi-Serve and Mooncake.
 - "AI Infrastructure for Anyone" — MosaicML.
 - Various GTC and AI Engineer Summit talks.
 

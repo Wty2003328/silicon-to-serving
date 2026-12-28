@@ -8,7 +8,7 @@
 
 ## 0. The map of the territory
 
-This survey compares accelerator families by workload, memory, scale-up topology and software support. Sections 10–13 give the November 2026 evidence for Rubin, Helios and Google TPU systems.
+This survey compares accelerators by workload, memory, scale-up topology and software support. The December 27, 2026 review revisits the Vera Rubin NVL72 system specification, [Trainium3SR phase placement](08_Cloud_ASICs.md#11-generation-map) and [Atlas SuperPoD sizes](07_Huawei_Ascend.md#6-atlas-950-and-960e).
 
 ---
 
@@ -20,9 +20,9 @@ This survey compares accelerator families by workload, memory, scale-up topology
 | NVIDIA | H200 | Hopper | TSMC 4N | 141 | 4.8 | 1.98 | – | NVLink-4 (8) | CUDA | 700 |
 | NVIDIA | B200 (HGX/DGX) | Blackwell | TSMC 4NP dual-die | 180 | 8.0 | 4.5 | 9.0 | HGX/DGX (8) | CUDA + TE2 | 1 000 |
 | NVIDIA | B300 | Blackwell Ultra | TSMC 4NP dual-die | 288 | 8.0 | 5.4 | 10.8 | NVL72 (72) | CUDA + TE2 | 1 200 |
-| NVIDIA | Rubin GPU | Vera Rubin | dual-die | 288 (HBM4) | up to 22 | see §11 | 50 NVFP4 inference | NVL72 (72), NVLink 6 | CUDA + TE3 | — |
+| NVIDIA | Rubin GPU | Vera Rubin | dual-die | 288 (HBM4) | 19.2 | see §11 | 50 sparse NVFP4 inference | NVL72 (72), NVLink 6 | CUDA + TE3 | — |
 | AMD | MI300X | CDNA 3 | N5 + N6 | 192 | 5.3 | 2.6 | – | xGMI (8) | ROCm 6 | 750 |
-| AMD | MI355X | CDNA 4 | N3 + N6 | 288 | 8.0 | 10.1 | 20.1 | xGMI (8) | ROCm 7 | 1 000 |
+| AMD | [MI355X](05_AMD_Instinct.md#32-mfma-throughput) | CDNA 4 | N3 + N6 | 288 | 8.0 | 5 dense | 10.1 MXFP4 | xGMI (8) | ROCm | 1,400 TBP |
 | AMD | MI450X | CDNA 5 | chiplets | 288 (HBM4) | 23.3 | 20.1 MXFP8 | 40.3 MXFP4 | Helios (72), UALoE | ROCm | — |
 | AMD | MI430X | CDNA 5, HPC | chiplets | 432 (HBM4) | 23.3 | — | — | platform dependent | ROCm | — |
 | AMD | MI455X | CDNA 5 | chiplets | 432 (HBM4) | 23.3 | 20.1 MXFP8 | 40.3 MXFP4 | Helios (72), UALoE | ROCm | — |
@@ -35,10 +35,10 @@ This survey compares accelerator families by workload, memory, scale-up topology
 | AWS | Trainium 3 | NeuronCore-v4 | TSMC 3nm | 144 GiB | 4.9 | 2.52 | (MXFP4) | Trn3 UltraServer (64 or 144) | Neuron + NKI | ~900 |
 | Meta | MTIA v2 | Artemis mesh | TSMC 5nm | 128 LPDDR5 | 0.2 | inference-tier | – | PCIe / Meta-internal | Triton-MTIA | 90 |
 | Meta | MTIA 300 | ranking and recommendation training | chiplets | 216 (HBM3E) | — | — | — | integrated Ethernet NICs | PyTorch / HCCL | — |
-| Cerebras | WSE-3 (IPO May 15, 2026) | wafer mesh | TSMC 5nm wafer | 44 (SRAM) | 21 000 (SRAM) | – (FP16: 125) | – | SwarmX (192 nodes) | Cerebras SDK | 23 000 (system) |
-| Groq | LPU | TSP | TSMC 14nm | 0.23 (SRAM) | (huge SRAM BW) | (~0.75 INT8) | – | GroqLink (600+) | Groq compiler | ~300 |
+| Cerebras | [WSE-3T](09_Specialty_Accelerators.md#14-what-changed-with-cs-4) | wafer mesh | — | 44 (SRAM) | 43,200 (SRAM) | — | — | three wafers per CS-4 | Cerebras SDK | — |
+| NVIDIA | [Groq 3 LPX](09_Specialty_Accelerators.md#22-count-the-resources-in-a-groq-3-lpx-rack) | 256 LPUs | — | 128 (rack SRAM) | 40,000 (rack SRAM) | — | — | LPX rack | compiler scheduling | — |
 | Tenstorrent | Blackhole P150 card | Tensix tiles + NoC | — | 32 (GDDR6) | — | — | — | Ethernet | TT software stack | board dependent |
-| Huawei | Ascend 910C | DaVinci 3.0 | SMIC 7nm dual-die | 128 HBM3 | 3.2 | (INT8 emul.) | – | HCCS / CM-384 (384) | CANN + MindIE | ~600 |
+| Huawei | Ascend 910C | Cube and Vector cores | dual-die | 128 | 3.2 | BF16 0.752 | – | UnifiedBus / CM384 (384) | CANN + MindIE | – |
 
 These are peak rates. Precision, sparsity and vendor-specific inference modes change the operation count. Use a workload benchmark at matched quality and latency to estimate sustained performance.
 
@@ -57,13 +57,13 @@ For a MI455X, the published dense BF16 peak of 5 PFLOP/s divided by 23.3 TB/s lo
 | Vendor | Fabric | Per-chip BW | Scale-up group | Topology | Switch tech |
 |---|---|---|---|---|---|
 | NVIDIA | NVLink 5 | 1.8 TB/s bidirectional | NVL72 (72) | switched all-to-all | electrical NVSwitch |
-| NVIDIA | NVLink 6 | 3.6 TB/s bidirectional | Vera Rubin NVL72 (72) | switched all-to-all | electrical NVLink switches |
+| NVIDIA | NVLink 6 | 3 TB/s bidirectional | Vera Rubin NVL72 (72) | switched all-to-all | electrical NVLink switches |
 | AMD | xGMI | 0.45 TB/s (MI300X) | 8 | Direct mesh | none (direct) |
 | AMD | UALoE (Helios) | 3.6 TB/s bidirectional | 72 | switched all-to-all | Ethernet scale-up |
-| Google | ICI | ~50–100 GB/s/link | 9 216 (Ironwood pod) | 3D torus + OCS | Electrical (intra-rack) + MEMS optical (inter-rack) |
+| Google | ICI | 1,200 GB/s bidirectional | 9,216 (Ironwood pod) | 3D torus | six nearest-neighbor links |
 | AWS | NeuronLink v4 (Trn3) | path dependent | 64 or 144 chips | tiered PCIe Gen6 connectivity | switches and direct links |
 | Cerebras | SwarmX | 1.2 TB/s aggregate | 192 wafers | Broadcast tree | Optical switches |
-| Huawei | HCCS / CM-384 | ~0.4 TB/s | 384 (CM-384) | Mesh + optical | Custom |
+| Huawei | UnifiedBus | 392 GB/s one way | 384 (CM384) | switched | UB switches |
 | Tenstorrent | Ethernet NoC | depends | Ethernet-scale | Standard Ethernet | Ethernet switches |
 
 A scale-up group specifies which devices can communicate over a fabric. Coherence additionally specifies which writes agents may observe and what synchronization establishes visibility. For tensor-parallel inference, count the collectives on the token's critical path and measure their latency at the actual shard size. For expert parallelism, trace bytes per source–destination pair and time the slowest rank. A fabric with ample aggregate bandwidth can still leave one heavily selected expert queuing.
@@ -153,7 +153,7 @@ What's gating each platform's growth:
 | Meta | Mapping embedding lookup and collective traffic onto the MTIA 300 compute grid and message engines. |
 | Cerebras | Wafer yield (44 GB SRAM yield + cost), SwarmX scale-out; IPO completed May 15, 2026 — improved visibility for WSE-3/WSE-4 roadmap |
 | Groq | On-chip SRAM capacity limits weights per chip. More partitions increase activation traffic. |
-| Huawei | SMIC node maturity, HBM supply (geopolitical), SW ecosystem outside China |
+| Huawei | [CloudMatrix placement](07_Huawei_Ascend.md) and transfers between scale-up domains |
 | Tenstorrent | Ecosystem; per-chip throughput vs GPUs |
 
 ---
@@ -186,7 +186,9 @@ Groq announced a non-exclusive inference technology license with NVIDIA in Decem
 
 ## 11. Vera Rubin NVL72 and measured training time
 
-The NVL72 scale-up domain comprises 72 Rubin GPUs and 36 Vera CPUs. Per GPU, NVIDIA specifies 288 GB HBM4, up to 22 TB/s of HBM bandwidth, 3.6 TB/s bidirectional NVLink 6 and up to 50 PFLOPS **NVFP4 inference**. The rack has about 20.7 TB of distributed GPU memory. A load accessing a remote shard traverses the fabric. [Rubin GPU architecture](https://developer.nvidia.com/blog/inside-nvidia-rubin-gpu-architecture-powering-the-era-of-agentic-ai/) · [NVL72 topology](https://developer.nvidia.com/blog/inside-the-nvidia-rubin-platform-six-new-chips-one-ai-supercomputer/)
+The Vera Rubin NVL72 product table lists 288 GB HBM4, 19.2 TB/s local memory bandwidth, 3 TB/s bidirectional NVLink 6 and up to 50 PFLOP/s sparse NVFP4 inference per GPU. The 72 GPUs together expose 20.736 TB of distributed HBM. NVIDIA’s earlier technology overview listed a 3.6 TB/s NVLink figure. For this system, the product table and rack reference architecture agree on 72 × 3 = 216 TB/s aggregate. [Product table](https://www.nvidia.com/en-us/data-center/vera-rubin-nvl72/) · [Reference architecture](https://docs.nvidia.com/reference-architectures/vera-rubin-nvl72-ai-factory/system-hardware) · [Earlier NVLink overview](https://developer.nvidia.com/blog/nvidia-nvlink-the-scale-up-network-for-ai-factories/)
+
+**Worked locality check.** A hypothetical 1.92 GB shard takes at least 0.10 ms to read at 19.2 TB/s from local memory. If the entire shard must arrive from a peer over a symmetric 3 TB/s bidirectional link budget, the receiving direction provides at most 1.5 TB/s. The transfer lower bound becomes 1.28 ms. Scheduling the computation where the shard already lives can help when its output is smaller than the shard.
 
 MLPerf Inference v6.1 listed Rubin in Preview in September. In November's Training v6.1, NVIDIA reported 4.14 minutes on 1,024 Rubin GPUs versus 8.03 minutes on 1,024 GB300 GPUs for the DeepSeek-V3 benchmark. That is 1.94× on the prescribed training task and quality target. It measures the configured cluster, including its software and network. Pretraining V3 from scratch and serving individual tokens are different workloads. [MLCommons September release](https://mlcommons.org/2026/09/mlperf-inference-v6-1-results/) · [MLCommons training analysis](https://mlcommons.org/2026/11/mlperf-training-v6-1-insights/) · [November results and configurations](https://developer.nvidia.com/blog/nvidia-vera-rubin-nvl72-achieves-up-to-2x-blackwell-ultra-performance-in-mlperf-training-v6-1/)
 

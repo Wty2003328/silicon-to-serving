@@ -1,6 +1,6 @@
 # L0 — Silicon & Process
 
-> The bottom of the stack. Everything above this layer — HBM stacks, tensor cores, NVLink switches, CUDA kernels, vLLM schedulers — is a derived consequence of decisions made here. If you cannot reason about leakage current, reticle limits, and yield curves, you cannot honestly reason about why a B200 costs $40k or why Rubin needs backside power delivery.
+> Start with transistor switching, routing, and yield. Then trace how lithography and power delivery constrain a package. The [IEDM 2026 example](01_Silicon_For_AI.md#44-curved-metal-tracks-at-iedm-2026) shows why a new exposure process can change a circuit’s layout.
 
 ---
 
@@ -32,7 +32,7 @@ This layer does **not** cover HBM internals (→ L1), on-die SRAM hardware (→ 
 
 | L0 fact | L1 consequence |
 |---|---|
-| Reticle limit ≈ 858 mm² (33 mm × 26 mm at 0.33 NA EUV); halved to 429 mm² at 0.55 NA High-NA | Multi-die packaging is *mandatory* at frontier scale → CoWoS-S/R/L, EMIB, SoIC |
+| Single exposure field of 858 mm² at 0.33 NA or 429 mm² at 0.55 NA | Larger designs can use separate dies or stitched exposures |
 | Silicon interposer reticle-stitching ceiling ≈ 3.3× field (~2 800 mm²) | CoWoS-S cannot host 2× B200 dies + 8× HBM3e → forces CoWoS-L |
 | Inter-die signaling energy: organic ~1 pJ/bit, silicon-bridge ~0.2 pJ/bit | NV-HBI 10 TB/s die-to-die only thermally feasible on silicon bridges |
 | Defect density D₀ ≈ 0.1 / cm² at TSMC N4 maturity | HBM/logic die area drives package economics; spatial redundancy mandatory |
@@ -43,7 +43,7 @@ This layer does **not** cover HBM internals (→ L1), on-die SRAM hardware (→ 
 |---|---|
 | Subthreshold swing S → 60 mV/decade limit | SRAM idle leakage dominates large on-chip memory → low-Vt only on critical paths |
 | HD (6T) cells = small + slow; HP (9T) cells = big + fast | Tensor-core FMA pipelines use HP cells; L2 / TMEM uses HD cells |
-| GAAFET reduces I_off by ~10× at iso-V_th | N2 generation enables large TMEM without thermal blowup |
+| Gate-all-around geometry improves control of the channel | Leakage also depends on threshold voltage, supply voltage and temperature |
 
 ## What L0 hands off to L3 and above
 

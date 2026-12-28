@@ -12,7 +12,7 @@ Attention is the single most important operation in modern LLMs. Every token gen
 
 $$\text{Attention}(Q, K, V) = \text{softmax}\!\left(\frac{QK^T}{\sqrt{d}}\right)V$$
 
-But the *instantiation* of that equation has evolved dramatically. Multi-head attention (MHA) gives each head independent key-value pairs. Multi-query attention (MQA) shares a single KV pair across all heads. Grouped-query attention (GQA) interpolates between the two. Multi-head latent attention (MLA, DeepSeek-V2/V3) compresses KV into a low-rank latent vector, achieving per-layer compression ratios of ~64x over MHA (comparing the compressed latent vs uncompressed per-layer KV). The end-to-end ratio including RoPE overhead is ~8.5x; see [Frontier_Models_2025_2026](07_Frontier_Models_2025_2026.md) for that comparison basis.
+Multi-head attention (MHA) stores a separate key and value per head. Multi-query attention (MQA) shares one pair. Grouped-query attention (GQA) shares pairs within groups. Multi-head latent attention (MLA) stores a learned latent and a separate positional key. The [DeepSeek-V3 example](07_Frontier_Models_2025_2026.md) shows why both payloads matter.
 
 These choices have direct hardware consequences. The KV cache size during decode determines how many concurrent requests a GPU can serve. The attention variant determines whether decode is memory-bound (MHA, large KV) or compute-bound (MLA, small KV). The online softmax algorithm enables tiled attention kernels that avoid materializing the $N^2$ matrix.
 
@@ -275,7 +275,7 @@ MLA exploits this by factoring the projection through an intermediate bottleneck
 
 $$W_h^K = W_{DKV} \cdot W_{UK}^h$$
 
-where $W_{DKV} \in \mathbb{R}^{D \times r}$ is shared across heads and $W_{UK}^h \in \mathbb{R}^{r \times d_h}$ is per-head. This is valid whenever $r \geq d_h$ (the bottleneck does not restrict the rank of the composed matrix). In practice $r$ is chosen to be much larger than $d_h$ (e.g., $r = 512$ for $d_h = 128$) to preserve model quality.
+where all heads share $W_{DKV}$. Exact factorization of arbitrary existing K and V projections requires the **joint** column space to fit in $r$ dimensions. Having $r\geq d_h$ only controls one head at a time.
 
 **Detailed dimension flow for a single token $x \in \mathbb{R}^D$:**
 
@@ -311,17 +311,9 @@ $$\boxed{C_{\text{MLA}} = n_{\text{layers}} \cdot r \cdot b}$$
 
 Note the factor of 2 disappears because a single latent $\mathbf{c}_{KV}$ reconstructs both K and V.
 
-**Example (DeepSeek-V3):** $n_{\text{layers}} = 61$, $r = 512$, $b = 2$ (FP16):
+**Example (DeepSeek-V3).** With 61 layers, a 512-element latent alone costs 62,464 bytes/token. Add a 64-element RoPE key per layer as derived below. The full payload in half precision is $61(512+64)2=70{,}272$ bytes/token.
 
-$$C_{\text{MLA}} = 61 \times 512 \times 2 = 62{,}464 \text{ bytes/token} \approx 61 \text{ KB/token}$$
-
-Compare with hypothetical MHA ($H = 128$, $d_h = 128$):
-
-$$C_{\text{MHA}} = 2 \times 61 \times 128 \times 128 \times 2 = 4{,}005{,}376 \text{ bytes/token} \approx 3.8 \text{ MB/token}$$
-
-**Compression ratio:** $3{,}800 / 61 \approx 62x$.
-
-At $S = 128K$: MLA uses $\approx 7.6$ GB vs MHA's $\approx 475$ GB — making 128K context feasible on a single node.
+A hypothetical MHA with 128 heads, each with width 128 for both K and V, requires $2\cdot61\cdot128\cdot128\cdot2=3{,}997{,}696$ bytes/token. The ratio is 64 for the latent alone and 56.89 with the positional key. At 131,072 tokens the complete payloads are 488 GiB for MHA and 8.58 GiB for MLA.
 
 ### 5.5 Additional Compute Cost
 
@@ -329,39 +321,21 @@ MLA trades KV cache memory for extra FLOPs at attention time. For each token, re
 
 $$\text{FLOPs}_{\text{reconstruct}} = 2 \cdot H \cdot (r \cdot d_h + r \cdot d_h) = 4 H r d_h$$
 
-This is typically small compared to the attention FLOPs $4S^2 d_h H$ when $S$ is large, but becomes noticeable during decode ($S = 1$) where the reconstruction cost is comparable to the attention cost itself.
+Reconstructing every old token at each step would multiply this cost by the history length. Instead, move the key projection to the query side and postpone the value projection until after summation.
 
 ### 5.6 RoPE Compatibility — Detailed Derivation
 
-A subtle issue: Rotary Position Embeddings (RoPE) are applied to $Q$ and $K$ before attention. If RoPE is applied to the up-projected $K_h$, the composition $K_h = \mathbf{c}_{KV} W_{UK}^h$ means RoPE interacts with the latent space. This is problematic because:
+Write the latent for token $n$ as a column $c_n$, and the head's content key as $U_K^\top c_n$. The query $q_m$ at position $m$ can use
 
-1. RoPE is a position-dependent rotation: $K_h^{(\text{rope})} = R(m) \cdot K_h$. If $K_h = \mathbf{c}_{KV} W_{UK}^h$, then $K_h^{(\text{rope})} = R(m) \cdot \mathbf{c}_{KV} W_{UK}^h$.
-2. The latent $\mathbf{c}_{KV}$ is position-independent (it is a learned projection of the hidden state, without positional encoding). But $R(m) \cdot (\mathbf{c}_{KV} W_{UK}^h)$ cannot be precomputed — you need to know $m$ to apply the rotation, so the rotated key depends on the position at which the key is *used*, not just where it was *produced*.
-3. This means the latent $\mathbf{c}_{KV}$ stored in the KV cache would need to be projected and rotated *per query position*, defeating the purpose of the compressed cache.
+$$q_m^\top U_K^\top c_n=(U_K q_m)^\top c_n.$$
 
-**DeepSeek-V2 solution:** Absorb the position-independent part into a matrix product that can be reordered. Write the attention score for head $h$ at query position $m$ attending to key at position $n$:
+Compute $U_K q_m$ once per query head, then scan the cached latents. Likewise $\sum_n p_n U_V^\top c_n=U_V^\top(\sum_n p_n c_n)$ projects the weighted sum just once.
 
-$$q_h^{(m)\top} \cdot k_h^{(n)} = q_h^{(m)\top} \cdot R(n) \cdot \mathbf{c}_{KV}^{(n)} \cdot W_{UK}^h$$
+Rotating the whole key would insert $R(n)$ between the query and $U_K^\top$. A single transformed query would then depend on $n$. [DeepSeek-V2 §2.1](https://arxiv.org/html/2405.04434#S2.SS1) separates the rotated coordinates from the content coordinates. Concatenate them to get the full key. The unscaled score is
 
-Since $R(n)$ is a block-diagonal rotation, it cannot commute with $W_{UK}^h$ in general. DeepSeek-V2 instead absorbs $W_{UK}^h$ into the query side. Define $\hat{q}_h = q_h W_{UK}^{h\top}$, then:
+$$(U_K q_m)^\top c_n + (R(m)q^R_m)^\top R(n)k^R_n.$$
 
-$$q_h^{(m)\top} R(m) \cdot R(n)^{-1} \cdot \mathbf{c}_{KV}^{(n)} W_{UK}^h \neq \hat{q}_h^{(m)\top} R(m-n) \cdot \mathbf{c}_{KV}^{(n)}$$
-
-This does not factor cleanly because $R(n) W_{UK}^h \neq W_{UK}^h R(n)$ — the rotation and the projection do not commute.
-
-**DeepSeek-V3 solution (decoupled RoPE):** Split the key into a position-independent content part and a position-dependent RoPE part:
-
-$$k_h = \underbrace{\mathbf{c}_{KV} W_{UK}^h}_{\text{content: position-independent}} + \underbrace{\text{RoPE}(x^T W_h^{\text{rope}})}_{\text{positional: position-dependent}}$$
-
-where $W_h^{\text{rope}} \in \mathbb{R}^{D \times d_h^{\text{rope}}}$ with $d_h^{\text{rope}} \ll d_h$ (typically $d_h^{\text{rope}} = d_h / 2 = 64$).
-
-The attention score becomes:
-
-$$q_h^{(m)\top} R(m) \cdot [R(n)^{-1} \mathbf{c}_{KV}^{(n)} W_{UK}^h + k_h^{\text{rope}(n)}]$$
-
-For the content part, the trick is: if we absorb $W_{UK}^h$ into the query (making $\hat{q}_h = q_h W_{UK}^{h\top}$), then the content contribution to the score is $\hat{q}_h^{(m)\top} \mathbf{c}_{KV}^{(n)}$, which is position-independent and can be computed from the latent directly.
-
-For the RoPE part, $k_h^{\text{rope}(n)}$ is small ($d_h^{\text{rope}}$ dimensions) and stored separately in the KV cache. The RoPE portion adds $d_h^{\text{rope}}$ floats per token per layer to the KV cache — a small overhead.
+The cache stores $c_n$ and the already rotated $R(n)k^R_n$. Heads share that positional key.
 
 **Total KV cache per token per layer:** $r + d_h^{\text{rope}}$ floats. For DeepSeek-V3: $512 + 64 = 576$ floats $= 1152$ bytes (FP16). Still a massive savings over MHA's $2 \times 128 \times 128 = 32768$ floats $= 65536$ bytes.
 
@@ -392,7 +366,7 @@ Consider DeepSeek-V3 dimensions: $D = 7168$, $H = 128$, $d_h = 128$, $r = 512$, 
 
 **Compression ratio:** $65{,}536 / 1{,}152 = 56.9\times$.
 
-The compression works because the up-projection matrices $W_{UK}^h, W_{UV}^h$ are shared across all tokens and stored as model weights (not in the KV cache). The KV cache only stores the bottleneck representation $\mathbf{c}_{KV}$, and the per-head K/V are reconstructed on-the-fly during attention. The extra FLOPs for reconstruction ($4Hrd_h = 4 \times 128 \times 512 \times 128 = 33.6$ MFLOPs per token) are negligible compared to the attention FLOPs during prefill ($4S^2 D$), and during decode ($4T d_h H$ for $QK^T + PV$) the reconstruction cost is $33.6$ MFLOPs versus $\approx 4 \times 128000 \times 128 \times 128 = 8.39$ GFLOPs for the attention — a $0.4\%$ overhead.
+The projection matrices stay in the weights. An absorbed decode kernel reads the latents and positional keys directly. The 56.9× ratio compares stored bytes. Measure the effect of wider latent dot products and data reuse on the target kernel separately.
 
 ### 5.8 MLA Worked Numerical Example — Compression and Reconstruction
 
@@ -411,25 +385,23 @@ $$W_{UV}^{(1)} = \begin{pmatrix} 1.0 & 0.5 \\ 0.0 & 0.5 \end{pmatrix}, \quad W_{
 
 **Step 1: Compress (stored in KV cache).**
 
-$$\mathbf{c}_{KV} = W_{DKV}^T \mathbf{x} = \begin{pmatrix} 1.0 & 0.5 & 0.0 & -0.5 \\ 0.0 & 0.5 & 1.0 & 0.5 \end{pmatrix} \begin{pmatrix} 2.0 \\ 1.0 \\ -1.0 \\ 0.5 \end{pmatrix} = \begin{pmatrix} 1.75 \\ -0.25 \end{pmatrix}$$
+$$\mathbf{c}_{KV} = W_{DKV}^T \mathbf{x} = \begin{pmatrix} 1.0 & 0.5 & 0.0 & -0.5 \\ 0.0 & 0.5 & 1.0 & 0.5 \end{pmatrix} \begin{pmatrix} 2.0 \\ 1.0 \\ -1.0 \\ 0.5 \end{pmatrix} = \begin{pmatrix} 2.25 \\ -0.25 \end{pmatrix}$$
 
-**KV cache stores only $\mathbf{c}_{KV} = [1.75, -0.25]$** — 2 elements instead of 8.
+**KV cache stores only $\mathbf{c}_{KV} = [2.25, -0.25]$** — 2 elements instead of 8.
 
 **Step 2: Reconstruct K and V per head (at attention time).**
 
 Head 1:
-$$k_1 = W_{UK}^{(1)T} \mathbf{c}_{KV} = \begin{pmatrix} 1.0 & 0.0 \\ 0.0 & 1.0 \end{pmatrix} \begin{pmatrix} 1.75 \\ -0.25 \end{pmatrix} = \begin{pmatrix} 1.75 \\ -0.25 \end{pmatrix}$$
+$$k_1 = W_{UK}^{(1)T} \mathbf{c}_{KV} = \begin{pmatrix} 1.0 & 0.0 \\ 0.0 & 1.0 \end{pmatrix} \begin{pmatrix} 2.25 \\ -0.25 \end{pmatrix} = \begin{pmatrix} 2.25 \\ -0.25 \end{pmatrix}$$
 
-$$v_1 = W_{UV}^{(1)T} \mathbf{c}_{KV} = \begin{pmatrix} 1.0 & 0.0 \\ 0.5 & 0.5 \end{pmatrix} \begin{pmatrix} 1.75 \\ -0.25 \end{pmatrix} = \begin{pmatrix} 1.75 \\ 0.75 \end{pmatrix}$$
+$$v_1 = W_{UV}^{(1)T} \mathbf{c}_{KV} = \begin{pmatrix} 1.0 & 0.0 \\ 0.5 & 0.5 \end{pmatrix} \begin{pmatrix} 2.25 \\ -0.25 \end{pmatrix} = \begin{pmatrix} 2.25 \\ 1.0 \end{pmatrix}$$
 
 Head 2:
-$$k_2 = W_{UK}^{(2)T} \mathbf{c}_{KV} = \begin{pmatrix} 0.5 & -0.5 \\ 0.5 & 0.5 \end{pmatrix} \begin{pmatrix} 1.75 \\ -0.25 \end{pmatrix} = \begin{pmatrix} 1.0 \\ 0.75 \end{pmatrix}$$
+$$k_2 = W_{UK}^{(2)T} \mathbf{c}_{KV} = \begin{pmatrix} 0.5 & -0.5 \\ 0.5 & 0.5 \end{pmatrix} \begin{pmatrix} 2.25 \\ -0.25 \end{pmatrix} = \begin{pmatrix} 1.25 \\ 1.0 \end{pmatrix}$$
 
-$$v_2 = W_{UV}^{(2)T} \mathbf{c}_{KV} = \begin{pmatrix} 0.5 & 0.5 \\ 0.0 & 1.0 \end{pmatrix} \begin{pmatrix} 1.75 \\ -0.25 \end{pmatrix} = \begin{pmatrix} 0.75 \\ -0.25 \end{pmatrix}$$
+$$v_2 = W_{UV}^{(2)T} \mathbf{c}_{KV} = \begin{pmatrix} 0.5 & 0.5 \\ 0.0 & 1.0 \end{pmatrix} \begin{pmatrix} 2.25 \\ -0.25 \end{pmatrix} = \begin{pmatrix} 1.0 \\ -0.25 \end{pmatrix}$$
 
-**Step 3: Verify MHA-equivalent.** With MHA, the equivalent K projection would be $K_h = X W_h^K = X (W_{DKV} W_{UK}^h)$. For head 1: $W_1^K = W_{DKV} \cdot W_{UK}^{(1)} = \begin{pmatrix} 1 & 0 \\ 0.5 & 0.5 \\ 0 & 1 \\ -0.5 & 0.5 \end{pmatrix}$. Then $k_1 = W_1^{K T} \mathbf{x} = [1.75, -0.25]^T$ — identical to the MLA reconstruction. The low-rank factorization $W_h^K = W_{DKV} \cdot W_{UK}^h$ is exact; no information is lost as long as $r \geq d_h$.
-
-**Why MLA effectively reduces KV cache by the compression ratio.** In MHA, each head stores its own $k_h, v_h \in \mathbb{R}^{d_h}$, totaling $2 H d_h$ elements per token per layer. MLA stores one shared $\mathbf{c}_{KV} \in \mathbb{R}^r$, totaling $r$ elements. The ratio is $2Hd_h / r$. Since the reconstruction matrices $W_{UK}^h, W_{UV}^h$ are model parameters (not per-token), they cost zero KV cache memory. The trade is: KV cache memory drops by $2Hd_h/r$, but each attention step pays $2Hrd_h$ extra FLOPs for the up-projections — a memory-compute tradeoff that is overwhelmingly favorable during decode, where KV cache size is the bottleneck.
+**Step 3. Check the result.** The first head uses an identity key projection, so its key must equal the latent. The first coordinate is $2 + 0.5 - 0.25=2.25$. The second is $0.5-1+0.25=-0.25$. Here the two-element latent reconstructs all eight content elements because we built every projection from that shared factor. The toy calculation omits RoPE.
 
 ---
 
@@ -564,10 +536,10 @@ After all tiles: $O_i = \mathbf{o}_i^{(T)} / \ell_i^{(T)}$.
 | Llama-3 70B | GQA | 80 | 64 | 128 | $G=8$ | 328 KB |
 | Llama-3 405B | GQA | 126 | 128 | 128 | $G=8$ | 516 KB |
 | PaLM 540B | MQA | 118 | ? | 256 | — | 121 KB |
-| DeepSeek-V3 | MLA | 61 | 128 | 128 | $r=512$ | 61 KB |
+| DeepSeek-V3 | MLA | 61 | 128 | 128 | 512 + 64 | 70,272 B |
 | Hypothetical MHA | MHA | 61 | 128 | 128 | — | 3,909 KB |
 
-DeepSeek-V3's MLA achieves **64x** KV cache reduction versus a hypothetical MHA with the same dimensions. Note: the 61 KB figure above counts only the compressed latent ($d_c = 512$) per layer. The full KV per token also includes the decoupled RoPE key projection ($d_R = 64$ per layer), which adds ~9 KB across 61 layers, bringing the total to ~70 KB per token. The 64x ratio compares per-layer latent-only sizes; the end-to-end ratio including RoPE is ~8.5x.
+Compare §5.7 for the 56.9× reduction against a hypothetical 128-head MHA with 128-dimensional keys and values.
 
 ---
 
@@ -623,15 +595,15 @@ flowchart TD
 | 5 | Variance of unscaled dot product | $d_h \sigma^4$ | Entries ~ $\mathcal{N}(0,1)$ |
 | 6 | MHA KV per token (Llama-2 70B) | 2.5 MB | 80 layers, 64 heads, $d_h$=128 |
 | 7 | GQA KV per token (Llama-3 70B) | 320 KB | 80 layers, 8 KV heads |
-| 8 | MLA KV per token (DeepSeek-V3) | 61 KB | 61 layers, $r$=512 (excludes decoupled RoPE key; full KV including RoPE is ~70 KB) |
-| 9 | MLA compression vs MHA | 64x | DeepSeek-V3 dimensions (per-layer latent KV vs per-layer full KV; total-KV ratio including RoPE overhead is ~8.5x, see below) |
+| 8 | MLA KV per token (DeepSeek-V3) | 70,272 B | Includes the positional key |
+| 9 | MLA compression vs MHA | 56.89× | Baseline in §5.7 |
 | 10 | GQA typical group ratio | $H/G$ = 8 | Llama-3: 64 query / 8 KV |
 | 11 | Online softmax state | $d_h + 2$ values | Per query row in SRAM |
 | 12 | Rescale factor range | $(0, 1]$ | $e^{m_{old} - m_{new}} \leq 1$ |
 | 13 | MLA reconstruction FLOPs | $4Hrd_h$ | Per token, all heads |
 | 14 | DeepSeek-V3 context length | 128K | Served with MLA KV cache |
-| 15 | MLA KV at 128K context | ~7.6 GB | Fits on one H100 |
-| 16 | MHA KV at 128K (same model) | ~475 GB | Requires multi-GPU |
+| 15 | MLA KV at 131,072 tokens | 8.58 GiB | 61 layers |
+| 16 | MHA KV at 131,072 tokens | 488 GiB | 61 layers, 128 heads |
 | 17 | Llama-3 405B GQA KV at 128K | ~64 GB | Fits on one H100 |
 | 18 | Attention decode AI (MHA) | $\sim d_h / (2Hd_h) = 1/(2H)$ | FLOPs/byte, memory-bound |
 | 19 | Attention decode AI (MLA) | Higher (smaller KV reads) | Less memory-bound |
@@ -654,11 +626,7 @@ flowchart TD
 
 **A:**
 
-MLA: $C = 61 \times 512 \times 2 = 62{,}464$ bytes/token $\times 65{,}536 = 3.8$ GB per request.
-
-GQA: $C = 2 \times 61 \times 8 \times 128 \times 2 = 250{,}624$ bytes/token $\times 65{,}536 = 15.6$ GB per request.
-
-MLA is $4.1$x smaller. At 64K context on an 80 GB GPU (40 GB for KV), MLA serves $\lfloor 40/3.8 \rfloor = 10$ requests while GQA serves $\lfloor 40/15.6 \rfloor = 2$.
+MLA uses $61(512+64)2=70{,}272$ bytes/token or 4.289 GiB at 65,536 tokens. GQA uses $2\cdot61\cdot8\cdot128\cdot2=249{,}856$ bytes/token or 15.25 GiB. The ratio is 3.56. A 40 GiB cache budget holds 9 MLA requests or 2 GQA requests before rounding and metadata.
 
 ### Problem 3: Verify Online Softmax by Hand
 

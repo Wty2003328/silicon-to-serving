@@ -216,7 +216,7 @@ All methods above are PTQ: the model is quantized *after* training completes, wi
 2. **Models with sensitive layers** — first/last layers, embedding tables, and attention projection layers often require mixed-precision treatment that QAT can learn automatically.
 3. **Deployment economics** — when the model will serve billions of tokens, the hardware cost savings from lower precision ($4\times$ memory reduction, $2\times$ throughput) justify the one-time training investment.
 
-**Production trend (2025–2026).** Most LLM deployments use PTQ (GPTQ/AWQ/SmoothQuant) at 8-bit for latency-critical serving, and QAT only for aggressive 4-bit targets where PTQ quality is insufficient. Llama-3 ships both FP16 and pre-quantized INT4/AWQ checkpoints optimized via PTQ, reflecting the industry default. The line between PTQ and QAT is blurring: methods like **SpinQuant** (learned rotation matrices applied before quantization) and **Quantization-Aware Fine-Tuning (QAFT)** add a brief fine-tuning phase after PTQ — typically 1–2 epochs on a small dataset — recovering most of the QAT quality benefit at roughly $1/10$th the training cost. These hybrid approaches are becoming the pragmatic choice for 4-bit deployment of frontier-scale models.
+**Choosing a recipe.** Start with a calibration set from the target task and test a PTQ baseline on held-out requests. Compare reconstruction error in the worst layers with task-level results. If outliers dominate, try rescaling or a learned rotation. If the task still regresses, compare a higher-precision exception for the sensitive layers with the cost of quantization-aware training.
 
 ---
 
@@ -665,7 +665,7 @@ $$
 M_{\mathrm{KV}} = 2 \cdot L \cdot n_{\text{kv}} \cdot d_h \cdot S \cdot b
 $$
 
-For Llama-3-70B ($L=80$, $n_{\text{kv}}=8$, $d_h=128$) at $S = 128\text{K}$ context in FP16 ($b=2$): $M_{\mathrm{KV}} \approx 40$ GiB per request — *more than the model weights themselves* at long context, so the KV cache is the dominant memory consumer and the primary throughput limiter. Quantizing FP16→INT8 halves this to 20 GB; →INT4 quarters it to 10 GB. This directly translates to more concurrent requests per GPU.
+For a Llama 3.1 70B-style GQA cache, $L=80$, $n_{\rm kv}=8$, $d_h=128$. At 131,072 tokens, the FP16 payload is $131072\cdot327680=40$ GiB per request. FP8 needs 20 GiB and packed 4-bit values need 10 GiB before scales, padding or higher-precision residuals.
 
 ### 9.2 Granularity options
 
@@ -727,7 +727,7 @@ KV cache quantization requires calibration data to determine the per-token or pe
    - INT8 per-token: $< 0.15$ perplexity point regression.
    - INT4 per-group ($G=64$): $0.3$--$0.8$ perplexity point regression — requires careful tuning and possibly mixed precision (FP8 for early layers, INT4 for later layers).
 
-For production deployment, **FP8 KV cache** is the default on H100/B200: 2x KV cache compression with negligible quality loss and native hardware support. INT4 KV cache is used only when KV cache is the dominant memory bottleneck (e.g., serving 100K+ context on a single GPU).
+To choose a cache dtype, hold the weights, prompt set and sampling fixed. Compare long-range retrieval and output quality first. Then measure peak allocated bytes, prefill latency and decode throughput at the intended concurrency. Halving raw KV bytes helps most when KV reads or capacity limit the workload.
 
 ### 9.6 Runtime support and the fused dequant path
 

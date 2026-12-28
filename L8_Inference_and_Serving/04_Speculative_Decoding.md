@@ -443,6 +443,28 @@ For a concrete deployment, vLLM tested `moonshotai/Kimi-K2.5` with the companion
 
 ---
 
+### 7.6 How many experts does verification touch?
+
+Two draft trees with the same number of nodes can take different times to verify on a mixture-of-experts target. The December 19 *Routing the Speculation* preprint measures the **expert footprint**, the distinct experts activated by the verification batch at each MoE layer, averaged over those layers. More distinct experts can require more weight traffic and grouped matrix operations. [Method and cost model, sections 3 and 4](https://arxiv.org/html/2612.32635#S3)
+
+1. Profile matched trees at a chosen batch size and arrival rate. Record depth, width, mean accepted length and expert IDs. Time a separate run with tracing hooks disabled.
+2. Fit verification time to a base cost plus terms for depth, width and footprint. Compare nearby tree shapes by their gain in accepted length per extra unit of cost. The paper grows depth or width greedily.
+3. Recheck the operating point as load changes. When another request already activates an expert, an extra branch can reuse it. Each expert is counted once per layer across the batch.
+
+**Work a single layer.** Four verification tokens route to two experts each. Tree A uses pairs (0,1), (1,2), (0,2), (1,2). Tree B uses (0,1), (2,3), (4,5), (6,7). Both produce eight assignments. Their footprints are 3 and 8. Suppose the shape terms total 1.0 ms for each and the fitted expert term is 0.1 ms per distinct expert. Verification takes 1.3 and 1.8 ms. At mean lengths 2.6 and 3.0, the respective estimates are 2.0 and 1.67 emitted tokens per verification millisecond. B accepts more but returns less per unit of verification time. Include draft cost and queueing when measuring end-to-end performance.
+
+### 7.7 A drafter fitted during the request
+
+The December 21 *Just-in-Time Speculative Decoding* preprint uses target hidden states collected during inference to fit a small kernel ridge regressor. The draft can specialize to a single sequence. It requires access to internal target features and the output head. [Algorithm, sections 3 and 4](https://arxiv.org/html/2612.35758)
+
+1. Pair a preceding feature and the next token's embedding with the actual feature the target produced at that next position. Similar examples can then inform a prediction for a new pair.
+2. Predict a feature, pass it through the target's output head, then use the drafted token and predicted feature to propose another position.
+3. Let the target verify the draft as in §2. Use the resulting target features to update the regressor. Retire old examples to bound the state.
+
+**One-coordinate illustration.** Take a toy one-example kernel ridge fit. Its training self-similarity is 1, regularization is 0.25, and the observed output coordinate is 5. The coefficient is $5/(1+0.25)=4$. A new input with similarity 0.75 predicts $0.75\cdot4=3$. The real model predicts a vector and combines contributions from several examples. The verification step still decides what to emit. A short request may end before online fitting pays for itself.
+
+---
+
 ## 8. Acceptance Rate Math: Unified Framework
 
 All speculative decoding methods share the same mathematical skeleton. The difference is how the draft distribution $q$ is produced.

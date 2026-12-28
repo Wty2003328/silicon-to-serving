@@ -39,7 +39,7 @@ GDDR7 per chip: ~144 GB/s (32 b @ 36 Gbps). To deliver 9.8 TB/s would require **
 |---|---|---|---|---|---|
 | HBM3 | 1024 b | 6.4 Gbps | 819 GB/s | ~5.0 | Legacy training (H100 launch) |
 | HBM3e (12-Hi) | 1024 b | 9.6 Gbps | 1.23 TB/s | ~4.0 | Frontier (B200, MI355X) |
-| HBM4 (16-Hi) | 2048 b | ~10 Gbps | ~2.5 TB/s | <3.5 | Rubin, MI400 |
+| HBM4 (12-high example) | 2048 b | 11 Gb/s | 2.816 TB/s | varies | Micron 36 GB, see §9 |
 | GDDR7 | 32 b | 36 Gbps | 144 GB/s | ~7.0 | Consumer GPU |
 | DDR5-6400 | 64 b | 6.4 Gbps | 51.2 GB/s | ~10.0 | Host CPU |
 | LPDDR5X | 64 b | 8.5 Gbps | 68 GB/s | ~5.0 | Mobile / Grace CPU |
@@ -58,10 +58,10 @@ flowchart TB
         DN["DRAM die N (top)<br/>~30 µm thinned"]:::dram
         DD["… intermediate DRAM dies …"]:::dram
         D1["DRAM die 1"]:::dram
-        BASE["BASE DIE (logic node — TSMC N5/N4 in HBM4)<br/>PHY · OD-ECC · PMIC · BIST · maybe PIM"]:::base
+        BASE["Base die · interface and control logic<br/>process varies by product"]:::base
         DN --- DD --- D1 --- BASE
     end
-    BUMPS["Microbumps<br/>HBM3e: 40 µm pitch · HBM4: Cu-Cu hybrid bond <10 µm"]:::bump
+    BUMPS["Stack interconnect<br/>bonding process depends on product"]:::bump
     INTP["Silicon interposer (CoWoS-S) or<br/>CoWoS-L Si bridge"]:::interposer
     BASE --> BUMPS --> INTP
     classDef dram fill:#bae6fd,stroke:#0369a1,color:#000
@@ -279,27 +279,15 @@ Every HBM stack has spare TSVs. The base-die self-test at boot scans all TSVs by
 
 ## 5. The base die — increasingly a real chip
 
-Through HBM2/3, the base die was a glorified PHY-and-buffer chip on an old DRAM process. **HBM4 changes the rules** by moving the base die onto a real logic node. Confirmed: TSMC HBM4 base dies on both 12nm and 5nm nodes. SK hynix is building a dedicated $3.87B HBM4 packaging fab in Indiana to support volume production. What this enables:
+The base die connects the stacked DRAM to the accelerator. Integrating a logic process there lets the memory designer optimize signaling and control separately from the dense storage cells. SK hynix describes a 12 nm base die in its December HBM4E product. [SK hynix product details](https://news.skhynix.com/en/mass-production-hbm4e/)
 
-### 5.1 Better PHY
+### 5.1 Charge the PHY for bits moved
 
-Logic-node transistors deliver ~2× the FoM (gain × bandwidth / power) of DRAM-process transistors. Per-pin PHY power drops from ~5 pJ/bit (HBM3) to <3.5 pJ/bit (HBM4). On a 16 TB/s package, that 1.5 pJ/bit gap is 24 W — half the package signaling budget.
+Estimate dynamic signaling power by multiplying **bits per second** by joules per bit. For a hypothetical sustained 16 TB/s in one direction, reducing energy by 1.5 pJ/bit on that same interface would save 16 × 8 × 1.5 = 192 W. A device operating at 25% of that traffic rate saves 48 W under this linear model. Static power, refresh and cooling are separate terms.
 
-### 5.2 On-die ECC (OD-ECC)
+### 5.2 Compute near memory
 
-Every 256-bit codeword carries SECDED + chip-kill. The base die corrects single-bit errors *before* they reach the memory controller, dropping uncorrectable BER by 4+ orders of magnitude. Critical at 16 TB/s, where even 10⁻¹⁵ raw BER is one error every minute.
-
-### 5.3 Power management (PMIC)
-
-Per-PC voltage regulation. Banks sleeping → lower V_dd. Active banks under thermal pressure → reduce $V_{dd}$, raise refresh, and signal back-pressure to the GPU. The thermal feedback loop (§6) becomes manageable.
-
-### 5.4 Direct-to-compute integration
-
-Because the base die is a logic die, the GPU vendor can put **GPU-specific logic** in the base die: portions of the memory controller, atomic-operation engines, prefetchers. NVIDIA's roadmap implies parts of the L2 cache controller may live in the base die for Rubin.
-
-### 5.5 Processing-in-memory (PIM)
-
-Samsung's HBM-PIM and SK hynix's AiM put SIMD ALUs in the base die that operate on data without ever moving it through the PHY. For workloads that are *pure* memory-streaming (e.g., embedding lookup, simple GEMV), PIM cuts data movement by 5–10× and energy by 70%+. Not yet mainstream because programming models are immature, but a real 2026–2027 vector.
+Moving a reduction closer to storage can save interface traffic. If an operation sums 1,024 FP16 values and returns just one FP32 result, sending the raw data costs 2,048 bytes. Returning the sum costs four bytes, assuming the inputs already reside in the stack. The design still pays for reading the cells, performing the reduction and communicating the command. A product needs explicit compute and software support to do this. [Samsung’s HBM-PIM design](https://news.samsung.com/global/samsung-develops-industrys-first-high-bandwidth-memory-with-ai-processing-power)
 
 ---
 
@@ -380,45 +368,17 @@ Aging shifts the optimal eye-sample point. Symptom: ECC correctable-error rate c
 
 ---
 
-## 9. The 2025–2027 HBM roadmap
+## 9. HBM4 and HBM4E in production
 
-```mermaid
-%%{init: {"flowchart": {"defaultRenderer": "elk", "nodeSpacing": 60, "rankSpacing": 60, "htmlLabels": false}}}%%
-gantt
-    title HBM generation rollout
-    dateFormat  YYYY-MM
-    axisFormat  %Y-%m
+**Reviewed December 27, 2026.** Micron lists its 12-high, 36 GB HBM4 in volume production with more than 2.8 TB/s per stack. SK hynix announced mass production of its **8-high, 32 GB HBM4E** on December 27, after sampling a **12-high, 48 GB** version in June. The 8-high part uses Advanced MR-MUF assembly and is rated above 16 Gb/s per pin. Accelerator qualification and operating rates are separate product milestones. [Micron HBM4](https://www.micron.com/products/memory/hbm) · [SK hynix December announcement](https://news.skhynix.com/en/mass-production-hbm4e/)
 
-    section HBM3
-    Production peak               :2023-06, 2024-12
+**Worked design comparison.** How can the newer stack have more bandwidth and less capacity?
 
-    section HBM3e
-    First product (B200, MI355X)  :2024-04, 2026-06
-    8/12-Hi mainstream            :2024-06, 2027-12
+1. **Count storage.** Each 32 Gb DRAM die contributes 4 GB. Stacking eight gives 32 GB, and twelve give 48 GB. The base die provides logic and contributes no DRAM capacity to this sum.
+2. **Count wires.** Assume a 2,048-bit interface. At 16 Gb/s per pin the reference rate is 2,048 × 16 / 8 = 4,096 GB/s, or 4.096 TB/s per stack. This arithmetic uses the round 16 Gb/s point. Equipment can negotiate a different rate.
+3. **Choose a package.** Eight 36 GB stacks give 288 GB. Eight 32 GB stacks give 256 GB. A 270 GB resident working set fits by raw capacity on the first design and needs sharding or compression on the second. If it shrinks to 240 GB, compare sustained bandwidth and runtime reserves on both.
 
-    section HBM4
-    Sampling / early production   :2025-Q3, 2026-Q2
-    Hybrid-bond ramp              :2026-Q1, 2027-Q4
-    Mainstream (Rubin, MI400)     :2026-Q4, 2028-12
-
-    section HBM4e (proj)
-    Sampling                      :2027-Q4, 2028-12
-```
-
-Stack-height ceiling rises 8 → 12 → 16 → likely 20-Hi; per-pin frequency rises 6.4 → 9.6 → ~10 → ~12 Gbps; bus width jumps from 1 024 to 2 048 with HBM4. Energy/bit drops by ~30% per generation thanks to base-die logic-node migration.
-
-**HBM4 production status (updated May 2026):** TSMC HBM4 base dies confirmed on 12nm and 5nm nodes. SK hynix building a $3.87B HBM4 packaging fab in Indiana. HBM4 status upgraded from "projected" to **sampling / early production** — base dies are in volume, with hybrid-bond ramp underway for mainstream 2026-Q4 deployment in Rubin and MI400.
-
-Capacity per stack:
-
-| Gen | Stack height | Per-die capacity | Per-stack |
-|---|---|---|---|
-| HBM3 | 8-Hi | 2 GB | 16 GB |
-| HBM3e | 12-Hi | 3 GB | 36 GB |
-| HBM4 | 16-Hi | 4 GB | 64 GB |
-| HBM4e (proj) | 16-Hi | 6 GB | 96 GB |
-
-8-stack package capacities: 128 GB → 288 GB → 512 GB → ~768 GB. Fits Llama-4-Maverick-class models in BF16 on a single package by HBM4e.
+The two eight-stack designs are teaching examples. Use the accelerator’s published capacity for deployment planning.
 
 ---
 
@@ -429,7 +389,7 @@ Decisions made at L1 propagate up:
 - **Channel count** dictates how many independent memory-controller queues live in the GPU L2 cache subsystem. B200's 8 stacks × 16 channels = 128 independent channels per package. The L2 partitioning at L3 mirrors this.
 - **Bank parallelism** dictates the GPU's prefetch depth. A kernel issuing fewer concurrent requests than there are banks underutilizes the memory subsystem.
 - **Refresh latency** determines worst-case load latency. Memory-controller schedulers aware of refresh-cycle timing can reorder loads to avoid the refresh window.
-- **OD-ECC presence** changes how the GPU's L2 ECC is configured (no need to duplicate single-bit detection).
+- **On-die ECC** protects a specific error domain. The interface and GPU caches can require additional protection against other faults.
 
 Full coverage in [L3 Memory_Hierarchy_and_Roofline](../L3_Microarchitecture/03_Memory_Hierarchy_and_Roofline.md).
 
@@ -440,14 +400,14 @@ Full coverage in [L3 Memory_Hierarchy_and_Roofline](../L3_Microarchitecture/03_M
 | Quantity | Value | Why |
 |---|---|---|
 | HBM3e per-stack BW | 1.23 TB/s | 1024 b × 9.6 Gbps / 8 |
-| HBM4 per-stack BW | ~2.5 TB/s | 2048 b × ~10 Gbps / 8 |
+| HBM4 per-stack BW | 2.816 TB/s | 2,048 bits × 11 Gb/s / 8 |
 | HBM stack capacity (12-Hi/3 GB) | 36 GB | HBM3e peak |
-| HBM stack capacity (16-Hi/4 GB) | 64 GB | HBM4 launch |
-| 8-stack package BW (HBM3e) | ~9.83 TB/s | B200 / MI355X |
-| 8-stack package capacity (HBM4) | 512 GB | Rubin target |
-| Per-pin signaling rate | 9.6 → ~10 Gbps | Energy-driven cap |
+| SK hynix HBM4E production example | 32 GB | eight 32 Gb dies |
+| 8-stack package BW (HBM3e) | ~9.83 TB/s | assumes 9.6 Gb/s on every data pin |
+| 8-stack package capacity (HBM4) | 288 GB | eight 36 GB stacks |
+| Per-pin signaling rate | over 16 Gb/s | SK hynix 8-high HBM4E announcement, §9 |
 | Bus width per stack | 1024 → 2048 b | HBM4 doubling |
-| Energy per bit (HBM3 → HBM4) | ~5 → <3.5 pJ/bit | Base-die logic node |
+| I/O power | bit rate × energy per bit | use the same interface boundary |
 | $t_{\text{RCD}}$ (row activate) | ~14 ns | Sense-amp regen floor |
 | $t_{\text{CAS}}$ (column read) | ~2 ns | Burst latency |
 | $t_{\text{RP}}$ (precharge) | ~14 ns | Bank close |
@@ -462,7 +422,7 @@ Full coverage in [L3 Memory_Hierarchy_and_Roofline](../L3_Microarchitecture/03_M
 | Banks per PC | 32 | Total ~1024 banks/stack |
 | TSV-bus capacitance (16-Hi) | ~1.1 pF | PHY drive budget |
 | TSV current-density limit | $5 \times 10^5$ A/cm² | Electromigration |
-| HBM-stack microbump pitch (HBM3e/HBM4) | 40 / <10 µm | Solder vs. hybrid-bond |
+| Stack assembly | product-specific | Advanced MR-MUF in the §9 HBM4E example |
 | Per-stack bank parallelism (concurrent open rows) | up to 32 PCs × 16 = 512 | Why bank-aware schedulers matter |
 
 ---

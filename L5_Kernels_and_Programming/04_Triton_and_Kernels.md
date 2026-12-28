@@ -67,89 +67,28 @@ Each program instance computes one $BLOCK_M \times BLOCK_N$ output tile by loopi
 
 ---
 
-## 2. Triton 3.x — Updated Capabilities
+## 2. Moving a tile in Triton 3.9
 
-Triton has evolved substantially since its initial release. The 3.x line (2024-2026) adds Hopper/Blackwell-native features that narrow the gap with CUTLASS. The latest release, **Triton 3.6.0** (2026), brings Blackwell-first features that make Triton a viable primary kernel tool even for next-generation hardware.
+### 2.1 Choose an addressing model
 
-### 2.1 New features in Triton 3.x
+A matrix tile needs a starting coordinate, a mapping from coordinates to storage, and a rule for the last partial tile. In Triton 3.9, `tl.make_block_ptr` raises `NotImplementedError` and `tl.advance` was removed. The old `boundary_check` and `padding_option` arguments on loads and stores also disappeared. Read older examples by identifying these three pieces first. [Triton 3.9.0 breaking changes](https://github.com/triton-lang/triton/releases/tag/v3.9.0)
 
-| Feature | Status | Impact |
-|---|---|---|
-| Hopper TMA support | Stable | Bulk tile loads without register pressure |
-| `wgmma` async tensor-core dispatch | Stable | Asynchronous warpgroup MMA |
-| Block pointers (`tl.make_block_ptr`) | Stable | Ergonomic multi-dimensional tile addressing |
-| `tl.async_copy` / `tl.barrier` | Experimental | Producer-consumer async pipelines |
-| FP8 (E4M3, E5M2) | Stable | Native FP8 matmul on Hopper |
-| FP4 (NVFP4) | Experimental | Blackwell FP4 tensor cores |
-| `num_stages` software pipelining | Stable | Multi-stage prefetch overlap |
-| Multidimensional batch support | **3.6.0** | Native multi-dim batch dimensions in kernels |
-| Ragged TMA for Blackwell | **3.6.0** | Variable-length TMA descriptors for Blackwell tensor memory accelerator |
-| TMEM support for Blackwell | **3.6.0** | Direct access to Blackwell tensor memory |
-| GFX950 (MI350) AMD support | **3.6.0** | AMD Instinct MI350 GPU backend |
-| GFX1250 (RDNA4) support | **3.6.0** | Consumer AMD GPU backend |
-| Warp specialization (production) | **3.6.0** | Production-ready producer-consumer warp roles |
-| Gluon framework | **3.6.0** | New IR and analysis framework for Triton optimization |
-| BF16x3 trick | **3.6.0** | 3-way BF16 packing for higher throughput |
-| MXFP scaled dot decomposition | **3.6.0** | Microscaling FP format support in dot operations |
+- With **pointer tensors**, compute offsets, then supply a mask to each load or store. For a matmul, supply zero for invalid input lanes so the dot product is unchanged. Section 4 uses this path.
+- With **tensor descriptors**, describe the base address, shape, strides and block shape once. Pass a new origin to each descriptor operation. Boundary loads can zero-fill automatically. On compatible NVIDIA targets this path can use the Tensor Memory Accelerator (TMA). Check alignment, strides and the descriptor allocator when choosing this path. [Descriptor API and example](https://triton-lang.org/main/python-api/generated/triton.language.make_tensor_descriptor.html)
 
-### 2.2 Block pointers
+### 2.2 Walk the edge of a matrix
 
-Block pointers simplify the pointer-arithmetic-heavy code that dominates Triton kernels:
+Consider a row-major FP16 matrix with 130 rows and 72 columns, a 16-byte-aligned base and a 64 × 32 tile. The row stride is 144 bytes and the innermost stride is one element.
 
-```python
-@triton.jit
-def matmul_tiled(A, B, C, M, N, K,
-                 BLOCK_M: tl.constexpr, BLOCK_N: tl.constexpr,
-                 BLOCK_K: tl.constexpr):
-    pid_m = tl.program_id(0)
-    pid_n = tl.program_id(1)
+1. Launch three tiles on each axis. The last tile starts at row 128, column 64. Its first element has offset `128 × 72 + 64 = 9,280` in elements.
+2. Only rows 128–129 and columns 64–71 are valid. A pointer load tests both bounds. A zero-padded descriptor load uses origin `[128, 64]` with the original matrix shape.
+3. There are 16 valid elements and 2,032 padding lanes. An all-ones input should sum to 16 for this tile. A store must update only the 16 valid destinations.
 
-    a_block_ptr = tl.make_block_ptr(
-        base=A, shape=(M, K), strides=(K, 1),
-        offsets=(pid_m * BLOCK_M, 0),
-        block_shape=(BLOCK_M, BLOCK_K), order=(1, 0)
-    )
-    b_block_ptr = tl.make_block_ptr(
-        base=B, shape=(K, N), strides=(N, 1),
-        offsets=(0, pid_n * BLOCK_N),
-        block_shape=(BLOCK_K, BLOCK_N), order=(1, 0)
-    )
+Change the logical width to 70 and pack the rows tightly. The 140-byte stride now fails the descriptor's 16-byte stride requirement. Pad the physical stride to 72 elements while keeping the logical width at 70, or use masked pointers. The final tile now has twelve real values.
 
-    acc = tl.zeros((BLOCK_M, BLOCK_N), dtype=tl.float32)
-    for k in range(0, K, BLOCK_K):
-        a = tl.load(a_block_ptr)              # TMA-backed on Hopper
-        b = tl.load(b_block_ptr)
-        acc = tl.dot(a, b, acc)
-        a_block_ptr = tl.advance(a_block_ptr, (0, BLOCK_K))
-        b_block_ptr = tl.advance(b_block_ptr, (BLOCK_K, 0))
+### 2.3 Check the reduction identity
 
-    # Store output tile
-    c_block_ptr = tl.make_block_ptr(
-        base=C, shape=(M, N), strides=(N, 1),
-        offsets=(pid_m * BLOCK_M, pid_n * BLOCK_N),
-        block_shape=(BLOCK_M, BLOCK_N), order=(1, 0)
-    )
-    tl.store(c_block_ptr, acc.to(tl.float16))
-```
-
-Block pointers abstract away stride arithmetic, boundary masking, and on Hopper can lower directly to TMA descriptors, eliminating the need for manual pointer computation per thread.
-
-### 2.3 Triton limits in 2025-2026
-
-Triton 3.6.0 has closed several major gaps:
-
-- **Warp specialization**: Now production-ready in 3.6.0, enabling dedicated producer vs consumer warp roles within a kernel.
-- **TMEM (Blackwell tensor memory)**: Exposed in 3.6.0 for Blackwell GPUs.
-- **Threadblock clusters** (Hopper feature: multiple blocks sharing distributed shared memory). Partially surfaced; complex patterns still require CUTLASS.
-- **Ragged TMA**: Variable-length TMA descriptors now available for Blackwell.
-
-Remaining gaps where CUTLASS/TileLang/ThunderKittens are still preferable:
-
-- **Custom mbarrier patterns** for complex multi-stage synchronization beyond standard producer-consumer.
-- **Fine-grained CuTe layout control** for non-standard swizzle patterns or shared-memory bank-conflict avoidance.
-- **Full NVFP4 epilogue fusion** with custom quantization schedules (CUTLASS-Python is stronger here).
-
-The surrounding kernel-DSL ecosystem — CUTLASS-Python/CuteDSL, TileLang, ThunderKittens, and vendor DSLs — is surveyed in [Cutting_Edge_Kernels](06_Cutting_Edge_Kernels.md).
+For a sum, zero padding works. For a maximum over negative logits, padding with zero can change the result. With valid logits −3 and −2 the maximum is −2. Before softmax, replace all invalid scores with negative infinity so they receive zero probability. The same rule applies to future positions in a causal attention tile. [Fused attention tutorial at v3.9.0](https://github.com/triton-lang/triton/blob/v3.9.0/python/tutorials/06-fused-attention.py)
 
 ---
 
@@ -220,8 +159,11 @@ def matmul_kernel(a_ptr, b_ptr, c_ptr, M, N, K,
     acc = tl.zeros((BLOCK_M, BLOCK_N), dtype=tl.float32)
 
     for k in range(0, tl.cdiv(K, BLOCK_K)):
-        a = tl.load(a_ptrs, mask=offs_k[None, :] < K - k*BLOCK_K, other=0.0)
-        b = tl.load(b_ptrs, mask=offs_k[:, None] < K - k*BLOCK_K, other=0.0)
+        valid_k = k * BLOCK_K + offs_k < K
+        mask_a = (offs_m[:, None] < M) & valid_k[None, :]
+        mask_b = valid_k[:, None] & (offs_n[None, :] < N)
+        a = tl.load(a_ptrs, mask=mask_a, other=0.0)
+        b = tl.load(b_ptrs, mask=mask_b, other=0.0)
         acc += tl.dot(a, b)       # tensor core dispatch
         a_ptrs += BLOCK_K * stride_ak
         b_ptrs += BLOCK_K * stride_bk
@@ -393,42 +335,23 @@ The production kernel adds causal masking, KV padding, and paged KV. See [FlashA
 
 ### 7.3 IO Complexity
 
-The key result: standard attention materializes the $N \times N$ matrix in HBM ($\Theta(N^2 d)$ memory). FlashAttention reduces HBM IO to $\Theta(N^2 d^2 / M_{SRAM})$ where $M_{SRAM} = 228$ KB on Hopper. For $N = 8192, d = 128$: standard writes $8192^2 \times 4 = 256$ MB per head; FlashAttention writes $8192 \times 128 \times 4 = 4$ MB per head — a 64× reduction.
+For one head, materializing an FP32 score matrix at sequence length 8,192 costs 256 MiB. The output at head dimension 128 takes 4 MiB in FP32. Avoiding the score matrix saves a large intermediate. Total traffic also counts how many times the kernel reads Q, K and V. See the [worked traffic model](05_FlashAttention_Deep_Dive.md#33-hbm-traffic-and-arithmetic-intensity).
 
 ---
 
 ## 8. CUTLASS and CuTe — when to reach for it
 
-Triton covers 80-90% of custom kernel needs. The remaining cases require CUTLASS:
-
-| Requirement | Triton | CUTLASS |
-|---|---|---|
-| Standard/fused matmul | First choice | Also works |
-| TMA loads | Good since 3.x block pointers / ragged TMA (§2) | Full control |
-| Custom wgmma layouts | Not exposed | Direct access |
-| Sparse 2:4 GEMM | Not supported | Supported |
-| Custom MMA epilogue | Limited | Full flexibility |
-| Warp specialization | Production since 3.6.0 (§2) | First-class |
-
-> CUTLASS 3.x architecture, CuTe layout algebra, TMA-aware mainloops, warp specialization, epilogue fusion, and the CUTLASS-vs-Triton decision flowchart are covered in depth in [Cutting_Edge_Kernels](06_Cutting_Edge_Kernels.md) §3 (CUTLASS-Python/CuteDSL in §4).
-
----
+Use the Triton implementation as a baseline for the shapes you serve. Inspect the generated instructions and memory transactions, especially on the partial tiles from §2. A kernel with good arithmetic throughput can still waste bandwidth at the boundary.
 
 ## 9. Comparison: CUDA vs CUTLASS vs Triton
 
-| Metric | CUDA C++ | CUTLASS 3.x | Triton |
+| Question | CUDA C++ | CUTLASS and CuTe | Triton |
 |---|---|---|---|
-| LOC (matmul) | 300-500 | 50-100 | 30-50 |
-| Time to first correct kernel | 2-5 days | 1-2 days | 2-4 hours |
-| Peak (matmul / fused) | 95-100% / 95-100% | 95-100% / 90-100% | 85-95% / 80-95% |
-| Tensor cores | Manual intrinsics | Automatic | Automatic |
-| Shared memory | Manual | CuTe automatic | Automatic |
-| TMA / warp specialization | Manual | First-class | Partial / none |
-| Autotuning | Manual scripts | Built-in sweep | `@triton.autotune` |
-| Portability (AMD, Intel) | None | None | Triton-ROCm, Triton-Intel |
-| Launch overhead | ~5 μs | ~5 μs | ~5 μs (cached) / 10-15 μs (JIT) |
+| How is work expressed? | Threads, blocks, warps and explicit synchronization | Layouts, tiled copies, MMA and epilogues | Programs operating on tiles |
+| How do I handle a tail? | Predicate accesses and choose fill values | Choose a predicated copy or suitable descriptor | Mask pointer tensors or use a descriptor |
+| What should I profile? | Register pressure, occupancy, stalls | Pipeline overlap and epilogue traffic | Generated code, layout conversions and tile choices |
 
-The portability row is critical: Triton compiles to PTX (NVIDIA), ROCm (AMD), or SPIR-V (Intel) from the same Python source. CUDA and CUTLASS are NVIDIA-only.
+Benchmark equivalent inputs and precision after warm-up. Include awkward shapes, numerical checks, and launch costs for the full operation. See [CuTe DSL epilogue fusion](06_Cutting_Edge_Kernels.md#41-follow-a-gated-epilogue).
 
 ---
 
@@ -436,13 +359,7 @@ The portability row is critical: Triton compiles to PTX (NVIDIA), ROCm (AMD), or
 
 ### 10.1 FlashAttention
 
-| Version | Architecture | Peak Utilization | Key Innovation |
-|---|---|---|---|
-| FA v1 | Ampere (SM80) | ~50% of FP16 peak | Online softmax, IO-aware tiling |
-| FA v2 | Ampere/Hopper | ~65% of FP16 peak | Work partitioning along seq dim |
-| FA v3 | Hopper (SM90) | ~75% of FP16 peak | FP8 softmax, TMA, warp specialization |
-
-The Triton implementation in the `flash-attn` package (~800 lines) achieves ~85-90% of the CUDA version's performance.
+The [Triton attention tutorial](https://github.com/triton-lang/triton/blob/v3.9.0/python/tutorials/06-fused-attention.py) maps programs to query tiles. Compare its running maximum and normalization state with the [FlashAttention derivation](05_FlashAttention_Deep_Dive.md#2-online-softmax--computing-without-materializing). Inspect the bounds of the inner loop to see which tiles require a causal mask.
 
 ### 10.2 PagedAttention (vLLM)
 
@@ -450,7 +367,7 @@ PagedAttention stores KV blocks in a page table instead of contiguous memory:
 
 $$KV\_cache[page\_table[b][s\_page]] = K\_block \parallel V\_block$$
 
-Each block is a fixed-size page (typically $16 \times head\_dim$). The Triton implementation uses `tl.make_block_ptr` with page-table indirection for ~90% of theoretical bandwidth despite non-coalesced gathers.
+With 16 tokens per page, token 35 lies at offset 3 in logical page 2. If the page table maps 2 to physical page 9, load row 3 of page 9. Mask invalid token positions in the final page before the softmax.
 
 ### 10.3 FP8 GEMM
 
@@ -510,7 +427,7 @@ With 58 MoE layers (DeepSeek-V3), this saves ~232 MB of HBM traffic per forward 
 
 1. **Launch overhead**: JIT-compiled launches take 10-15 μs (first invocation); cached launches ~5 μs. For sub-10 μs kernels, CUDA C++ (~2-5 μs) is better.
 2. **Dynamic control flow**: Triton does not support divergent control flow within a block. All threads in a program instance must take the same branch.
-3. **Hardware-specific features**: TMA descriptors, warp-group scheduling, and the full `wgmma` API are only partially exposed even in Triton 3.6 (§2.3). CUTLASS provides complete access.
+3. **Hardware-specific features** depend on the backend and target. Verify the generated instructions and any eligibility constraints before assuming that a descriptor load uses TMA.
 4. **Complex shared memory patterns**: automatic management is a benefit until explicit control is needed (custom swizzling, hand-tuned double-buffering).
 5. **Cross-device kernels**: Triton does not support cooperative kernel launches across multiple GPUs.
 
@@ -534,14 +451,14 @@ flowchart TD
     A["Block-SPMD model"] --> B["30-50 line kernel"]
     B --> C["TTIR → TTGIR → PTX lowering"]
     C --> D["Autotuner sweeps configs"]
-    D --> E["85-95% of cuBLAS"]
+    D --> E["Benchmark matched shapes against cuBLAS"]
 
     F["tl.dot → wgmma on Hopper"] --> G["FP8: 2× throughput vs FP16"]
     J["Online softmax trick"] --> K["No N×N materialization"]
     K --> L["64× less HBM traffic"]
     L --> M["FA-v2 Triton: 85-90% of CUDA"]
 
-    N["No TMA / warp specialization"] --> O["Triton: 75-80% of Hopper peak"]
+    N["Check descriptor and pipeline support"] --> O["Profile compute and memory stalls"]
     O --> P["CUTLASS 3.x fills the gap"]
     P --> Q["FA-v3 CUDA: 75% of FP16 peak"]
 
@@ -562,7 +479,7 @@ flowchart TD
 | Quantity | Value | Why It Matters |
 |---|---|---|
 | Triton LOC for matmul | 30-50 | vs 300-500 in CUDA C++ |
-| Peak utilization (GEMM) | 85-95% of cuBLAS | Sufficient for most use cases |
+| GEMM comparison | Measured throughput / matched library baseline | Match dtype, shape and fusion boundaries |
 | Launch overhead (cached / JIT) | ~5 μs / 10-15 μs | 2-3× CUDA C++ overhead |
 | Autotune sweep time | 30-120 s | Cached per (M, N, K) triple |
 | Autotune performance variance | 2-5× across configs | Autotuning is not optional |

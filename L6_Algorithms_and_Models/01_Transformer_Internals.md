@@ -404,7 +404,7 @@ where $m$ is a head-specific slope, geometrically spaced: $m_h = 2^{-8h/H}$ for 
 
 ### 7.4 NoPE (No Positional Encoding)
 
-Kazemnejad et al. (2023). Some decoder-only models (notably some configurations of GPT-NeoX variants) demonstrate that causal masking itself provides implicit positional information: each position can only attend to positions $\leq i$, so position $i$ has a unique attention pattern. NoPE works surprisingly well for short contexts but degrades at long contexts without explicit position signal. Not used in any frontier model as of 2026.
+In a NoPE layer the causal mask still limits each query to its prefix. An architecture can mix this path with layers that rotate queries and keys. Llama 4 uses this approach. The Transformers reference configuration sets a default interval of four, so layers 4 and 8 in the first eight layers omit RoPE under that setting. Inspect the explicit layer map when one is provided. [Llama 4 configuration](https://huggingface.co/docs/transformers/en/model_doc/llama4)
 
 ---
 

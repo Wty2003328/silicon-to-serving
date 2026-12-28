@@ -12,15 +12,13 @@ Consolidated interview Q&A and worked problems from every page in `L2_Digital_De
 
 Three compounding limits: (a) The 5-stage FMA pipeline already has only ~80 ps per stage; halving to 2 GHz → 4 GHz target would need ~10 stages, doubling pipeline-FF area (which already approaches the multiplier area). (b) Voltage scaling: $V_{dd}$ would need to rise ~100 mV to maintain noise margin at the higher frequency, blowing up dynamic power as $V^2$. (c) di/dt droop becomes uncontrollable — the L0 deep-trench caps can't supply 2× the burst current without physically more cap area. Net: 4 GHz is achievable only at TDP that exceeds the 1 000 W package budget by ~2×.
 
-**Q2.** *Estimate the cost in cycles of accessing memory on the "other die" of a B200 dual-die GPU.*
+**Q2.** *How much can a cross-die hop affect latency?*
 
-NV-HBI mesochronous CDC: 2–4 cycles. Local NoC hops on remote die: ~6 cycles. L2 access on remote slice: ~50 cycles. HBM access if miss: 300+ cycles. If the request is satisfied at the remote die's L2: ~60 cycles total vs ~50 on local L2 — ~20% penalty. If it goes to HBM: ~310 vs ~300 — <4% penalty. This is why two-die GPUs work despite the geometry: at HBM granularity the cross-die hop is invisible.
+Suppose the additional path costs 10 cycles round trip. It increases a 50-cycle hit by 20% and a 300-cycle miss by 3.3%. To attribute an observed difference to placement, control cache residency and measure a dependent chain. The example does not assume a published B200 hop latency.
 
-**Q3.** *Why does the TMA + wgmma combination give a step-function in achievable utilization?*
+**Q3.** *How do TMA and warpgroup MMA overlap work on Hopper?*
 
-Pre-TMA: warp issues 32 individual loads per tile → ~50 cycles of issue overhead per tile × scheduler resource starved. Effective utilization on memory-bound kernels: ~30%.
-Post-TMA: warp issues 1 TMA descriptor per tile → 2 cycles of overhead, async completion. Scheduler freed to issue compute. Effective utilization: 70%+.
-The step function is because TMA *removes* a quadratic scaling problem (issue × tile count) and replaces it with constant overhead.
+One producer initiates a tile transfer and signals readiness through a barrier. A consumer warpgroup waits for the tile and issues asynchronous matrix work. Use a second buffer for the next transfer while the current one executes. With 30 units of copy and 50 of compute, an ideal steady-state iteration approaches 50 units instead of 80. Startup, drain and synchronization still cost time.
 
 **Q4.** *What happens if a designer omits the latch in the ICG cell?*
 
@@ -42,11 +40,11 @@ A 3:2 compressor takes 3 input rows and produces 2 output rows. Per level, row c
 
 **Q2.** *MXFP4 has 4.25 bits/element amortized but uses 4-bit elements. Explain the discrepancy.*
 
-The shared exponent is 8 bits per 32 elements = 0.25 bits/element. Total: 4 + 0.25 = 4.25 bits/element. The "4-bit element" is just the mantissa+sign storage; the exponent overhead is amortized.
+In MXFP4, one eight-bit E8M0 scale is shared across 32 E2M1 elements. The group needs 128 bits for codes and 8 for the scale, giving 4.25 bits per element before padding. Each E2M1 code has its own sign, exponent and mantissa.
 
-**Q3.** *A Blackwell SM provides 9000 TFLOPS FP4 = 4500 TFLOPS FP8. The mantissa multiplier shrinks 4×. Why isn't the throughput 4× as well?*
+**Q3.** *A B200 lists dense peaks of 9,000 TFLOP/s at FP4 and 4,500 TFLOP/s at FP8. Can you predict a kernel speedup from this?*
 
-Because (a) the FP32 accumulator is shared between FP4 and FP8 and represents a fixed area cost (~half the MAC), so MAC area shrinks only ~1.5×, and (b) operand-fetch bandwidth is the second factor: FP4 packs 2 per byte, halving operand traffic and letting the same SMEM port feed 2× more MACs. Multiply: 1.5 × (2/1.5) = 2.0 exactly.
+Those are device peaks. A compute-limited kernel could approach a factor of two at comparable utilization. An operand-limited kernel also pays for scales and output writes. If 100 MB of FP8 input becomes 50 MB of FP4 codes plus 6.25 MB of local scales, while output stays at 50 MB, the byte ratio is only `150 / 106.25 ≈ 1.41`. [Follow the data path](../L3_Microarchitecture/04_Blackwell_Architecture.md).
 
 **Q4.** *Why is the LZA used instead of computing leading zeros after the CPA?*
 
@@ -62,13 +60,13 @@ FP6 has M=3, so a 3×3 = 9 partial-product multiplier — much smaller than FP8'
 
 *From [On_Chip_Memory_Hardware.md](../L2_Digital_Design_for_AI/01_On_Chip_Memory_Hardware.md)*
 
-**Q1.** *A B200 SM at FP8 needs ~50 TB/s of operand bandwidth. SMEM provides only ~6.5 TB/s. Why doesn't the SM stall?*
+**Q1.** *How can a Blackwell SM reuse operands without loading a new element for every multiply?*
 
-Two reasons. (a) Not every cycle is a wgmma — about 60–70% of cycles execute tensor ops; the rest are scheduling, address calc, etc. Effective demand is lower than the raw peak. (b) Register-file reuse: each operand fetched into RF is reused across multiple wgmma instructions in the same tile. The RF (with wider per-bank ports and the operand collector) supplies the high-bandwidth path (~30 TB/s), while SMEM only stages data into RF/TMEM at tile boundaries — its ~6.5 TB/s is sufficient for inter-tile prefetch. With FP4 (B300), even this two-tier scheme falls short and TMEM becomes mandatory.
+A 128 × 128 by 128 × 128 matrix product consumes 32,768 input elements for 2,097,152 multiply-adds. Each input element contributes to 128 products. Tile reuse reduces the required traffic across the shared-memory boundary. On SM100, `tcgen05.mma` accumulates into tensor memory. Hopper uses a different warpgroup instruction path. [PTX fifth-generation Tensor Cores](https://docs.nvidia.com/cuda/parallel-thread-execution/index.html#tensorcore-5th-generation)
 
 **Q2.** *You're allocating a 64×64 tile in SMEM as `__shared__ float A[64][64]` and 32 threads in a warp transpose-load column-major (each thread reads `A[k][threadIdx.x]` for k∈[0,63]). What's the bank conflict?*
 
-Stride per thread is 64 * 4 = 256 B = stride 64 in 4-B words. Bank = 64·i mod 32 = 0 for all i. **32-way conflict** on every load. Fix: pad to `A[64][65]` — stride becomes 260 B = 65 in words, bank = 65i mod 32 = (i + 32i) mod 32 = i mod 32 → 0-way conflict. Cost: ~1.6% extra SMEM. Speedup: ~32×.
+For distinct FP32 addresses in one column, a stride of 64 words maps every lane to bank zero. Padding the leading dimension to 65 gives bank `65i mod 32 = i mod 32`, covering all 32 banks. This costs 1/64 extra storage. The change eliminates this conflict. End-to-end speedup depends on how much time those loads consumed.
 
 **Q3.** *Why isn't TMEM just a renamed bigger SMEM?*
 
@@ -76,7 +74,7 @@ On SM100, `tcgen05.mma` can accumulate into TMEM while operands arrive through s
 
 **Q4.** *Estimate the bitcell area cost of a true 6R/2W register file vs 1R/1W banked + operand collector, both for 256 KB.*
 
-Multi-port: $A_{cell} \propto (P+W)^2 = 64$. So 64× the area-per-bit of a single-port cell. 256 KB at 64× ≈ 16 MB-equivalent of 1R/1W bitcell area — about 200 mm² at frontier nodes, larger than a whole SM. Banked + collector: 256 KB at 1× = ~3 mm². The operand collector itself adds maybe 0.1 mm² of FFs and arbitration logic. Total: ~50× area savings, comparable bandwidth. This is why the GPU industry universally chose the second path.
+Under the illustrative square-of-port-count rule, eight ports versus two gives `8² / 2² = 16` times the bitcell area. This is only a relative model. Real area depends on ports, wiring, arbitration and the library cell. A banked design must also account for conflicts.
 
 **Q5.** *Why does an LLM with a 70 GB working set still benefit from L2 at all?*
 
@@ -98,13 +96,13 @@ Three reasons: (a) Weight-stationary dataflow reuses each weight 128 times befor
 
 **Q3.** *Why is output-stationary preferred for FlashAttention's per-tile inner loop?*
 
-Within an FA tile, $K = $ tile-dim × head-dim, which is small (~64–128). Weight-stationary's fill/drain cost is large relative to K — wastes cycles. Output-stationary keeps the partial sums of $S = QK^T$ in registers; both Q and K stream through. K dominates so this minimizes shifts and updates — the OS choice gives ~2× higher utilization than WS at this granularity.
+For each query tile, process successive key and value tiles and update the output numerator, maximum and normalization sum. Keeping this state on chip avoids writing a full score matrix. The score tile itself can be discarded after its contribution. [FlashAttention walkthrough](../L5_Kernels_and_Programming/05_FlashAttention_Deep_Dive.md)
 
-**Q4.** *Cerebras has no HBM. How does it serve a 70 B-parameter LLM at 8-bit?*
+**Q4.** *How many wafers might a 70B model need at one byte per weight?*
 
-70 GB at FP8 doesn't fit on the wafer's 40 GB on-die SRAM. Cerebras streams weights from external MemoryX nodes via SwarmX (~1.2 TB/s aggregate). The wafer holds activations + KV cache + a sliding window of weights. For inference, this works because each layer's weights are touched once per token — streaming throughput suffices. For training, MemoryX bandwidth limits batch size; Cerebras typically uses batch parallelism across multiple wafers.
+At 44 GB of on-chip SRAM per WSE-3T, 70 GB of weights require at least two wafers. With ideal placement that leaves 18 GB total for all other state. Layer boundaries, KV, activations and replication can raise the count. [Cerebras describes its inference placement](https://www.cerebras.ai/blog/how-we-deploy-trillion-parameter-frontier-models-on-cerebras). Distinguish this from [weight streaming in training](https://www.cerebras.ai/blog/what-is-appliance-mode).
 
 **Q5.** *Estimate the operand-bandwidth saving of weight-stationary 128×128 systolic vs equivalent throughput general-purpose MAC array.*
 
-Systolic at 1 GHz × 16 384 FMAs/cycle = 16 K FMAs/ns. Operand bandwidth at array boundary: 128 in + 128 out = 256 B/cycle × 1 GHz = 256 GB/s. General-purpose: 16 K FMAs × 2 inputs × 2 B = 64 KB/cycle = 64 TB/s. Ratio: 256× lower for systolic. This is the structural energy advantage of TPUs over GPUs on pure GEMM workloads.
+Compare two idealized input paths, ignoring output and fill/drain costs. A 128 × 128 array running at 1 GHz performs 16,384 FMAs per cycle. Fetching two independent 16-bit inputs per FMA costs 65,536 bytes per cycle. With weights resident, feeding 128 new 16-bit activations per cycle costs 256 bytes, or 256 GB/s. That gives a factor of 256 for these assumptions. Charging another 128 inputs per cycle for streamed weights reduces it to 128.
 

@@ -24,6 +24,14 @@ A hyperscaler can specialize its hardware for repeated operations, choose how mu
 
 AWS launched Trn3 UltraServers in December 2025. For placement, specify both the chip generation and the UltraServer configuration. [AWS launch](https://aws.amazon.com/about-aws/whats-new/2025/12/amazon-ec2-trn3-ultraservers/) · [Trn2 topology](https://awsdocs-neuron.readthedocs-hosted.com/en/v2.25.0/general/arch/neuron-hardware/trn2-arch.html) · [Trn3 topology](https://awsdocs-neuron.readthedocs-hosted.com/en/v2.31.1/about-neuron/arch/neuron-hardware/trn3-arch.html)
 
+#### A heterogeneous inference path at re:Invent 2026
+
+Amazon announced **Trainium3SR** in limited preview on December 1. The system assigns prompt prefill to Trainium3 and generation to a separate SRAM-based chip. During prefill many input positions can reuse weights in one matrix multiply. A small-batch decode step has fewer independent rows and can spend much of its time fetching weights. Keeping frequently used data close to the decode compute changes that balance. The software still has to make the prompt state available to the decode processor. [Amazon’s hardware announcement](https://www.aboutamazon.com/news/aws/aws-trainium3sr-ai-inference-chip)
+
+**Worked break-even.** Suppose identical prefill times, a 12 ms extra handoff, and 4 ms per subsequent token on the baseline versus 2.5 ms on the specialized path. For eight decode steps, the specialized path takes 12 + 8 × 2.5 = 32 ms, tying the baseline. For 80 steps it takes 212 ms versus 320 ms. If the handoff rises to 30 ms, break-even moves to 20 steps. These are toy inputs. In a deployment, record first-token latency, the gap to the second token and sustained generation rate separately. See [disaggregated serving](../L8_Inference_and_Serving/05_Prefill_Decode_Disaggregation.md).
+
+Amazon also targets the second half of 2027 for Trainium4. Treat its announced compute and memory improvements as roadmap targets. [Amazon’s December roadmap](https://www.aboutamazon.com/news/aws/aws-trainium3sr-ai-inference-chip)
+
 ### 1.2 NeuronCore microarchitecture
 
 Trainium 3 has **8 NeuronCore-v4** cores. Each core has dedicated compute engines and software-managed memory.

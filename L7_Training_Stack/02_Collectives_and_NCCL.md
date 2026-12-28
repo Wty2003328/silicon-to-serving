@@ -534,7 +534,9 @@ Meta reports up to 940 GB/s for intra-rack collectives with less than 0.5% degra
 
 ## 7. NCCL Environment Variables and Tuning
 
-NCCL exposes hundreds of tuning knobs. The most important for production training:
+**Version checkpoint, December 27, 2026.** NCCL 2.32.7-1 changes Vera Rubin AllGather and ReduceScatter tuning and fixes an NVLSTree slowdown with merged NICs. It also adds `NCCL_SYM_GINBUFF_MAX_SIZE` to bound staging space for symmetric GIN kernels. Record the NCCL build and topology alongside the collective size, algorithm, and any forced settings when comparing runs. [NCCL 2.32.7-1 release](https://github.com/NVIDIA/nccl/releases/tag/v2.32.7-1)
+
+For a toy eight-rank AllGather with 16 MiB per rank, each participant finishes with 128 MiB and receives 112 MiB of remote payload. At 0.5 ms the effective payload rate is $112/0.0005=224{,}000$ MiB/s or 218.75 GiB/s. Repeat with the same payload and rank mapping across builds. A peak link specification alone cannot predict a collective's elapsed time.
 
 ### 7.1 Algorithm and Protocol
 

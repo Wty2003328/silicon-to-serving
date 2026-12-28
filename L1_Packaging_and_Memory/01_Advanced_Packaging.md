@@ -54,7 +54,7 @@ $$
 \frac{\rho_{25}}{\rho_{40}} \;=\; \left(\frac{40}{25}\right)^2 \;=\; 2.56\times
 $$
 
-That single number is exactly why HBM4's 2 048-bit interface is feasible only at sub-30 µm pitch.
+The area estimate counts only data bumps. Include power, grounds, control, repair and routing constraints before selecting a pitch for a 2,048-bit HBM interface.
 
 Pitch progression we're tracking through 2026:
 
@@ -64,7 +64,7 @@ Pitch progression we're tracking through 2026:
 | C4 bump | 200 µm | 150 µm | 100 µm | n/a |
 | BGA ball | 800 µm | 600 µm | 500 µm | n/a |
 
-Beyond ~25 µm pitch, **solder runs out**. SnAg microbumps at <25 µm bridge during reflow (intermetallic compound — IMC — formation widens the bump faster than the solder mask can constrain it). Below ~10 µm pitch you must use hybrid bonding (§6).
+At fine pitches, solder bridging and alignment become harder to control. Hybrid bonding removes the solder joint and creates its own requirements for surface preparation and alignment (§6). The assembly process varies by product.
 
 ### 1.3 Rent's rule and why pitch must keep shrinking
 
@@ -377,8 +377,8 @@ The 10× capacitance reduction is what makes 3D-stacked SRAM (V-Cache) feasible 
 ### 6.4 Manufacturing constraints
 
 - **Particle defect kills**: a 50 nm dust particle between two wafers being hybrid-bonded contaminates an area ~10 µm across, killing thousands of joints. Class-1 cleanroom only.
-- **Yield**: as of 2026, hybrid-bond yield on 12-inch wafer pairs is ~95% for SoIC-class processes. SoIC is therefore high-cost and used surgically (V-Cache, base-die-on-logic).
-- **Throughput**: a hybrid-bond aligner processes ~10 wafer-pairs/hour vs. 30+ for microbump reflow. Capacity is the gating function for AI deployment in 2026–2027.
+- **Yield** depends on surface quality, alignment, joint count and the test strategy. A defect in a shared power or clock connection can affect the entire stack.
+- **Throughput** depends on whether the tool aligns individual dies or whole wafers. Compare usable assemblies per hour after placement, bonding and test.
 
 ---
 
@@ -390,61 +390,24 @@ The packaging techniques in §§1–6 are in production today. The three technol
 
 #### What it is
 
-UCIe is an **open industry standard for die-to-die chiplet interconnect**, initially released in 2022 by a consortium led by Intel, AMD, ARM, TSMC, and others. It defines a complete stack — from the physical bump map up through the protocol layer — so that chiplets from different vendors can be mixed and matched on a single package, much like PCIe standardized board-level interconnect across vendors.
+A chiplet needs a physical interface to move bits and a shared protocol to interpret them. UCIe specifies die-to-die connectivity within a package. The two ends must support compatible packaging, link parameters and protocol mappings. For PCIe or CXL traffic, the mapped protocol defines the transaction semantics.
 
-**Specification timeline:**
+| Version | Design change |
+|---|---|
+| 1.0 and 1.1 | Established standard and advanced packaging options, then extended reliability and multiprotocol support |
+| 2.0 | Added 3D packaging and a common architecture for testing, debugging and managing chiplets |
+| 3.0 | Added 48 and 64 GT/s signaling options to the earlier 32 GT/s ceiling |
+| 4.0 | Standardized a connection between a system-on-chip and a memory logic die and introduced new link profiles and bump maps |
 
-| Version | Released | Key additions |
-|---|---|---|
-| UCIe 1.0 | 2022 | Initial spec; advanced + standard packaging; 32 GT/s |
-| UCIe 1.1 | 2023 | CXL 3.0 support, improved RAS, extended reach |
-| UCIe 2.0 (in progress) | 2025–2026 | 64 GT/s target, enhanced flit modes |
+[UCIe specification history](https://www.uciexpress.org/specifications) · [Consortium’s December 8, 2026 overview](https://www.uciexpress.org/webinars)
 
-#### Physical layer
+#### Trace a memory access
 
-UCIe defines two packaging regimes:
+1. A compute die issues a read to a memory logic die over a compatible on-package link.
+2. The logic die handles the downstream memory access. The data crosses the die-to-die link on its return path.
+3. Compare the memory-side service rate with the bandwidth available to response data on that link. A faster memory array only helps if the return path has room.
 
-| Parameter | Advanced packaging | Standard packaging |
-|---|---|---|
-| Bump pitch | ≤ 25–55 µm (sub-1 mm reach) | 100–500 µm (~2 mm reach) |
-| Data rate | Up to 32 GT/s per lane | Up to 32 GT/s per lane |
-| Flit width | 256b (mainstream), 64B (optional) | 256b, 64B |
-| Reach | ≤ 2 mm die-to-die | ≤ 2 mm (organics, ABF) |
-
-At 32 GT/s with a 256b flit, a single UCIe module delivers **32 GT/s × 256b / 8 = 1 TB/s** per module. Modules can be ganged; bump-level aggregate bandwidth reaches up to **4 TB/s per mm²** of bump area for advanced packaging — a direct consequence of the sub-25 µm pitch.
-
-Energy target: **≤ 0.5 pJ/bit** for advanced packaging, ≤ 1.0 pJ/bit for standard packaging. Competitive with proprietary links (NV-HBI at ~0.2 pJ/bit, Infinity Fabric at ~0.3 pJ/bit) while offering vendor neutrality.
-
-#### Protocol layer
-
-UCIe supports two modes:
-
-1. **Transparent mode** — PCIe or CXL traffic is tunneled directly over UCIe, with the UCIe link appearing as a standard PCIe/CXL link to the protocol layer. This enables drop-in interoperability: any chiplet with a PCIe/CXL controller can communicate over UCIe without protocol changes.
-
-2. **Raw mode** — a vendor-defined protocol (e.g., a custom cache-coherent interconnect) rides directly on the UCIe flit. This is for tightly-coupled chiplet ensembles where latency must be lower than PCIe's transaction-layer overhead allows.
-
-The two modes map to different use cases: transparent mode for I/O chiplets (NICs, accelerators), raw mode for compute chiplets in a coherent domain.
-
-#### Comparison with proprietary die-to-die links
-
-| Link | Vendor | Bandwidth | Energy/bit | Open? | Use case |
-|---|---|---|---|---|---|
-| **UCIe** | Consortium | Up to 4 TB/s/mm² | ~0.5 pJ/bit | Yes | Multi-vendor chiplet assembly |
-| **NV-HBI** | NVIDIA | ~10 TB/s per link | ~0.2 pJ/bit | No | Compute-die-to-compute-die in Blackwell |
-| **Infinity Fabric** | AMD | ~5 TB/s (MI300X) | ~0.3 pJ/bit | No | XCD↔IOD in EPYC/Instinct |
-| **EMIB / Foveros** | Intel | Variable | ~0.2 pJ/bit | No | Compute↔HBM, 3D stacking |
-
-NV-HBI and Infinity Fabric achieve lower energy/bit because they are tightly optimized for a single vendor's die topology and do not carry the overhead of protocol generality. UCIe trades a modest energy penalty for the ability to mix chiplets across vendors — the "PCIe of die-to-die" analogy.
-
-#### Why it matters
-
-Without UCIe, assembling a package from chiplets built on different process nodes by different vendors requires bilateral protocol agreements (as AMD did with TSMC for MI300X's XCD+IOD integration). UCIe commoditizes the die-to-die link, enabling:
-
-- **Heterogeneous chiplet assembly** — CPU from vendor A, GPU from vendor B, I/O die from vendor C, all on one interposer.
-- **Process-node mixing** — compute chiplets on N3, I/O chiplets on N6, analog/RF on older nodes — each optimized for cost.
-- **Ecosystem scaling** — startups building specialized chiplets (e.g., crypto accelerators, custom NPUs) that plug into standard UCIe sockets on a base die.
-
-Adoption is growing through 2025–2026: Intel's Falcon Shores planned UCIe, AMD has signaled support for future chiplet architectures, and ARM's Total Compute strategy references UCIe for die-to-die coherence.
+**Worked bandwidth example.** For a hypothetical 64 data lanes in one direction at 64 GT/s and one bit per transfer, raw capacity is 64 × 64 / 8 = 512 GB/s. Flit size describes the grouping of transmitted bits. Lane count determines how many bits can move at once. If this link achieved the consortium’s maximum quoted 93.75% data efficiency for memory traffic, the corresponding payload ceiling would be 480 GB/s. A 600 GB/s downstream device would then be limited by the return path. Recompute the ceiling with the actual negotiated rate, width, traffic mix and protocol overhead. [UCIe 4.0 highlights](https://www.uciexpress.org/specifications)
 
 ### 7.2 Co-Packaged Optics (CPO)
 
@@ -538,7 +501,7 @@ At SEMICON West 2024, Intel announced **glass substrate technology** for advance
 
 #### Why it matters for next-gen AI accelerators
 
-Current frontier packages (B200, MI355X) are at ~80 mm × 80 mm on organic substrates. Next-generation designs — NVIDIA Rubin Ultra (4 compute dies + 12 HBM), potential 8-die configurations — need package sizes >100 mm × 100 mm. Organic substrates warp beyond ~60–80 mm on a side because of CTE mismatch and lamination stress, making fine-pitch routing unreliable at those sizes.
+Adding compute dies and HBM stacks lengthens the substrate. As the assembly heats, layers with different coefficients of thermal expansion (CTEs) try to expand by different amounts. For a fixed CTE mismatch and temperature swing, doubling the span from 50 to 100 mm doubles the difference in free expansion. The bonded stack must absorb that mismatch through stress and warpage.
 
 Glass substrates, with CTE closely matching silicon and negligible warpage, enable:
 
@@ -554,7 +517,7 @@ Glass substrates, with CTE closely matching silicon and negligible warpage, enab
 | Initial production (server/AI) | 2026–2027 |
 | Volume ramp for reticle-exceeding designs | 2027–2028 |
 
-Intel is the primary driver; TSMC and Samsung have also disclosed glass-substrate R&D. If glass substrates mature on schedule, they become the enabling technology for the 5 800+ mm² packages required by Rubin Ultra and beyond — a direct extension of the CoWoS-L 9× roadmap.
+For a real package, compare measured warpage during assembly and after thermal cycling with the joint height and alignment tolerances. A flatter core only helps if the complete stack, including redistribution layers and vias, still meets yield and reliability targets.
 
 ---
 
@@ -658,8 +621,8 @@ flowchart TD
     C --> D[CoWoS-L bridges → 6× reticle]
     D --> D2[CoWoS-L 9× → glass substrates for >100 mm pkgs]
 
-    E[L0: bump pitch 25 µm wall] --> F[Hybrid bonding required for HBM4]
-    F --> G[<10 µm pitch, 2048-bit HBM4]
+    E[Wider HBM interface] --> F[More interconnects to place]
+    F --> G[Balance pitch, package area and yield]
 
     H[NV-HBI 10 TB/s] -->|0.2 pJ/bit| I[16 W on-package signaling]
     I --> J[Why monolithic-on-organic dies]
@@ -687,12 +650,12 @@ flowchart TD
 | Quantity | Value | Why it matters |
 |---|---|---|
 | HBM3e per-stack BW | 1024 b × 9.6 Gbps / 8 = 1.23 TB/s | The L1 bandwidth atom |
-| 8-stack HBM3e package BW | ~9.8 TB/s | B200 / MI355X spec sheet |
-| HBM4 per-stack BW | 2048 b × ~10 Gbps / 8 ≈ 2 TB/s | Rubin / MI400 generational doubling |
+| Eight HBM3E stacks at 9.6 Gb/s per pin | 9.83 TB/s raw | 8 × 1,024 × 9.6 / 8 GB/s, before controller losses |
+| HBM4 per-stack bandwidth | 2,048 bits × 11 Gb/s / 8 = 2.816 TB/s | illustrative pin rate |
 | NV-HBI bidirectional BW | ~10 TB/s | Two-die B200 looks unified |
 | NV-HBI energy/bit | ~0.2 pJ/bit | Silicon-bridge floor |
 | Hybrid-bond energy/bit | ~0.05 pJ/bit | Future floor |
-| Microbump pitch wall | ~25 µm | Why HBM4 needs hybrid bonding |
+| Fine-pitch bonding | process-specific | Consider alignment and joint reliability |
 | C4 bump pitch (frontier) | ~100 µm | TSMC 2026 |
 | BGA ball pitch (frontier) | ~500 µm | Board-level |
 | CoWoS-S interposer ceiling | ~2 800 mm² (3.3× reticle) | Why CoWoS-L was needed |
@@ -705,9 +668,9 @@ flowchart TD
 | HBM stack power | ~5–8 W/stack | Drives refresh-thermal loop |
 | HBM $T_j$ ceiling | ~95 °C | Refresh-rate cap |
 | Frontier hotspot heat flux | ~400 W/cm² | Liquid-metal TIM mandatory |
-| Hybrid-bond wafer-pair throughput | ~10/hr | Capacity-gating for 2026 |
-| UCIe bandwidth (advanced pkg) | Up to 4 TB/s per mm² | Open chiplet interconnect |
-| UCIe energy/bit | ≤ 0.5 pJ/bit (adv), ≤ 1.0 pJ/bit (std) | Multi-vendor chiplet floor |
+| Assembly throughput | passing assemblies per hour | Account for yield and test time |
+| UCIe raw signaling example | 512 GB/s one way | 64 lanes at 64 GT/s each, one bit per transfer |
+| UCIe 4.0 memory profile | up to 93.75% data efficiency | profile-specific, see §7.1 |
 | CPO target energy/bit | 2–5 pJ/bit | vs 15–20 pJ/bit electrical at 224G |
 | Electrical SerDes reach @ 224G | ~1–2 m (FR-4) | Why CPO is needed for rack-scale |
 | Glass substrate I/O density | ~10× organic | Sub-50 µm bump pitch feasible |
@@ -721,7 +684,7 @@ flowchart TD
 - TSMC Technology Symposium proceedings, CoWoS-S/L disclosures (annual).
 - Intel Foveros, EMIB technical briefs (Hot Chips, ECTC).
 - JEDEC HBM3 (JESD238), HBM4 (JESD270) standards.
-- UCIe Consortium, *UCIe Specification* 1.0 (2022), 1.1 (2023).
+- UCIe Consortium, [specifications through 4.0](https://www.uciexpress.org/specifications).
 - Intel, "Intel Introduces Glass Substrates for Next-Gen Advanced Packaging" (2024).
 
 **Books**

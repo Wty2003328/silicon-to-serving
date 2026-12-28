@@ -20,7 +20,7 @@ A consolidated bank of the most frequently asked AI infrastructure interview que
 ## 1. GPU Architecture & Memory
 
 **Q: Why is decode bandwidth-bound and prefill compute-bound?**
-A: Decode reads the entire model weights and KV cache once per token but does only $O(d)$ FLOPs per token per layer — arithmetic intensity is low (~tens of FLOP/B), well below H100's ridge of ~295. Prefill processes many tokens per step, so arithmetic intensity scales with batch size and easily exceeds the ridge, making it compute-bound. The crossover happens at the **roofline ridge point**: any kernel below the ridge is memory-bound, any above is compute-bound. In practice, a single decode token with a 70B model does roughly $2 \times 70 \times 10^9 \approx 140\text{G}$ FLOPs but reads ~70 GB of weights — AI $\approx 2$ FLOP/B, far below the ridge. See [Memory_Hierarchy_and_Roofline](../L3_Microarchitecture/03_Memory_Hierarchy_and_Roofline.md).
+A: A dense layer with width `d` uses roughly `d²` multiply-adds for a square projection. With one FP16 token it reads about two bytes per weight for two FLOPs, or roughly one FLOP/byte before KV reads. Prefill or a larger batch can reuse weights across many tokens. Compare the resulting arithmetic intensity with the roofline for the actual hardware and precision.
 
 **Q: What is "arithmetic intensity" and what is the ridge point on an H100?**
 A: Arithmetic intensity (AI) is the ratio of FLOPs to bytes transferred for a kernel:
@@ -39,7 +39,8 @@ A: HBM stacks DRAM dies vertically with a wide interface (1024-bit), giving very
 | Memory | Bandwidth | Capacity (typical) | Use case |
 |--------|-----------|---------------------|----------|
 | HBM3 (H100) | 3.35 TB/s | 80 GB | Training/inference GPUs |
-| HBM3e (DGX B200) | 8 TB/s per GPU | 180 GB per GPU | Next-gen datacenter |
+| HBM3e (DGX B200) | 8 TB/s per GPU | 180 GB per GPU | Blackwell |
+| [HBM4 (Vera Rubin NVL72)](https://www.nvidia.com/en-us/data-center/vera-rubin-nvl72/) | 19.2 TB/s per GPU | 288 GB per GPU | Rubin |
 | GDDR6X (RTX 4090) | ~1 TB/s | 24 GB | Consumer/edge |
 
 HBM's advantage is critical for LLM inference where decode is bandwidth-bound.
@@ -48,23 +49,23 @@ HBM's advantage is critical for LLM inference where decode is bandwidth-bound.
 A: 50 MB. Shared across all 132 SMs. Caches HBM reads, helps when multiple SMs touch the same data (e.g., shared weights across thread blocks). The L2 is particularly important for **persistent kernels** that keep data resident, and for the **wave quantization** effect: if a kernel launch's data fits in L2, subsequent accesses avoid HBM entirely. For context, A100 had 40 MB L2; the 50 MB on H100 is a modest bump that helps at tile boundaries.
 
 **Q: What is shared memory? How big is it on H100?**
-A: SM-local SRAM, manually managed by the programmer, ~228 KB per block on H100 (configurable split with L1 cache). Used for tile staging in matmul / FlashAttention-style kernels. ~10x lower latency and ~10x higher bandwidth than L2. On H100, each SM has 256 KB of combined shared memory/L1, configurable as up to 228 KB shared memory. The key programming pattern: load a tile from HBM into shared memory, then reuse it many times from shared memory, amortizing the HBM read.
+A: Shared memory is programmer-managed SRAM for staging tiles and exchanging data between threads. [Hopper's tuning guide](https://docs.nvidia.com/cuda/hopper-tuning-guide/index.html) lists 228 KB per SM and 227 KB maximum per thread block on H100. Large allocations require opting into dynamic shared memory.
 
 **Q: What's the difference between a thread, warp, block, and grid?**
 A: Thread: scalar execution unit. Warp: 32 threads executed in lockstep (SIMT) — the fundamental scheduling unit. Block (threadblock): up to 1024 threads that share SMEM, scheduled together on one SM. Grid: collection of blocks for one kernel launch. Hierarchy matters because synchronization only works within a block (`__syncthreads`), warps are the unit of instruction issue (divergent branches serialize within a warp), and grid dimensions determine total parallelism. See [CUDA_Programming](../L5_Kernels_and_Programming/01_CUDA_Programming.md).
 
 **Q: What is occupancy? What limits it?**
-A: Active warps per SM divided by max warps per SM (64 on H100). Limited by three resources: registers per thread (if each thread uses 128 registers, only 4 warps fit in 64K registers), SMEM per block (228 KB total), and threads per block (max 1024). Higher occupancy hides memory latency by giving the scheduler more warps to switch between, but isn't always optimal — some kernels achieve peak performance at 50% occupancy by using more registers/SMEM per thread for data reuse.
+A: Divide resident warps by the hardware limit. At 128 registers per thread, a 32-thread warp needs 4,096 registers. With [65,536 registers per H100 SM](https://docs.nvidia.com/cuda/hopper-tuning-guide/index.html), the register-only bound is 16 of 64 warps, or 25%. Block size, allocation granularity and shared memory can lower that limit.
 
 **Q: What are Tensor Cores and how do they differ from CUDA cores?**
-A: CUDA cores execute scalar FP32/FP64/INT32 operations, one per clock per core. Tensor Cores execute small matrix-multiply-accumulate (MMA) operations in a single instruction — e.g., $D = A \times B + C$ where A, B are $16 \times 16$ matrices in FP16/BF16/FP8 and C, D are FP32 accumulators. On H100, Tensor Cores deliver ~989 TFLOPS FP16 vs ~67 TFLOPS FP32 from CUDA cores — a 15x gap. All modern LLM workloads are built around Tensor Core utilization; if your kernel isn't using Tensor Cores, you're leaving >90% of the chip's throughput on the table.
+A: Scalar and vector instructions handle tasks such as indexing, normalization and elementwise operations. Tensor Cores accelerate matrix multiply-accumulate instructions with supported tile shapes and data types. A large GEMM may benefit from Tensor Cores while a bandwidth-limited copy benefits from better memory access.
 
 ---
 
 ## 2. CUDA / Kernels
 
 **Q: How do you achieve coalesced memory access?**
-A: Threads in a warp access consecutive 128-byte aligned addresses. Pattern `data[threadIdx.x]` is coalesced; `data[threadIdx.x * stride]` is not. The memory controller combines coalesced accesses into a single wide transaction (128 bytes = 32 floats for 32 threads), achieving peak bandwidth. Non-coalesced access can degrade bandwidth by 10-32x. For matrix operations, this means row-major access along the fast dimension, or transposing data in shared memory when the natural access pattern is strided.
+A: Count the 32-byte segments a warp touches. On modern CUDA GPUs, 32 lanes reading consecutive floats from a 32-byte-aligned base cover four segments. Shift the base by one float and they span five. Cache reuse affects the traffic that reaches HBM. [CUDA Best Practices Guide §10.2.1](https://docs.nvidia.com/cuda/cuda-c-best-practices-guide/index.html)
 
 **Q: What is a bank conflict?**
 A: SMEM is split into 32 banks; if two threads in a warp access different addresses in the same bank, the access serializes (N-way conflict = Nx latency). Avoid via padding (`SMEM[row][33]` instead of `SMEM[row][32]` so consecutive rows shift by 1 bank) or swizzling (XOR-based index remapping). A 32-way bank conflict is the worst case — essentially serial access. Broadcast (all threads reading the same address in one bank) is free.
@@ -82,7 +83,7 @@ A: When the kernel is moderate complexity (matmul, softmax, attention variants) 
 A: Different warps in a threadblock take different roles — e.g., one group of warps loads data (producer) while another computes (consumer). Lets you build a deeper software pipeline: while consumer warps compute on tile N, producer warps prefetch tile N+1. Standard in FlashAttention-3 on Hopper. The programming model uses `setmaxnreg` to give producer warps fewer registers (they just move data) and consumer warps more (they do the math).
 
 **Q: Why does a tiled matmul fit in shared memory?**
-A: A tile of size $BM \times BK$ of A and $BK \times BN$ of B fits in SMEM (e.g., $128 \times 64 \times 2 + 64 \times 128 \times 2 = 32\;\text{KB}$, well under 228 KB). Compute the $BM \times BN$ output tile in registers via outer-product accumulations over the $BK$ dimension. Each element in the SMEM tile is reused $BM$ or $BN$ times, raising arithmetic intensity to $\frac{BM \cdot BN \cdot BK \cdot 2}{(BM \cdot BK + BK \cdot BN) \cdot 2} = \frac{BM \cdot BN}{BM + BN}$ FLOP/B, which exceeds the ridge for typical tile sizes.
+A: Load a 128 × 64 FP16 tile of A and a 64 × 128 tile of B into shared memory. Together they occupy 32 KiB. Accumulate the 128 × 128 output tile in registers. That is `2 × 128 × 128 × 64 / 32,768 = 64` FLOP/byte on these input loads. This is below the H100 FP16 ridge of roughly 295 FLOP/byte. Reuse across blocks through L2 can reduce HBM traffic further. Include output writes when modeling the whole kernel.
 
 ---
 
@@ -112,10 +113,10 @@ $$O_{\text{new}} = e^{m - m_{\text{new}}} \cdot O + e^{m' - m_{\text{new}}} \cdo
 Final output is $O / \ell$. This is the core of FlashAttention: process K/V blocks one at a time, never materializing the full $N \times N$ attention matrix.
 
 **Q: What is GQA and why does it help?**
-A: Grouped-Query Attention: $H_{kv} < H_q$, with K and V shared across groups of Q heads. Reduces KV memory by the group factor $H_q / H_{kv}$. Example: Llama-3-70B uses $H_q = 64$, $H_{kv} = 8$, giving 8x KV reduction. Decode is BW-bound (must read entire KV cache per token), so reducing KV size directly improves throughput. GQA sits between MHA ($H_{kv} = H_q$, no compression) and MQA ($H_{kv} = 1$, maximum compression but quality loss). GQA is the standard choice for 2024-2025 dense models.
+A: Grouped-query attention shares keys and values across a group of query heads. [Llama 3 70B, Table 3](https://arxiv.org/html/2407.21783v3) has 64 query heads and eight KV heads. Each KV head serves eight query heads. The KV payload is one eighth of a 64-KV-head layout at the same width and precision. End-to-end speed also depends on weights, batching and the attention kernel.
 
 **Q: What is MLA?**
-A: Multi-head Latent Attention (DeepSeek-V2/V3). Instead of storing full K, V per head, stores a low-rank latent $c_{KV}$ (~512 dim) per token plus a small decoupled rotary part (~64 dim). Full K and V are reconstructed at attention time via cheap projections. KV per token per layer: $(512 + 64) \times 2 = 1152$ bytes in FP16, vs ~16 KB for MHA and ~2 KB for GQA-8. Roughly 30x compression vs MHA, 3x vs GQA. The cost is extra projection FLOPs at attention time, which are tiny compared to the bandwidth savings during decode.
+A: Multi-head latent attention stores one shared latent and one positional key per token per layer. In [DeepSeek-V3](https://huggingface.co/deepseek-ai/DeepSeek-V3/blob/main/config.json), `(512 + 64) × 2 = 1,152` bytes per layer at two bytes per element. Across 61 layers that is **70,272 B (68.625 KiB) per token**. Count the shared latent once because it represents both K and V. [Compare the layouts at long context](../L8_Inference_and_Serving/01_KV_Cache.md#problem-2-mla-vs-gqa-at-long-context)
 
 **Q: What's RoPE? Why is it position-equivariant?**
 A: Rotary Position Embedding rotates Q and K vectors by position-dependent angles. For position $m$, each pair of dimensions $(i, i+1)$ in Q is rotated by angle $m\theta_i$ where $\theta_i = 10000^{-2i/d}$. The key property: the dot product $q_m \cdot k_n$ depends only on the relative offset $m - n$ because:
@@ -131,77 +132,77 @@ A: Pre-norm: $x + \text{Attn}(\text{LN}(x))$. Post-norm: $\text{LN}(x + \text{At
 A: A gated FFN activation: $\text{FFN}(x) = W_{\text{down}} \cdot (\text{SiLU}(W_{\text{gate}} \cdot x) \odot W_{\text{up}} \cdot x)$. Uses 3 weight matrices instead of 2 in the standard FFN, slightly more parameters and compute per layer, but consistently better quality. SiLU (Sigmoid Linear Unit) is $x \cdot \sigma(x)$. The gating mechanism allows the network to learn which features to pass through. Standard in Llama, Mistral, Qwen, and most 2024+ architectures.
 
 **Q: Why FlashAttention?**
-A: Standard attention writes $S$ and $P$ (size $N^2$) to HBM, making it bandwidth-bound for long sequences. FA tiles Q, K, V into blocks fitting in SMEM, computes attention with online softmax in-register, never writes $S/P$ to HBM. Result: 2-5x speedup, memory from $O(N^2)$ to $O(N)$. The I/O complexity drops from $O(N^2 d)$ HBM reads to $O(N^2 d^2 / M)$ where $M$ is SRAM size — a factor of $M/d$ improvement.
+A: A materialized attention implementation writes scores and probabilities for every query-key pair. FlashAttention tiles Q, K and V, tracks the running maximum and normalization sum per query, and rescales accumulated outputs as new tiles arrive. This avoids writing the full quadratic score matrix to HBM. Dense attention still performs quadratic arithmetic in sequence length.
 
 **Q: Difference between FA-v1, v2, v3?**
-A: FA-v1: tiled forward with online softmax, first to avoid materializing the $N \times N$ matrix. FA-v2: split-Q work partition (parallelize over Q blocks instead of K/V blocks for better GPU utilization) + better causal masking that skips empty blocks entirely -- 2x over v1. FA-v3: Hopper-specific optimizations including warp specialization (producer/consumer warps), TMA for async tile loads, FP8 via wgmma instructions, achieving ~75% of peak FP16 TFLOPS on H100. See [FlashAttention_Deep_Dive](../L5_Kernels_and_Programming/05_FlashAttention_Deep_Dive.md).
+A: The first version tiles attention with online softmax. Version 2 partitions more work across query blocks and reduces synchronization by splitting queries between warps. Version 3 overlaps Hopper's asynchronous matrix operations and data transfers with work such as softmax. Trace the data movement before comparing throughput. [FlashAttention deep dive](../L5_Kernels_and_Programming/05_FlashAttention_Deep_Dive.md)
 
 ---
 
 ## 4. KV Cache
 
 **Q: How big is the KV cache for Llama-3-70B at 8K tokens, batch 32?**
-A: Per-token KV size:
+A: Use FP16 KV, full attention and no shared prefixes. Each position needs two tensors across 80 layers, eight KV heads and 128 elements per head.
 
-$$\text{KV per token} = 2 \times n_{\text{layers}} \times n_{\text{kv\_heads}} \times d_{\text{head}} \times \text{bytes} = 2 \times 80 \times 8 \times 128 \times 2 = 327{,}680\;\text{bytes} \approx 320\;\text{KB}$$
-
-Total: $320\;\text{KB} \times 8192 \times 32 \approx 80\;\text{GB}$. This is the entire HBM of one H100. This is why KV compression (GQA, MLA, FP8 KV cache) and paging are essential for production serving.
+1. `2 × 80 × 8 × 128 × 2 = 327,680` bytes, exactly **320 KiB per token**.
+2. `320 KiB × 8,192 = 2.5 GiB` per sequence. Multiply by 32 for **80 GiB**, or 85.90 GB in decimal units.
+3. This exceeds 80 GB even before weights, page tables and workspace. With ideal sharding across eight GPUs, KV alone consumes 10 GiB per GPU. Verify head sharding and reserve room for generation. [KV size derivation](../L8_Inference_and_Serving/01_KV_Cache.md#24-gqa-grouped-query-attention)
 
 **Q: What's PagedAttention?**
-A: KV cache split into fixed-size blocks (e.g., 16 tokens). Each sequence has a block table mapping logical positions to physical blocks in a global KV pool. Eliminates internal fragmentation (no padding to max length), supports variable-length batching, enables prefix sharing (multiple sequences share common prefix blocks via refcounting), and supports preemption (can free/swap individual blocks). The attention kernel takes the block table as input and indirects through it per logical block. Introduced by vLLM; now standard in all production engines.
+A: Each sequence maps logical blocks to physical KV pages. Append by allocating another page when the current one fills. This avoids reserving maximum context length per request, though partially filled final pages still waste space. With 16-token pages, a 17-token request reserves 32 positions and leaves 15 empty. [PagedAttention example](../L8_Inference_and_Serving/01_KV_Cache.md#problem-3-pagedattention-block-budget)
 
 **Q: How does prefix caching work?**
-A: Hash each block on `(parent_hash, token_ids)` to create a content-addressable cache. New requests walk their prompt block-by-block; on hash hit, reuse the physical block (refcount++). Skip the prefilled prefix, only compute the suffix. The hash chain ensures that matching only happens when the full prefix matches, not just a single block in isolation. Big throughput win for chat (system prompt reuse), RAG (shared document chunks), and long-system-prompt workloads. Typical hit rates: 60-90% for chat with system prompts.
+A: In a hash-based cache, include the preceding block's key and this block's token IDs. Check the model, adapter and sharing namespace before reuse. With cached `[A,B,C,D]` and two-token blocks, `[A,B,X,Y,C,D]` reuses just the first two positions. The last two tokens follow a different prefix. [Prefix matching](../L8_Inference_and_Serving/10_Disaggregated_Serving_2025.md#31-block-hashing-and-prefix-matching)
 
 **Q: What's the difference between hash-based and radix-tree prefix caching?**
-A: Hash-based (vLLM): block-level granularity (e.g., 16 tokens), only matches at block boundaries. Simple to implement, low overhead, but misses partial-block matches. Radix-tree (SGLang): token-level granularity using a trie data structure, matches at arbitrary token boundaries. Better hit rate (catches partial overlaps), but more bookkeeping (pointer chasing, more complex eviction). The difference matters most when prompts share long prefixes that don't align to block boundaries.
+A: A hash index can identify a complete block by its contents and parent. A radix tree follows shared token paths until they diverge. In both cases, the page size can limit how much of a match the runtime reuses. Compare actual reused tokens on the same trace. [Worked example](../L8_Inference_and_Serving/08_Inference_Frameworks.md#53-radixattention)
 
 **Q: When would you use FP8 vs INT8 KV cache?**
-A: FP8 (E4M3) on Hopper: hardware-supported (no dequant overhead), near-zero accuracy loss on most benchmarks, 2x capacity vs FP16. INT8: available on pre-Hopper hardware (A100), but slightly more accuracy risk on long contexts due to uniform quantization spacing struggling with outlier attention values. Default to FP8 if Hopper is available. For very long contexts (100K+), always verify with retrieval benchmarks (NIAH, Ruler) since long-range attention patterns are more sensitive to quantization.
+A: Both use one byte per value before scales. Compare available kernels, conversion overhead, calibration and retrieval accuracy at the target context length. For a 320 KiB FP16 KV payload, an all-eight-bit layout would ideally take 160 KiB. Count metadata and layers retained at higher precision before projecting capacity.
 
 **Q: What's "preemption" in serving?**
-A: When the KV pool is full and a new high-priority request arrives, kick out a victim sequence to free blocks. Two strategies: (1) **recompute** — drop the victim's KV blocks entirely, recompute them from the prompt when the request resumes; (2) **swap** — copy blocks to host RAM, copy back when resumed. vLLM defaults to recompute for new incoming requests and swap for in-flight requests (which have already generated partial output). The choice is a latency-vs-compute tradeoff: recompute costs prefill FLOPs but avoids PCIe transfer latency.
+A: A scheduler can stop a running request to recover KV space. [vLLM V1 preemption](../L8_Inference_and_Serving/09_vLLM_Internals.md#35-preemption-decisions) releases its block references and requeues it. On resume, prefix hits can reduce recomputation. CPU offload takes separate configuration. Shared blocks still referenced by other requests stay occupied.
 
 ---
 
 ## 5. Batching, Scheduling, Disaggregation
 
 **Q: What is continuous batching?**
-A: Each step, the scheduler decides which sequences run from a pool of in-flight ones. New sequences join immediately when there is budget; finished ones leave without disturbing others. Contrast with static batching (fixed cohort waits for slowest to finish): continuous batching achieves much higher GPU utilization when generation lengths vary. Standard in vLLM, SGLang, and TRT-LLM. The key insight: since each decode step produces exactly one token per sequence, the scheduler can make per-step admission decisions.
+A: A continuous scheduler changes batch membership between steps. Finished requests release slots, and new requests can join when token and memory budgets permit. A step can process a prompt chunk, one ordinary decode position or multiple speculative positions for a request.
 
 **Q: What is prefill-decode interference and how do you fix it?**
 A: Mixing a compute-bound prefill (processing a long prompt) with bandwidth-bound decodes in the same batch makes the step take prefill's time, hurting decode TPOT (time per output token) for all co-batched sequences. Fixes:
 - **Chunked prefill**: split long prompts into chunks (e.g., 512-2048 tokens), interleave chunks with decode steps. Bounds the interference per step.
 - **Disaggregation**: run prefill and decode on separate GPU pools. Prefill pool optimized for compute throughput, decode pool for latency. KV cache transferred between them.
-Chunked prefill is simpler and sufficient below ~1K RPS; disaggregation pays off at scale with bursty long prompts.
+Compare the tuned coupled and split deployments on identical arrivals. A request rate alone cannot determine which wins.
 
 **Q: Walk through the lifecycle of a request in vLLM.**
-A: (1) Client submits prompt via API. (2) Tokenizer converts to token IDs. (3) Scheduler checks admission: KV budget sufficient? Prefix cache hit? (4) Request joins the waiting queue. (5) On the next scheduler step, admitted to running set. (6) Prefill phase: process all prompt tokens (chunked if long), populate KV cache. (7) Decode loop: each step generates one token, appends to KV cache, checks stopping criteria. (8) On EOS or max-tokens: emit final output, release KV blocks (refcount-- on shared prefix blocks, free blocks with refcount 0). (9) Detokenize and stream or return to client.
+A: The frontend tokenizes the input and queues the request. The scheduler checks reusable blocks and budgets, admits work and allocates missing KV space. Workers process uncached prompt chunks, sample and stream outputs through the frontend. At completion, references are released. An unreferenced cached block may remain reusable until eviction. [Trace vLLM V1](../L8_Inference_and_Serving/09_vLLM_Internals.md#2-request-lifecycle--end-to-end)
 
-**Q: Why is paging required for continuous batching?**
-A: Continuous batching needs each sequence to grow independently with arbitrary length. With contiguous allocation, you'd need to either (a) reserve max-length for every sequence (massive waste) or (b) frequently relocate KV data as sequences grow (expensive copies). Paging gives each sequence its own block table over a global pool — sequences grow by allocating new blocks from the free pool without touching other sequences' data. Variable-length-friendly, fragmentation-free.
+**Q: Why does paging help continuous batching?**
+A: Sequences can grow a page at a time without relocating the KV already written. A contiguous allocator can also support changing batches, at the cost of reserving extra space or moving data as sequences grow.
 
 **Q: When does prefill-decode disaggregation pay off?**
-A: When the workload mix has bursty long prompts that interfere with decode SLOs, and at scales where the KV-transfer overhead (typically via RDMA or NVLink across pools) is paid back by 30%+ utilization gain. Below ~1K RPS, simpler coupled + chunked prefill is usually sufficient. Key calculation: if KV transfer takes $T_{\text{xfer}}$ ms and you save $T_{\text{interference}} \times N_{\text{decode}}$ ms per step, disaggregation wins when $T_{\text{interference}} \times N_{\text{decode}} > T_{\text{xfer}}$.
+A: Replay a coupled baseline with chunked prefill and a split configuration at equal cost. Sweep the offered rate and measure the fraction of requests satisfying both TTFT and TPOT. For a 1.25 GiB prompt cache and 25 GB/s effective bandwidth, the serialized handoff alone takes 53.7 ms. Check which token gap includes it. [DistServe walkthrough](../L8_Inference_and_Serving/10_Disaggregated_Serving_2025.md#12-distserve-placement-for-goodput)
 
 **Q: How does speculative decoding work and when does it help?**
-A: A cheap draft model (or draft head) generates $K$ future tokens autoregressively. The target model verifies all $K$ in one forward pass via rejection sampling: for each position, accept if the target agrees (or with probability proportional to target/draft likelihood ratio). Each accepted token is "free" — its compute is hidden in the bandwidth-bound decode step. Helps when acceptance rate $\alpha > 0.5$ and $T_{\text{draft}} / T_{\text{target}} < 1/K$. Hurts otherwise (wasted draft compute + wasted verification compute on rejections).
+A: A draft proposes tokens and a target verifies them together. For sampling, accept each proposal with probability `min(1, target / draft)` for that token. On the first rejection, sample from the normalized positive part of the distribution difference `target − draft`. If every proposal passes, sample a bonus target token. Compare elapsed time per emitted token including drafting, verification and retries. [Algorithm](../L8_Inference_and_Serving/04_Speculative_Decoding.md#21-algorithm)
 
 **Q: Compare Medusa and EAGLE.**
-A: Medusa: $K$ parallel heads on top of the target's hidden state, each predicting a future token independently (non-autoregressive). Simple, no extra model, but limited by the non-autoregressive assumption — can't capture dependencies between predicted tokens. EAGLE: a small autoregressive head fed by the target's hidden state that predicts future **embeddings** (not tokens directly), decoded into tokens. Captures inter-token dependencies, achieving higher acceptance rates (0.85-0.95 vs 0.70-0.85 for Medusa) with moderate extra compute. EAGLE-2/3 add dynamic tree structures for even better throughput.
+A: Medusa uses multiple heads to suggest future positions from the same hidden state. The original EAGLE uses an autoregressive feature predictor conditioned on a shifted token sequence. Compare the verified prefix length and verification cost per emitted token on the same workload. [Speculative decoding methods](../L8_Inference_and_Serving/04_Speculative_Decoding.md)
 
 ---
 
 ## 6. Quantization
 
 **Q: What's the difference between W4A16 and W8A8 quantization?**
-A: W4A16: weights quantized to INT4, activations stay FP16, dequantization happens in-kernel during matmul. Easier on accuracy (activations untouched), ideal for bandwidth-bound decode (halves weight reads vs FP8). W8A8: both weights and activations quantized to INT8 or FP8, enabling full Tensor Core INT8/FP8 throughput. Higher accuracy risk from activation quantization (outlier channels), but 2x compute speedup over FP16 on supported hardware. Choose W4A16 for decode-dominated workloads, W8A8 for prefill-heavy or balanced workloads.
+A: W4A16 stores four-bit weights and uses 16-bit activations. Compared with W8A8 it halves raw weight bytes before scale metadata. W8A8 also quantizes activations, which can enable higher-throughput matrix instructions. Check unpacking cost, kernel support and accuracy for the actual batch sizes.
 
 **Q: What's GPTQ?**
 A: Post-training weight quantization that uses **Optimal Brain Quantization** principles. For each column of the weight matrix, it quantizes the weight and propagates the rounding error to all remaining (not-yet-quantized) columns via the inverse Hessian of the layer's input. The Hessian captures input correlations, so error is distributed to dimensions the model cares less about. Requires a small calibration dataset (~128 samples). Achieves INT4 weights with typically sub-1 perplexity-point loss on large models (70B+).
 
 **Q: AWQ vs GPTQ?**
-A: AWQ (Activation-Aware Weight Quantization) identifies salient weight channels — those multiplied by large activations — and scales them up before quantization so the quantization noise lands on less-important channels. Much simpler than GPTQ (no Hessian computation, ~10x faster), and often better for chat/instruction-tuned models. GPTQ has a slight edge on base-model perplexity and non-chat distributions. In practice, AWQ has become the default for production INT4 serving.
+A: AWQ uses activation statistics to choose channel scales before quantizing weights. GPTQ uses an approximate second-order error model to compensate for weight-rounding errors. Compare the same checkpoint at equal bit width, group size and calibration budget, then test the deployment kernel on the target task.
 
 **Q: SmoothQuant?**
 A: Migrates quantization difficulty from activations to weights via per-channel scaling. The insight: activation outlier channels make activations hard to quantize, but those same channels in the weight matrix are easy to quantize. By scaling:
@@ -210,11 +211,11 @@ $$Y = (X \cdot \text{diag}(s)^{-1}) \cdot (\text{diag}(s) \cdot W)$$
 
 activations become smoother (easier for INT8) and weights absorb the scale (still per-channel quantizable). The scale $s$ is chosen per channel based on activation magnitude statistics from calibration. Enables W8A8 with minimal quality loss.
 
-**Q: Why is FP8 better than INT8 for activations?**
-A: FP8's exponent bits handle wide dynamic range — outliers fit naturally without dominating the scale. INT8's uniform spacing means one large outlier forces a wide scale, leaving most values quantized to just a few levels. FP8 E4M3 has 4 exponent bits covering a range from $2^{-9}$ to 448, vs INT8's fixed -128 to 127. Hopper has hardware-fused FP8 scaling (per-tensor or per-block scale applied in the Tensor Core pipeline), making FP8 essentially free in terms of overhead.
+**Q: How do FP8 and INT8 handle activation outliers?**
+A: FP8 uses an exponent and nonuniform spacing. INT8 with a shared scale uses uniform steps, so one extreme value can coarsen the steps used by smaller values. Compare errors at the actual scaling granularity. Include scale calculation and conversion time in the kernel measurement.
 
 **Q: How does FP8 KV cache impact quality?**
-A: Typically <1% MMLU drop, <0.05 perplexity increase on standard benchmarks. Long-context retrieval (Ruler, NIAH/needle-in-a-haystack) is more sensitive — attention score precision matters when retrieving from 100K+ contexts. Always benchmark on retrieval tasks before deploying FP8 KV for long-context use cases. Per-head or per-block quantization (vs per-tensor) helps preserve quality on these tasks.
+A: Compare FP8 KV with a higher-precision run on identical prompts. Vary context length and the position of relevant evidence. Measure retrieval accuracy, generation quality and usable cache capacity. A small average quality change can hide failures in the longest bucket.
 
 **Q: What should you NOT quantize?**
 A: (1) **LM head** (output projection to vocabulary) — small relative to total model, quality-critical for token selection. (2) **LayerNorm/RMSNorm parameters** — tiny (just $d$ params each), no bandwidth benefit from quantizing. (3) **Embedding table** — lookup, not matmul; quantization saves memory but doesn't speed up compute. (4) Sometimes the **first and last transformer layers**, which empirically are more sensitive to quantization noise. The general rule: quantize what's large and bandwidth-bound (attention/FFN weight matrices); leave everything else at higher precision.
@@ -237,7 +238,7 @@ A: **Data Parallelism (DP)**: replicate model on each rank, split batch across r
 A: Shards parameters, gradients, and optimizer state across DP ranks — each rank stores only $1/N$ of each. Before a layer's forward pass, all-gather the full parameters from all ranks; after backward, reduce-scatter the gradients. This enables training models that don't fit in a single GPU's memory. Communication cost: total bytes transferred is roughly the same as standard DP all-reduce, but spread across forward and backward passes, enabling overlap with compute. The key trade: more communication events (per-layer instead of per-step), but each is smaller and overlappable.
 
 **Q: When do you use TP vs PP?**
-A: TP within an NVLink domain (intra-node, typically 8 GPUs) because every layer requires two all-reduces (forward and backward), demanding the ~900 GB/s NVLink bandwidth. PP across slower fabric (inter-node via InfiniBand) because it only sends activations between stage boundaries — much lower bandwidth requirement, and the point-to-point pattern tolerates higher latency. Combined: TP=8 within each node, PP=N across nodes is the standard layout for frontier training.
+A: Tensor parallelism exchanges data repeatedly within each layer, so start within a fast scale-up domain. Pipeline parallelism passes activations at stage boundaries, which can make it a better fit across slower links. Measure collective time and pipeline bubbles on the target topology.
 
 **Q: What's the pipeline bubble?**
 A: Idle time at pipeline start and end while stages wait to be filled. With $P$ stages and $M$ microbatches, the bubble fraction is approximately:
@@ -247,10 +248,10 @@ $$\text{Bubble} \approx \frac{P - 1}{M + P - 1}$$
 Reduce via: (1) more microbatches $M$ (diminishing returns past $M \gg P$), (2) interleaved 1F1B schedule (each rank handles multiple non-contiguous stages, reducing effective $P$), (3) zero-bubble PP (fills bubble time with computation from other microbatches via careful scheduling). At $M = 4P$, bubble is ~20%; at $M = 16P$, it's ~6%.
 
 **Q: Why do we use BF16 instead of FP16 for training?**
-A: BF16 has the same 8-bit exponent range as FP32, so values never overflow/underflow during training — no loss scaling needed. FP16's 5-bit exponent has a much tighter range ($6 \times 10^{-8}$ to 65504), requiring careful loss scaling to avoid underflow in gradients. BF16 trades mantissa precision (7 bits vs 10 for FP16) for range safety. In practice, BF16 "just works" for training without any hyperparameter tuning for numerical stability. All modern training frameworks default to BF16.
+A: BF16 has eight exponent bits and seven fraction bits. FP16 has five exponent bits and ten fraction bits. The wider exponent range reduces underflow risk for small gradients and can reduce the need for loss scaling. Both formats still have finite range and rounding error.
 
 **Q: What's Transformer Engine FP8 doing?**
-A: Wraps each Linear layer with FP8 quantization logic. It maintains a moving maximum of activation magnitudes (delayed scaling — uses the max from the previous iteration to set the current scale), picks per-tensor scales to keep values in FP8 range, then runs Hopper FP8 matmul (wgmma) at 2x FP16 throughput. Master weights stay FP32; non-matmul operations (LayerNorm, softmax, residual adds) stay BF16. The "delayed" scaling avoids an extra all-reduce to compute the current iteration's max before the matmul.
+A: The [Transformer Engine 2.11 delayed scaling recipe](https://docs.nvidia.com/deeplearning/transformer-engine-releases/release-2.11/user-guide/api/common.html) quantizes with a previously computed scale and records the current maximum absolute value for future scales. The configured history determines how long an outlier can influence the next scale. Check saturation and convergence as well as matrix throughput.
 
 **Q: What's selective activation recomputation?**
 A: Instead of saving all activations for backward (memory-expensive) or recomputing all (compute-expensive), selectively recompute only the cheap-to-recompute, expensive-to-store activations. In transformers: recompute attention (cheap with FlashAttention — just re-run the fused kernel) but save FFN activations (expensive to recompute, relatively small). ~5% extra compute overhead, but dramatic memory savings (~40-60% reduction in activation memory). Standard in Megatron-LM and all frontier training stacks.
@@ -266,13 +267,13 @@ A: Mixed-precision training state per parameter: 2 bytes (BF16 param) + 4 bytes 
 ## 8. Inference Frameworks
 
 **Q: vLLM vs TRT-LLM?**
-A: Compare model support, selected kernels, and SLO goodput on the same trace. TensorRT-LLM 1.3 loads a checkpoint into its PyTorch backend, while legacy TensorRT tutorials may build a serialized engine. [Framework comparison and worked replay](../L8_Inference_and_Serving/08_Inference_Frameworks.md#15-performance-comparison)
+A: Compare vLLM 0.36.0 and TensorRT-LLM 1.3.0 on the same model, hardware and arrival trace. TensorRT-LLM's PyTorch backend loads checkpoints, while legacy TensorRT engine workflows can deploy serialized engines. Compare the largest offered rate meeting both latency targets at fixed quality. [Release snapshot and comparison](../L8_Inference_and_Serving/08_Inference_Frameworks.md#release-snapshot-for-2026-12-27)
 
-**Q: What does SGLang add over vLLM?**
-A: (1) **RadixAttention**: token-granularity prefix sharing via a radix tree (vs vLLM's block-level hash-based approach) — better cache hit rates for structured/agentic workloads. (2) **First-class structured output** via xgrammar integration — grammar-constrained generation without external tools. (3) **Rust-based scheduler** for lower overhead at high RPS. (4) Strong performance on chat, agentic, and RAG workloads where prefix reuse and structured output matter most.
+**Q: What would you trace in SGLang?**
+A: Look up shared token paths with RadixAttention, then check page alignment. For a recent execution example, [SGLang 1.0.1](https://github.com/sgl-project/sglang/releases/tag/v1.0.1) can revisit a supported layer window using the same weights. A four-layer window run twice costs eight layer evaluations, or twelve with an extra cache pass. [Walk through the hidden states](../L8_Inference_and_Serving/08_Inference_Frameworks.md#54-training-free-layer-loops-in-sglang-101)
 
 **Q: What is Dynamo (NVIDIA)?**
-A: A multi-node inference serving fabric that sits above the engine layer. Key features: disaggregates prefill and decode across separate GPU pools, routes requests with prefix-locality awareness, manages KV cache transfer between pools via NIXL (NVIDIA's transfer library). Can use TRT-LLM or vLLM as the underlying engine. Targets large-scale multi-node deployments where single-engine serving hits utilization limits.
+A: [Dynamo 1.8.0](https://github.com/ai-dynamo/dynamo/releases/tag/v1.8.0) can route requests across workers running vLLM, SGLang or TensorRT-LLM. Its sidecar integrates with the engine's native API. For a split request, distinguish choosing the workers, transferring prompt KV and scaling the two roles. [Follow one request](../L8_Inference_and_Serving/10_Disaggregated_Serving_2025.md#41-nvidia-dynamo)
 
 **Q: How does multi-LoRA serving work?**
 A: Each request specifies a LoRA adapter ID. The engine maintains a set of loaded adapters in GPU memory with LRU eviction for fleets with many adapters. Two approaches for execution: (1) **batch by LoRA** — group requests with the same adapter, run standard fused matmul with that adapter's weights; (2) **fused multi-LoRA kernel** (Punica/S-LoRA style) — a single kernel that takes per-row LoRA selection and applies different adapters to different rows in the batch. The fused approach is better for high-adapter-diversity workloads; batching is simpler and faster for low diversity.
@@ -285,34 +286,36 @@ A: At each decode step, compute a set of allowed next tokens based on the curren
 ## 9. Networking & Collectives
 
 **Q: What is NVLink? How fast?**
-A: NVIDIA's GPU-to-GPU interconnect, bypassing PCIe. On Hopper: ~900 GB/s aggregate bidirectional per GPU (18 links x 50 GB/s/link). NVSwitch connects all 8 GPUs in a DGX node at full bisection bandwidth (any GPU can talk to any other at 900 GB/s simultaneously). NVL72 extends the NVSwitch fabric to 72 GPUs in a single domain — critical for large EP and TP configurations. Compare to PCIe Gen5 x16 at 64 GB/s — NVLink is ~14x faster.
+A: NVLink connects accelerators within a scale-up domain. Quote the product, direction and endpoint count. The [Vera Rubin NVL72 table](https://www.nvidia.com/en-us/data-center/vera-rubin-nvl72/) lists **3 TB/s of NVLink per GPU**, or 216 TB/s across 72 GPUs. The **19.2 TB/s** figure is each GPU's local HBM4 bandwidth. Measure one-way application throughput separately.
 
 **Q: NVLink vs PCIe vs InfiniBand?**
-A: Three tiers of interconnect serving different scopes:
+A: Compare like directions and distinguish aggregate GPU ports from a single network port.
 
 | Interconnect | Bandwidth | Scope | Use |
 |-------------|-----------|-------|-----|
-| NVLink (Hopper) | 900 GB/s | GPU-to-GPU, intra-node | TP, EP all-to-all |
-| PCIe Gen5 x16 | 64 GB/s | GPU-to-CPU/NIC | Weight loading, KV swap |
-| InfiniBand NDR | 50 GB/s/port | Inter-node | DP all-reduce, PP activations |
-| InfiniBand XDR | 100 GB/s/port | Inter-node (next-gen) | Same, 2x bandwidth |
+| [H100 NVLink](https://www.nvidia.com/en-us/data-center/h100/) | 900 GB/s aggregate bidirectional per GPU | GPU to GPU | TP, EP |
+| [GB200 NVL72](https://www.nvidia.com/en-us/data-center/gb200-nvl72/) | 1.8 TB/s aggregate per GPU | 72-GPU domain | TP, EP |
+| [Vera Rubin NVL72](https://www.nvidia.com/en-us/data-center/vera-rubin-nvl72/) | 3 TB/s aggregate per GPU | 72-GPU domain | TP, EP |
+| PCIe Gen5 x16 | About 64 GB/s per direction before overhead | GPU to CPU or NIC | Weight loading, KV offload |
+| InfiniBand NDR | 50 GB/s per port per direction | Inter-node | DP all-reduce, PP activations |
+| InfiniBand XDR | 100 GB/s per port per direction | Inter-node | DP all-reduce, PP activations |
 
 The bandwidth hierarchy drives parallelism placement: TP on NVLink, PP/DP on InfiniBand.
 
 **Q: What's GPUDirect RDMA?**
-A: Allows the network interface card (NIC) to read/write GPU HBM directly, bypassing the host CPU and host memory entirely. Without GPUDirect RDMA: GPU -> host memory -> NIC (two copies, CPU involved). With GPUDirect RDMA: GPU -> NIC (one copy, zero CPU). Saves a PCIe round-trip and CPU overhead; cuts cross-node collective latency and reduces PCIe bandwidth pressure. Essential for high-performance distributed training and disaggregated serving (KV transfer).
+A: A compatible NIC can read and write registered GPU buffers over the device interconnect. This removes the host staging buffer from the payload path. Setup, synchronization and control messages can still involve the CPU. Verify the actual topology and transport before estimating saved time.
 
 **Q: What's NIXL?**
-A: NVIDIA Inference Xfer Library. Provides a unified API for GPU-to-GPU, GPU-to-CPU, and GPU-to-storage data moves, automatically selecting the best transport (NVLink, RDMA, PCIe) based on topology. Primary use case: transferring KV cache between prefill and decode GPU pools in disaggregated serving (used by NVIDIA Dynamo). Abstracts away the complexity of heterogeneous interconnects.
+A: NVIDIA Inference Xfer Library moves tensors such as KV pages between workers. The engine coordinates ownership and the handoff. Backend and deployment settings determine available paths. For the UCX backend, verify the actual transport and effective payload rate. [Dynamo NIXL guide](https://docs.nvidia.com/dynamo/v1.8.0/knowledge-base/modular-components/nixl/transports-and-backends)
 
 **Q: How does ring all-reduce work?**
 A: $N$ ranks arranged in a logical ring. **Phase 1 (reduce-scatter)**: $N-1$ steps, each rank sends $1/N$ of the data to its neighbor, receives $1/N$ from the other neighbor, and sums locally. After $N-1$ steps, each rank has the fully reduced version of $1/N$ of the data. **Phase 2 (all-gather)**: $N-1$ steps, rotate the complete chunks around the ring. Total bytes per rank: $\frac{2(N-1)}{N} \cdot B \approx 2B$ for large $N$. This is **bandwidth-optimal** — no algorithm can transfer fewer bytes. Optimal at large message sizes; for small messages, latency ($O(N)$ steps) dominates.
 
 **Q: When does NCCL pick tree over ring?**
-A: At small payload sizes where latency $\alpha \cdot N$ (ring's $N$ steps) dominates over bandwidth. Tree all-reduce has $O(\log N)$ rounds of latency vs ring's $O(N)$, but uses $2\times$ the bandwidth. NCCL automatically picks the better algorithm based on message size and topology. The crossover threshold is tuned per-hardware and can be configured via NCCL environment variables.
+A: Small collectives can favor a tree's shorter dependency chain. Large transfers may favor a pipelined ring. NCCL can also choose other algorithms. Benchmark the actual message sizes and topology and check the selected algorithm before forcing a choice.
 
 **Q: What is NVLink SHARP?**
-A: In-fabric reduction by the NVSwitch hardware. Instead of GPUs sending data to each other and reducing locally, the NVSwitch performs the reduction in the switch itself: GPUs send partial data to NVSwitch, NVSwitch reduces, broadcasts result. All-reduce becomes a single round-trip instead of multiple ring/tree steps. Halves GPU-side bandwidth for all-reduce. Enabled with `NCCL_NVLS_ENABLE=1` on supported fabrics (Hopper NVSwitch and later). Particularly beneficial for small all-reduces (TP) where latency matters.
+A: On supported fabrics, NVSwitch can combine partial results in the network. Compare collective latency and the amount of traffic handled at each GPU with the same operation using GPU-side reduction. The improvement depends on message size, topology and the collective algorithm.
 
 ---
 
@@ -363,7 +366,7 @@ A: Pick an observed bottleneck. For example, run the same repeated-prefix trace 
 A: Be specific to the team's actual work. Examples: "The work on disaggregated serving is the hardest unsolved problem in inference cost — I want to work on KV transfer optimization across NVLink fabrics" or "I want to ship kernels that real production stacks rely on, and this team's contributions to FlashAttention/vLLM are exactly that." Generic answers ("you're doing cool stuff") don't land. Research the team's recent papers, PRs, and blog posts.
 
 **Q: Where do you see GPU computing going in the next 5 years?**
-A: Reasonable themes: (a) FP4/MXFP becoming the standard inference precision, (b) higher scale-up bandwidth (3.6 TB/s bidirectional per Rubin GPU on NVL72), (c) closer integration of inference engines with hardware features (TMA, async wgmma, in-fabric reduction), (d) MoE + latent attention as the default architecture (dense models only for small/edge), (e) post-Transformer architectures (SSM hybrids, diffusion-LM) gaining production traction, (f) heterogeneous fleets (H100 + B200 + dedicated inference accelerators like Trainium/TPU) requiring portable engine abstractions.
+A: Start with an observable change and propose a test. [Vera Rubin NVL72](https://www.nvidia.com/en-us/data-center/vera-rubin-nvl72/) lists 3 TB/s NVLink and 19.2 TB/s HBM4 per GPU. If faster local memory shortens decode, collective latency might consume a larger fraction of each step. Vary tensor parallelism at fixed model and batch size. Measure time in the attention kernel, weight reads and collectives before predicting which scale-up design will help.
 
 ---
 

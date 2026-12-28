@@ -296,30 +296,15 @@ Programmed MMA tile dimensions describe the instruction's operands and result. H
 
 ---
 
-## 7. Ascend (Huawei) Cube: weight-stationary, small grain
+## 7. Ascend Cube dataflow
 
-Huawei Ascend 910B/910C uses a **DaVinci Cube** — a 16×16×16 3D systolic array (256 MACs per layer × 16 layers = 4 096 MACs per Cube), each cube weight-stationary.
+The programming interface describes a Cube operation by its matrix dimensions. For the FP16 case in the Ascend C guide, a 16×16 left tile and a 16×16 right tile produce a 16×16 result. The third dimension of the multiplication is the length of each dot product. [Ascend C hardware guide](https://www.hiascend.com/doc_center/source/en/CANNCommunityEdition/900/programug/Ascendcopdevg/atlas_ascendc_10_00065.html)
 
-```mermaid
-%%{init: {"flowchart": {"defaultRenderer": "elk", "nodeSpacing": 60, "rankSpacing": 60, "htmlLabels": false}}}%%
-flowchart TB
-    subgraph CUBE["DaVinci Cube — 3D systolic, 16×16×16 = 4096 MACs"]
-        direction TB
-        L0[Layer 0: 16×16 MACs<br/>weights resident]:::cube
-        L1[Layer 1: 16×16 MACs<br/>weights resident]:::cube
-        LD[…]:::cube
-        L15[Layer 15: 16×16 MACs<br/>weights resident]:::cube
-        ABUF[Activation buffer<br/>stream A]:::buf
-        CACC[Output accumulators]:::buf
-        ABUF --> L0 --> L1 --> LD --> L15 --> CACC
-    end
-    classDef cube fill:#fde68a,stroke:#b45309,color:#000
-    classDef buf fill:#bae6fd,stroke:#0369a1,color:#000
-```
+1. Stage the left operand in L0A and the right operand in L0B.
+2. Compute the 256 output elements. Each uses 16 multiply-accumulates, so the tile costs 4,096 MACs or 8,192 FLOPs under the standard two-FLOP convention.
+3. For K = 32, repeat with the second pair of input tiles and accumulate into the same L0C result buffer. This doubles the MACs to 8,192 while leaving the result shape unchanged.
 
-The 3D structure stacks systolic in K-dim: 16 layers each handle 16 K-dim elements simultaneously, then summed across layers. Effective: $16 \times 16$ tile in $M, N$ at $K = 16$ per cycle. Reuse: each weight is used $M \cdot 1$ times per cycle of K-streaming.
-
-Tradeoff vs TPU MXU: smaller systolic dimension (16 vs 128) → less fill/drain overhead, better for short K. But also lower per-cube throughput; Ascend compensates with many cubes per die.
+This arithmetic counts work. Sustaining peak throughput requires keeping operands available while the Cube executes. See the [Ascend package and fabric walkthrough](../L3_Microarchitecture/07_Huawei_Ascend.md).
 
 ---
 
@@ -428,7 +413,7 @@ flowchart TD
 | Cerebras WSE on-die SRAM | ~40 GB | Replaces HBM |
 | GPU `wgmma` tile (Hopper / Blackwell) | 32×8 or 16×16 etc. | Small systolic |
 | GPU dense-GEMM utilization | ~70% | Pure MMA |
-| Ascend DaVinci Cube | 16×16×16 = 4096 MACs | 3D systolic |
+| Ascend FP16 Cube operation | 16×16×16 = 4,096 MACs | M × N × K tile dimensions |
 | WS reuse factor | $M$ | per resident weight |
 | OS reuse factor | $K$ | per resident output |
 | 2:4 structured sparsity gain | 2× | Dense-style mux + clock gate |
@@ -447,7 +432,7 @@ flowchart TD
 **Recent / vendor**
 - Sahin et al., *Tenstorrent: A Spatial Architecture for AI Compute*, Hot Chips 2024.
 - Lie, *The Cerebras CS-3 Wafer-Scale Engine*, Hot Chips 2024.
-- Yan et al., *Hardware Architecture of Huawei Ascend 910B*, Hot Chips 2023.
+- [Ascend C hardware units and buffers](https://www.hiascend.com/doc_center/source/en/CANNCommunityEdition/900/programug/Ascendcopdevg/atlas_ascendc_10_00065.html).
 
 **Cross-references**
 - [On_Chip_Memory_Hardware](01_On_Chip_Memory_Hardware.md) — buffer sizing.
